@@ -1,0 +1,18 @@
+{
+ "anot": {
+  "Laqus.Api.Handlers.CriarOrdemHandler": {
+   "t": "98895c1b3003",
+   "h": {
+    "Laqus.Api.Handlers.CriarOrdemHandler": "ebba89a1c8a5"
+   }
+  },
+  "Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_99e7e2d32b68": {
+   "t": "7b52cff7dd11",
+   "h": {
+    "Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_99e7e2d32b68": "7412dc57d5c8"
+   }
+  }
+ },
+ "regras": {},
+ "fluxos": {}
+}

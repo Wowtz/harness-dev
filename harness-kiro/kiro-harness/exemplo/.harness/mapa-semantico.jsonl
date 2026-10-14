@@ -1,0 +1,2 @@
+{"tipo":"meta","schema_version":2,"taxonomia":"mapeamento-semantico-v2"}
+{"tipo":"classificacao","simbolo":"Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_99e7e2d32b68","hash":"7412dc57d5c8","taxonomia":"mapeamento-semantico-v2","classe":"integracao","risco":"baixo","ambiguidade":"baixo","impacto":"baixo","confianca":"lido","origem":"fixture-migracao","tier":"medio","evidencias":["fixture de migração de overload por símbolo e hash"],"resumo":"Busca uma ordem pelo identificador.","revisado":true}

@@ -1,0 +1,120 @@
+---
+description: Dossie interativo antes de implementar
+---
+
+# /reuso — dossiê interativo antes de implementar
+
+Entrada:
+- `/reuso <tarefa em linguagem de negócio>` inicia um trabalho;
+- `/reuso --continuar <slug> [complemento]` retoma um trabalho existente, inclusive descoberta vinda de `/impacto` ou `/implementar`;
+- `/reuso --continuar <slug>` sobre trabalho `pendente`, sem complemento, abre a revisão e aprovação guiada — não exige editar Markdown manualmente.
+
+Saída: dossiê fechado e decisão de aprovação conduzida no chat, sem tocar em código. Obedeça ao **Protocolo obrigatório de decisão humana** e ao **Preflight comum dos gerados** de `CLAUDE.md`.
+
+## Passo zero — bugfix ou feature
+É a **primeira ação** de `/reuso <tarefa>`: antes de preflight, MCP, busca, leitura ou criação do trabalho, faça exatamente uma pergunta com `AskUserQuestion` e encerre o turno:
+- **Bugfix** — corrigir comportamento errado de um fluxo que já existe.
+- **Feature** — comportamento novo.
+
+Pergunte sempre, mesmo quando a tarefa parecer óbvia; pode mostrar sua leitura como recomendação, mas ela não vale como resposta. `Pular` não é resposta: sem tipo, o trabalho não sai de `elaboracao`.
+
+Na mensagem seguinte, crie o trabalho (passo 1 abaixo) já com `tipo: bugfix|feature`, a resposta literal, autor e data, e siga.
+
+## Estado e retomada
+1. Ao iniciar, derive slug estável e crie `trabalhos/<slug>.md` com `veredito: elaboracao`, `tipo`, tarefa original, critérios pedidos, ponto de retomada e seção `Decisões`.
+2. Ao continuar, leia o trabalho primeiro. Preserve tarefa, evidências, fotografia e respostas. Complemento que mude comportamento, contrato, arquivos, risco, validação ou escopo retorna qualquer estado anterior a `elaboracao` e registra por quê.
+3. Trabalho `cancelado` só pode ser reaberto por resposta humana explícita a uma pergunta de reabertura; se aceito, volta a `elaboracao`.
+4. Para cada decisão humana, registre `decisão: aberta` antes de perguntar. Faça uma pergunta e encerre. Na mensagem seguinte, registre resposta literal, autor/data, marque `respondida` e retome.
+5. Dúvida mecânica/técnica não vira pergunta: resolva pelo exemplar, leitura limitada, parser, build ou teste e documente evidência.
+6. `pendente` exige zero decisões/lacunas abertas, lista fechada de arquivos, fotografia técnica atual e cobertura integral dos critérios. É proibido manter `pendente` com "perguntas ao humano", alternativas, "confirmar depois", escolha delegada ao `/implementar` ou requisito obrigatório tratado como opcional.
+
+## Preflight
+1. Antes de usar catálogo, plano, deriva, arquitetura, topologia ou saúde, execute o preflight comum e compare o objeto de geração completo `{id, origem, head, dirty, catalogo_hash}`; igualdade apenas de `geração.id` ou HEAD não basta.
+2. Se falhar, execute `python .harness/extrair.py` → `python .harness/planejar_mapeamento.py` → `python .harness/arquitetura.py` e repita o preflight.
+3. Topologia federada só sustenta ownership como o par indivisível `topologia-repos.json` + `topologia-repos.md`, com JSON `schema_version=2` e geração local completa atual. Par ausente, parcial ou obsoleto significa ownership federado não avaliado.
+4. Saúde só sustenta caracterização quando `saude.json` corresponde à geração local completa atual e atende à janela temporal. Caso contrário, registre `sem dados`.
+
+## Via de consulta: MCP primeiro
+O levantamento inteiro cabe nas ferramentas MCP do harness, que recortam no servidor e devolvem `arquivo:linha` e `hash`: `harness_preflight` (estado dos gerados), `harness_vocabulario` (sinônimos), `harness_buscar` (nós casados), `harness_no` (anotação, mapeamento e procedência), `harness_simbolo_plano` (`estado`, `tier`, `piso_tier`, evidências), `harness_receita` (exemplar canônico do papel), `harness_regras`, `harness_fluxo`, `harness_impacto`/`harness_impacto_federado`, `harness_transversais`, `harness_saude`, `harness_topologia`, `harness_pendentes` e `harness_trabalhos`. Os Markdown equivalentes somam megabytes em repositório grande, e o dossiê precisa de algumas dezenas de linhas deles. O tamanho real é do seu repo; não presuma o de outro.
+
+Alternativa declarada: sem a MCP do harness na sessão, diga isso em uma linha e faça o mesmo levantamento por grep nos Markdown gerados e pelos scripts. Nada no dossiê muda; muda o preço.
+
+## Levantamento
+1. Extraia termos e converta cada obrigação da tarefa em um item de **Cobertura dos critérios**. Expanda termos com `harness_vocabulario` (alternativa: `vocabulario.md`).
+2. Busque os termos com `harness_buscar` (alternativa: grep em `catalogo.md`). Liste nós casados e motivo.
+3. Leia anotações e mapeamento dos nós com `harness_no`, e a procedência com `harness_simbolo_plano`. Marcador relevante (`[inferido]`, suspeito, hipótese, fora-do-mapa) passa pela classificação comum: confirme tecnicamente ou pergunte e pare. `[estrutural]` e `[igual a X]` não são decisão aberta, mas também não provam regra: exemplar canônico cuja única procedência é `estado=estrutural` descreve forma, não comportamento, e precisa de leitura antes de virar receita. `[igual a X]` transfere comportamento do exemplar `X`, nunca o contexto dele.
+4. Consulte a receita do papel por `harness_receita <papel>` e as seções necessárias por `harness_arquitetura`; sem a MCP, execute `python .harness/arquitetura.py` e leia somente papéis envolvidos, decisões e saúde.
+   - Precedência: canônico humano `OK` → receita → heurística apenas sem decisão anterior.
+   - `STALE`/`REMOVIDO`: abra decisão, encaminhe revisão via `/arquitetura`, pergunte e pare; nunca faça fallback.
+   - Saúde ausente/antiga/de outra geração = `sem dados`. Saúde alta atual inclui caracterização e `/impacto`.
+5. Abra somente nós casados e exemplares. Para ultrapassar seis arquivos, mostre arquivos/custo, pergunte se amplia, restringe ou pula e encerre.
+6. Para toda porta ou contrato, o fluxo forward é obrigatório — por `harness_fluxo`, que já prefere o curado de `fluxos-e2e.md`: identifique porta, sequência, contrato e limites. HTTP usa direção somente com chamada+endpoint ligados e rota/verbo comprovados nos dois lados. Mensageria usa direção somente com `publica-em` + `consome-de` para o mesmo canal; literal isolado identifica candidato e permanece `direcao=nao-comprovada`. Contrato sem dono relevante deve ser resolvido ou perguntado antes de fechar.
+7. Use o par topológico schema 2 atual para ownership federado; não infira dono ou direção do resumo Markdown, nome do repo, adjacência ou literal.
+8. Rode `harness_impacto` (alternativa: `extrair.py --impacto`) para **qualquer** alteração de contrato, rota ou tópico/fila, independentemente de estar em `Reusar`, `Estender` ou `Criar`. Rode também para cada `Estender`. Dependente, risco, arquivo fora do escopo ou limite federado relevante abre decisão antes de continuar.
+9. Trate `dependentes_primeiro_nivel` da deriva como aviso e raio de impacto. Inclua os relevantes no impacto e na fotografia, sem converter backlog não tocado em fila humana.
+
+## Bugfix: corrigir no lugar
+Quando `tipo: bugfix`, o padrão é **consertar o fluxo que já existe**, não construir outro ao lado dele.
+1. Localize a causa raiz em `símbolo@hash` e `arquivo:linha` do fluxo defeituoso (`harness_fluxo` da porta afetada). Sintoma sem causa localizada é lacuna.
+2. A correção altera os arquivos desse fluxo. `Criar` só aceita arquivo de teste.
+3. É proibido criar classe, método, handler, rota, consumer ou fluxo paralelo e deixar o antigo como resíduo. Se a correção no lugar for de fato inviável, isso é decisão humana (portão 4.2): mostre a evidência de por que o conserto no lugar não serve e, na opção de criar, inclua no plano a **remoção ou migração do antigo** — arquivos, chamadores (`harness_impacto` do símbolo antigo) e testes antigos — dentro dos arquivos autorizados. Recomendação sua não substitui a resposta.
+4. Inclua um **teste de regressão** que reproduz o defeito: precisa falhar antes da correção e passar depois.
+
+## Desenho: Clean Architecture (Microsoft) + uma responsabilidade por arquivo
+O plano já nasce dividido, porque a lista de arquivos autorizados é fechada aqui. A forma segue a Microsoft (referência §12), não o legado; a receita do repositório diz onde fica e como se chama.
+1. Cada comportamento novo é um tipo com um papel: command/query/DTO (dado imutável, sem método), handler (1 ponto de entrada), validator (regras no pipeline, não no handler), repository/serviço de infraestrutura (atrás de uma interface do Core/Application). Um tipo por arquivo: command e handler são dois arquivos.
+2. Camadas: o handler na aplicação depende de interfaces do Core/Application, nunca de Data/Infra/Api; o controller só monta o command e despacha.
+3. `Estender` uma classe só quando o comportamento é da MESMA responsabilidade dela. Responsabilidade nova numa classe existente vira colaborador novo, injetado nela.
+4. Legado acima dos limites não cresce: o que é novo vai para arquivo próprio. Refatorar o legado inteiro não entra de carona — é escopo, e só com decisão humana.
+5. Bugfix corrige no lugar e não adiciona responsabilidade; se a correção pedir uma, é decisão humana.
+O `validar_entrega.py` mede isso no `/implementar` (saída `6`), então desenho que não divide volta como erro.
+
+## Plano de testes (feature e bugfix)
+1. **Tipos praticados.** Levante todos os tipos de teste que a aplicação já faz, com evidência: projetos `*Tests`/`*.Tests`/`*.spec.ts`, frameworks (xUnit/NUnit/MSTest, Jest/Karma/Jasmine, Cypress/Playwright), integração (`WebApplicationFactory`, Testcontainers, banco em memória), contrato, snapshot/`Verify`, e2e, e os comandos que o CI roda (`azure-pipelines*.yml`, `.github/workflows`, `package.json` scripts, `*.runsettings`). Ler esses arquivos de configuração é levantamento técnico e não conta no limite de seis arquivos de código.
+2. **Matriz de testes.** Para **cada** arquivo de produção alterado ou criado: `arquivo → tipo de teste → arquivo de teste → caso(s) → comando`. Todos os tipos praticados entram. Um tipo só fica fora com evidência de que não alcança aquele arquivo (ex.: e2e só do front, arquivo é backend), escrita na matriz e visível no portão de aprovação.
+3. **Cobertura mínima de 90% de linhas por arquivo** alterado ou criado, medida pela ferramenta que o repo já usa (coverlet/`--collect:"XPlat Code Coverage"`, `ng test --code-coverage`, `jest --coverage`). Registre também ramos. Ferramenta de cobertura ausente no repo é tecnologia nova: decisão humana. Arquivo legado cujo alcance de 90% exigiria testar muito além da tarefa também é decisão humana; nunca rebaixe a meta sozinho.
+4. Todo arquivo de teste (novo ou alterado) entra na lista fechada de **Arquivos autorizados** — o portão de escrita recusa o que não estiver lá.
+
+## Dossiê obrigatório
+- **Tarefa e estado**: tarefa, `tipo` (bugfix/feature), complementos e ponto de retomada.
+- **Causa raiz** (só bugfix): sintoma, `símbolo@hash`, `arquivo:linha`, teste de regressão e confirmação de que nenhum fluxo novo foi criado — ou a decisão respondida que autorizou, com o plano de remoção do antigo.
+- **Matriz de testes**: tipos praticados com evidência, matriz por arquivo e comando de cobertura com a meta de 90% por arquivo.
+- **Cobertura dos critérios**: uma linha por obrigação da tarefa, no formato `critério → evidência/alteração → validação`. Nenhum critério pode ficar opcional, implícito ou sem teste/check.
+- **Decisões**: abertas/respondidas com evidência, resposta, autor e data.
+- **Reusar / Estender / Criar**: mudança exata, receita, exemplar, origem, estado e saúde; para cada arquivo criado, a responsabilidade única dele em uma frase.
+- **Não está no mapa**: termo e investigação; bloqueio impede finalização.
+- **Impacto**: por símbolo, contrato/rota/tópico, dependentes de primeiro nível e limites fora do grafo/federação.
+- **Arquivos autorizados**: lista fechada, já dividida por responsabilidade (seção Desenho).
+- **Validação**: comando e asserção que comprovam cada critério.
+- **Fotografia técnica**:
+  - objeto de geração completo `{id, origem, head, dirty, catalogo_hash}` do catálogo/plano/deriva e estado observado de HEAD/dirty;
+  - estado de ambos os arquivos do par topológico, `schema_version=2` e gerações completas dos repos; estado e geração completa da saúde, quando usados;
+  - tabela obrigatória `papel | símbolo@hash | arquivo | evidência`, cobrindo **todo nó, exemplar, contrato e item de impacto** que sustenta o plano, inclusive portas e dependentes relevantes;
+  - fluxo forward obrigatório de cada porta/contrato, com rota+verbo ou tópico/fila, sequência e direção apenas quando comprovada; use `direcao=nao-comprovada` nos demais casos;
+  - ownership federado sustentado pelo par topológico atual e limites não avaliados;
+  - lista fechada dos arquivos autorizados vinculada aos símbolos/contratos que justificam cada arquivo.
+
+## Fechamento e aprovação guiada
+Quando o levantamento parecer fechado:
+1. Reexecute o preflight e confirme que a **Fotografia técnica** ainda representa a geração completa, HEAD/dirty e o par topológico atuais.
+2. Releia a tarefa original linha por linha e confronte com **Cobertura dos critérios**, fotografia, arquivos e validação.
+3. Procure contradições como `obrigatório` × `opcional`, comparer/contrato diferente do código, "confirmar", "sugestão" ou asserção que não prova o requisito. Isso é lacuna técnica: volte a `elaboracao` e resolva; não ofereça aprovação.
+4. Confirme que toda alteração de contrato/rota/tópico teve impacto executado e que toda porta/contrato tem fluxo forward. Lacuna impede `pendente`.
+4.1. Confirme que `tipo` está respondido, que todo arquivo de produção alterado/criado aparece na **Matriz de testes** com todos os tipos praticados (ou exclusão justificada) e meta de 90%, e que os arquivos de teste estão nos autorizados. Em bugfix, `Criar` com arquivo que não é teste, sem decisão respondida e plano de remoção do antigo, é lacuna.
+5. Com zero lacunas, altere `elaboracao → pendente`, registre telemetria e apresente uma revisão compacta: tipo, comportamento, causa raiz (bugfix), decisões, impacto, fotografia técnica, arquivos, cobertura dos critérios, matriz de testes e comandos de validação.
+6. Faça exatamente uma pergunta com `AskUserQuestion` (as 4 opções abaixo como botões; sem a ferramenta, em texto com as letras) e encerre:
+   - **A. Aprovar** — autorizar promoção para `aprovado`.
+   - **B. Solicitar ajustes** — voltar a `elaboracao`; o humano descreve o ajuste.
+   - **C. Manter pendente** — não alterar estado.
+   - **D. Cancelar** — registrar `cancelado`.
+   - **Outro** — a ferramenta já oferece; **Pular** equivale a C.
+
+Na mensagem seguinte, aplique apenas a escolha humana:
+- **A:** escreva `veredito: aprovado` e `aprovação: <quem> | <data> | portão guiado`; não implemente; informe o comando `/implementar`.
+- **B:** escreva `veredito: elaboracao`, registre o ajuste e retome. Se veio apenas `B`, pergunte qual ajuste e pare.
+- **C/Pular:** mantenha `pendente` e encerre sem promover.
+- **D:** escreva `veredito: cancelado`, autor/data e encerre.
+
+Invocar `/reuso --continuar <slug>` em dossiê já `pendente` executa primeiro essa revisão de cobertura e fotografia e, se íntegra, apresenta o mesmo portão. O agente nunca escolhe por conta própria; porém pode e deve editar o veredito após a resposta explícita, evitando que o humano precise abrir o arquivo.
+
+Telemetria conta perguntas realmente feitas/respondidas, inclusive o portão de aprovação.

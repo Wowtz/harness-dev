@@ -1,0 +1,97 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(.harness/campanha-atual.jsonl)",
+      "Read(.harness/mapa-semantico.jsonl)",
+      "Bash(rm:*)",
+      "Bash(rmdir:*)",
+      "Bash(del:*)",
+      "Bash(Remove-Item:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git clean:*)",
+      "Bash(git checkout --:*)",
+      "Bash(git restore:*)",
+      "Bash(git push:*)",
+      "Bash(git commit:*)",
+      "Bash(git stash drop:*)",
+      "Bash(sudo:*)",
+      "PowerShell(rm:*)",
+      "PowerShell(rmdir:*)",
+      "PowerShell(del:*)",
+      "PowerShell(Remove-Item:*)",
+      "PowerShell(git reset --hard:*)",
+      "PowerShell(git clean:*)",
+      "PowerShell(git checkout --:*)",
+      "PowerShell(git restore:*)",
+      "PowerShell(git push:*)",
+      "PowerShell(git commit:*)",
+      "PowerShell(git stash drop:*)"
+    ],
+    "allow": [
+      "Read(//**)",
+      "Glob(//**)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(dotnet build:*)",
+      "Bash(dotnet test:*)",
+      "Bash(npm run:*)",
+      "Bash(npm test:*)",
+      "Bash(npm run build:*)",
+      "Bash(npm run test:*)",
+      "Bash(ng build:*)",
+      "Bash(ng test:*)",
+      "Bash(python .harness/:*)",
+      "PowerShell(git status:*)",
+      "PowerShell(git diff:*)",
+      "PowerShell(git log:*)",
+      "PowerShell(dotnet build:*)",
+      "PowerShell(dotnet test:*)",
+      "PowerShell(npm test:*)",
+      "PowerShell(npm run build:*)",
+      "PowerShell(npm run test:*)",
+      "PowerShell(ng build:*)",
+      "PowerShell(ng test:*)",
+      "PowerShell(python .harness/:*)",
+      "mcp__harness"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/portao_escrita.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/estado_sessao.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/deteccao_escrita.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  },
+  "enableAllProjectMcpServers": true
+}

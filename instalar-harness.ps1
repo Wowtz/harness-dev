@@ -1,0 +1,81 @@
+# Instala Kiro + Claude em todos os repos e roda o pipeline uma vez por repo.
+#
+# Ordem NAO e indiferente: os dois instaladores escrevem no mesmo .harness/, e o
+# pipeline do Claude e superset estrito do Kiro (mesmas funcoes e flags, mais
+# --cabecalho-onda, o help de --so-deriva e tres ferramentas MCP). Kiro primeiro,
+# Claude por ultimo: assim o superset vence e os dois harnesses rodam codigo que
+# serve aos dois. Invertido, o /mapear do Claude chamaria --cabecalho-onda num
+# planner que nao o tem.
+#
+# O extrair roda uma vez so por repo, depois dos dois instaladores, e junto do
+# planejar e do arquitetura — extrair sozinho deixa plano e deriva em geracoes
+# diferentes, que e exatamente o que o preflight da secao 0 recusa.
+
+param(
+  [string]$Raiz = "C:\Repo",
+  [string]$Kiro = "C:\meusAgents\harness-kiro\kiro-harness\instalar.ps1",
+  [string]$Claude = "C:\meusAgents\claude-code-harness\instalar.py",
+  [switch]$SemKiro,
+  [switch]$SemPipeline,
+  # Repassado ao instalador do Kiro: descarta de propósito envelopes pendentes.
+  [switch]$IgnorarEnvelopesPendentes
+)
+
+$ErrorActionPreference = "Continue"
+$env:PYTHONIOENCODING = "utf-8"
+
+$repos = Get-ChildItem -Path $Raiz -Directory | Where-Object { Test-Path (Join-Path $_.FullName ".git") }
+Write-Host "repos encontrados: $($repos.Count)" -ForegroundColor Cyan
+
+$resultado = @()
+
+foreach ($r in $repos) {
+  $nome = $r.Name
+  $caminho = $r.FullName
+  Write-Host ""
+  Write-Host "=============== $nome ===============" -ForegroundColor Cyan
+  $linha = [ordered]@{ repo = $nome; kiro = "-"; claude = "-"; extrair = "-"; planejar = "-"; arquitetura = "-" }
+
+  if (-not $SemKiro) {
+    Write-Host "-- kiro" -ForegroundColor Yellow
+    $extraKiro = @()
+    if ($IgnorarEnvelopesPendentes) { $extraKiro += "-IgnorarEnvelopesPendentes" }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $Kiro -Repo $caminho @extraKiro
+    $linha.kiro = if ($LASTEXITCODE -eq 0) { "ok" } else { "FALHA($LASTEXITCODE)" }
+  }
+
+  Write-Host "-- claude" -ForegroundColor Yellow
+  & python $Claude --repo $caminho
+  $linha.claude = if ($LASTEXITCODE -eq 0) { "ok" } else { "FALHA($LASTEXITCODE)" }
+
+  # O instalador do Kiro ja roda extrair -> planejar -> arquitetura por conta
+  # propria, e os dois extrair.py divergem em 6 linhas de help e nada mais, entao
+  # o catalogo que ele produz e o mesmo que o Claude produziria. Repetir aqui
+  # seria extrair duas vezes o mesmo repo. So rodamos o pipeline quando o Kiro
+  # nao rodou.
+  $precisaPipeline = (-not $SemPipeline) -and $SemKiro
+  if ($precisaPipeline) {
+    Push-Location $caminho
+    foreach ($etapa in @("extrair", "planejar_mapeamento", "arquitetura")) {
+      Write-Host "-- $etapa" -ForegroundColor Yellow
+      $extraEtapa = @()
+      if ($IgnorarEnvelopesPendentes -and $etapa -ne "arquitetura") { $extraEtapa += "--ignorar-envelopes-pendentes" }
+      & python ".harness\$etapa.py" @extraEtapa
+      $chave = if ($etapa -eq "planejar_mapeamento") { "planejar" } else { $etapa }
+      $linha.$chave = if ($LASTEXITCODE -eq 0) { "ok" } else { "FALHA($LASTEXITCODE)" }
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "   pipeline interrompido para $nome" -ForegroundColor Red
+        break
+      }
+    }
+    Pop-Location
+  } elseif (-not $SemKiro) {
+    $linha.extrair = "kiro"; $linha.planejar = "kiro"; $linha.arquitetura = "kiro"
+  }
+
+  $resultado += [pscustomobject]$linha
+}
+
+Write-Host ""
+Write-Host "=============== RESUMO ===============" -ForegroundColor Cyan
+$resultado | Format-Table -AutoSize

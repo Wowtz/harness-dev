@@ -1,0 +1,58 @@
+{
+  "nome": "harness-core",
+  "versao": "2.6.0",
+  "schema": 2,
+  "descricao": "Pipeline determinístico e camada MCP do harness. Agnóstico de cliente: consumido pelo Claude Code, pelo Kiro e por qualquer outro que respeite o contrato de .harness/.",
+  "pertence_ao_nucleo": [
+    "extrair.py",
+    "planejar_mapeamento.py",
+    "arquitetura.py",
+    "saude.py",
+    "mcp_harness.py",
+    "avaliar_mapeamento.py",
+    "validar_entrega.py",
+    "curar_fluxo.py",
+    "estrutura_codigo.py",
+    "referencia-harness.md",
+    "coletar_cloudwatch.py",
+    "adaptadores/",
+    "requirements.txt",
+    "modelos-mapeamento.json",
+    "dominio-mapeamento.json",
+    "taxonomia-mapeamento.md",
+    "checklist-sessao.md",
+    "telemetria.md"
+  ],
+  "semente_humana": [
+    "anotacoes.md",
+    "regras.md",
+    "fluxos-e2e.md",
+    "vocabulario.md",
+    "jira.md",
+    "panorama.md",
+    "mapa-semantico.jsonl",
+    "gabarito-mapeamento.jsonl",
+    "validacao.json",
+    "arestas-curadas.jsonl",
+    "padroes-fluxo.json",
+    "trabalhos/",
+    "transcricoes/"
+  ],
+  "nao_pertence_ao_nucleo": {
+    "motivo": "contrato de cliente: schema de agent, formato de comando e mecanismo de hook são específicos e intraduzíveis entre clientes",
+    "claude-code": [
+      "CLAUDE.md",
+      ".claude/agents",
+      ".claude/commands",
+      ".claude/skills",
+      ".claude/hooks",
+      ".mcp.json"
+    ],
+    "kiro": [
+      "steering/",
+      "agents/",
+      "power-harness/"
+    ]
+  },
+  "regra_de_instalacao": "Quem instala compara esta versão com a de <repo>/.harness/nucleo.json. Versão instalada MAIOR não é sobrescrita — instalar um cliente nunca pode rebaixar o pipeline de outro. Igual ou ausente, publica."
+}

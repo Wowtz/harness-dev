@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Portao de escrita do harness, como hook PreToolUse do Claude Code.
+
+Diferenca em relacao a regra estatica do Kiro: aqui o criterio deixa de ser
+"alguem clicou em permitir" e passa a ser "existe trabalho aprovado que lista
+este arquivo". O hook tambem fecha os canais de escrita pelo shell, inclusive
+redirecionamento, que lista de comandos nao alcanca.
+
+Contrato: recebe JSON em stdin, sai com 0 (libera) ou 2 (bloqueia, com o motivo
+em stderr, que volta para o agente). Qualquer erro inesperado tambem bloqueia:
+portao que falha, falha fechado.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+# Windows resolve stdout/stderr pelo locale (cp1252 em pt-BR), e o motivo do
+# bloqueio tem acento. Sem isto o texto chega ao agente em bytes que nao sao
+# UTF-8 valido — e foi isso que quebrou testar_portao.py com stdout=None.
+for _fluxo in (sys.stdout, sys.stderr):
+    try:
+        _fluxo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
+FERRAMENTAS_DE_ESCRITA = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
+
+# `Bash` e o nome no Claude Code CLI; o app de desktop expoe tambem `PowerShell`
+# como ferramenta separada. Julgar so `Bash` deixava o canal de shell inteiro
+# passar por fora do portao onde as duas existem.
+FERRAMENTAS_DE_SHELL = {"Bash", "PowerShell"}
+
+# Gerados: reconstruidos pelo pipeline. Escrita por agente e sempre erro.
+#
+# A lista precisa ser COMPLETA, nao apenas suficiente para bloquear. Quem nao
+# esta aqui tambem e recusado, mas pela mensagem generica de artefato
+# desconhecido — que manda "acrescente-o ao portao antes de escrever". Para um
+# gerado, esse conselho abre o caminho de corromper plano e catalogo.
+GERADOS = {
+    "mapa-semantico.jsonl",
+    "mapa-semantico.arquivado.jsonl",
+    "catalogo.json",
+    "catalogo.md",
+    "plano-mapeamento.json",
+    "plano-mapeamento.md",
+    "campanha-atual.jsonl",
+    "deriva.json",
+    "deriva.md",
+    "arquitetura.md",
+    "saude.json",
+    "saude.md",
+    "saude-historico.json",
+    "saude-historico.md",
+    "topologia-repos.json",
+    "topologia-repos.md",
+    "pendentes.md",
+    "transversais.md",
+    "reclassificacoes.md",
+    "eventos-orfaos.md",
+    "falha-pipeline.md",
+    "decisoes-arquitetura.json",
+    # Produzido por extrair.py junto do catalogo; /topo ja o lista como gerado
+    # que nao se edita. Estava na lista livre, entao o portao contradizia o
+    # contrato e deixava passar.
+    "estado-docs.json",
+}
+
+# Contrato e codigo do pipeline: o instalador os sobrescreve a cada publicacao,
+# entao editar aqui e trabalho perdido. Bloqueia com o motivo certo.
+DO_INSTALADOR = {
+    "taxonomia-mapeamento.md",
+    "modelos-mapeamento.json",
+    "dominio-mapeamento.json",
+    "referencia-harness.md",
+    "checklist-sessao.md",
+    "telemetria.md",
+    "requirements.txt",
+}
+
+# Curadoria de fluxo: dado humano/agente, mas só entra validado pelo script, que
+# confere que as pontas existem e grava o hash de cada uma. Editar à mão produziria
+# ligação sem hash, que nunca viraria suspeita quando o código mudasse.
+SO_POR_SCRIPT = {"arestas-curadas.jsonl", "padroes-fluxo.json"}
+
+# Conhecimento humano e overlay: escrita livre dentro de .harness/.
+#
+# Espelha PIPELINE_SEMENTE do instalador (menos mapa-semantico.jsonl, que e
+# overlay e so o planner toca). Divergir das duas listas foi o que bloqueava
+# panorama.md, que /mapear manda atualizar no Encerramento.
+PADROES_LIVRES = (
+    re.compile(r"^eventos[-\w.]*\.jsonl$"),
+    re.compile(r"^trabalhos/"),
+    re.compile(r"^transcricoes/"),
+    re.compile(r"^(anotacoes|regras|fluxos-e2e|vocabulario|jira|panorama)\.md$"),
+    # Destinos que os comandos mandam escrever: /topo registra erro de extracao
+    # em erros-extrator.md e /transcricao-contexto propoe vocabulario-pendente.md.
+    re.compile(r"^(erros-extrator|vocabulario-pendente)\.md$"),
+    re.compile(r"^telemetria[-\w.]*\.jsonl$"),
+    # /avaliar-mapeamento: gabarito humano e envelopes da rodada lado a lado.
+    # O prefixo `avaliacao-` e não `eventos-` é de propósito: envelope `eventos-*`
+    # pendente trava o replanejamento, e avaliação nunca é aplicada ao mapa.
+    re.compile(r"^gabarito-mapeamento\.jsonl$"),
+    # validar_entrega.py: comandos fixados pelo humano quando a detecção não basta.
+    re.compile(r"^validacao\.json$"),
+    re.compile(r"^avaliacao-[\w.-]+\.jsonl$"),
+)
+
+# Escrita pelo shell: o portao nao consegue julgar o alvo, entao recusa o canal.
+COMANDOS_DE_ESCRITA = re.compile(
+    r"""(?ix)
+    ^(
+      set-content | add-content | clear-content | out-file | tee-object |
+      new-item | copy-item | move-item | rename-item |
+      cp | mv | tee | truncate | dd | install |
+      sed\s+-i | perl\s+-[a-z]*i |
+      python3?\s+-c | py\s+-c | node\s+-e | perl\s+-e | ruby\s+-e |
+      bash\s+-c | sh\s+-c | zsh\s+-c | cmd\s+/[ck] |
+      powershell\s+-(c|command) | pwsh\s+-(c|command) |
+      invoke-expression | iex
+    )\b
+    """
+)
+REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}(?!&)")
+DOTNET_IO = re.compile(r"(?i)\[(system\.)?io\.file\]::")
+SEPARADORES = re.compile(r";|&&|\|\||\|")
+
+
+LITERAL = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+class Bloqueio(Exception):
+    pass
+
+
+def sem_literais(comando: str) -> str:
+    """Esvazia strings entre aspas antes de procurar canal de escrita.
+
+    `>` dentro de argumento citado nao redireciona nada, mas casava o padrao e
+    bloqueava trabalho legitimo: gravar decisao de arquitetura com
+    `--responder fluxo "Controller > Handler > Repo"` era recusado como
+    "escrita pelo shell", e em dominio de arquitetura a seta e a forma natural
+    de descrever fluxo. Esvaziar (em vez de remover) preserva as posicoes, entao
+    `echo "x" > f` continua com o `>` visivel e segue bloqueado.
+    """
+    return LITERAL.sub(lambda m: m.group(0)[0] * 2, comando)
+
+
+def segmentos(comando: str) -> list[str]:
+    return [p.strip() for p in SEPARADORES.split(comando) if p.strip()]
+
+
+def resolver_raiz(cwd: Path, alvo: Path | None) -> Path:
+    """Raiz do repositorio: a pasta que CONTEM `.harness/`, nao o diretorio da sessao.
+
+    Tomar o cwd como raiz era o defeito que bloqueava tudo quando a sessao estava dentro
+    de `.harness/`: ali `raiz/.harness` vira `.harness/.harness`, nenhum caminho casa a
+    lista livre, `trabalhos/` deixa de ser encontrado e ate a busca por trabalho aprovado
+    olha na pasta errada. O agente recebia "rode /reuso" para um problema de diretorio, e
+    concluia que o portao estava quebrado.
+
+    Procura na ordem: CLAUDE_PROJECT_DIR, o cwd, e a pasta do proprio alvo — subindo os
+    ancestrais de cada um. Sem achar, devolve o cwd e o portao segue fechando por falta
+    de trabalho aprovado, que e o comportamento seguro.
+    """
+    candidatos = []
+    env = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env:
+        candidatos.append(Path(env))
+    candidatos.append(cwd)
+    if alvo is not None:
+        candidatos.append(alvo if alvo.is_dir() else alvo.parent)
+    for base in candidatos:
+        try:
+            base = base.resolve()
+        except OSError:
+            continue
+        for p in (base, *base.parents):
+            if (p / ".harness").is_dir():
+                return p
+    return cwd
+
+
+def relativo_ao_harness(alvo: Path, raiz: Path) -> str | None:
+    try:
+        relativo = alvo.resolve().relative_to((raiz / ".harness").resolve())
+    except (ValueError, OSError):
+        return None
+    return relativo.as_posix()
+
+
+def trabalhos_aprovados(raiz: Path) -> list[Path]:
+    pasta = raiz / ".harness" / "trabalhos"
+    if not pasta.is_dir():
+        return []
+    aprovados = []
+    for arquivo in pasta.glob("*.md"):
+        texto = arquivo.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"^\s*veredito:\s*aprovado\s*$", texto, flags=re.MULTILINE):
+            aprovados.append(arquivo)
+    return aprovados
+
+
+SECAO_ARQUIVOS = re.compile(
+    r"^[#\s>*-]*\**\s*Arquivos\s+autorizados\b.*?$(.*?)(?=^\s*#|^\s*-\s*\*\*|\Z)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+
+
+def lista_fechada(texto: str) -> str | None:
+    """A secao `Arquivos autorizados` do dossie, quando existir.
+
+    O contrato de /reuso exige que o trabalho traga uma LISTA FECHADA de
+    arquivos. Casar o nome no documento inteiro nao e lista fechada: um dossie
+    que diga "nao altere `appsettings.json`" passava a AUTORIZAR appsettings.json,
+    porque o nome aparece ali. Restringir a secao resolve, e o fallback para o
+    documento inteiro existe so para nao invalidar trabalho aprovado antes desta
+    regra — ali a semantica antiga continua valendo.
+    """
+    achado = SECAO_ARQUIVOS.search(texto)
+    corpo = achado.group(1).strip() if achado else ""
+    return corpo or None
+
+
+def cita(texto: str, caminho: str, nome: str) -> bool:
+    return bool(
+        caminho in texto
+        or re.search(rf"(^|[\s`\"'(/]){re.escape(nome)}([\s`\"',)]|$)", texto)
+    )
+
+
+def autorizado_por_trabalho(alvo: Path, raiz: Path) -> Path | None:
+    try:
+        caminho = alvo.resolve().relative_to(raiz.resolve()).as_posix()
+    except ValueError:
+        caminho = alvo.as_posix()
+    nome = alvo.name
+    for trabalho in trabalhos_aprovados(raiz):
+        texto = trabalho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+        escopo = lista_fechada(texto) or texto
+        if cita(escopo, caminho, nome):
+            return trabalho
+    return None
+
+
+def julgar_escrita(alvo: Path, raiz: Path) -> None:
+    dentro = relativo_ao_harness(alvo, raiz)
+    if dentro is not None:
+        nome = Path(dentro).name
+        if nome in GERADOS:
+            raise Bloqueio(
+                f"{dentro} e GERADO pelo pipeline. Rode o script que o produz; "
+                "evento de overlay entra pelo planner, nunca por escrita direta."
+            )
+        if nome in SO_POR_SCRIPT:
+            raise Bloqueio(
+                f"{dentro} só muda pelo script que valida e guarda o hash das pontas: "
+                "`python .harness/curar_fluxo.py` (ou harness_curar_aresta / harness_aprovar_padrao)."
+            )
+        if nome in DO_INSTALADOR or nome.endswith(".py"):
+            raise Bloqueio(
+                f"{dentro} vem do instalador e e sobrescrito na proxima publicacao. "
+                "Edite o original em harness-core/ e reinstale."
+            )
+        if any(padrao.search(dentro) for padrao in PADROES_LIVRES):
+            return
+        raise Bloqueio(
+            f".harness/{dentro} nao e conhecimento humano conhecido pelo portao. "
+            "Se for GERADO ou do pipeline, nao escreva: rode o script que o produz. "
+            "So acrescente ao portao se for um artefato humano novo, e declare por que."
+        )
+    trabalho = autorizado_por_trabalho(alvo, raiz)
+    if trabalho is None:
+        try:
+            alvo.resolve().relative_to(raiz.resolve())
+            onde = str(alvo)
+        except (ValueError, OSError):
+            onde = f"{alvo} (fora do repositorio)"
+        raise Bloqueio(
+            f"escrita em {onde} sem trabalho aprovado que autorize este arquivo. "
+            f"Raiz do repositorio: {raiz}. "
+            "Rode /reuso ate `veredito: aprovado` com a lista fechada de arquivos e depois /implementar."
+        )
+
+
+def julgar_shell(comando: str) -> None:
+    for segmento in segmentos(sem_literais(comando)):
+        if DOTNET_IO.search(segmento) or REDIRECIONAMENTO.search(segmento):
+            raise Bloqueio(
+                "escrita em arquivo pelo shell (redirecionamento ou IO.File). "
+                "Use Write/Edit: so eles passam pelo portao."
+            )
+        if COMANDOS_DE_ESCRITA.match(segmento):
+            raise Bloqueio(
+                f"comando de escrita pelo shell bloqueado: {segmento.split()[0]}. Use Write/Edit."
+            )
+
+
+def main() -> int:
+    try:
+        entrada = json.load(sys.stdin)
+        ferramenta = entrada.get("tool_name", "")
+        argumentos = entrada.get("tool_input") or {}
+        cwd = Path(entrada.get("cwd") or ".")
+        if ferramenta in FERRAMENTAS_DE_ESCRITA:
+            caminho = argumentos.get("file_path") or argumentos.get("notebook_path")
+            if not caminho:
+                raise Bloqueio(f"{ferramenta} sem file_path: portao nao consegue julgar o alvo.")
+            alvo = Path(caminho)
+            alvo = alvo if alvo.is_absolute() else cwd / alvo
+            julgar_escrita(alvo, resolver_raiz(cwd, alvo))
+        elif ferramenta in FERRAMENTAS_DE_SHELL:
+            julgar_shell(argumentos.get("command", ""))
+        return 0
+    except Bloqueio as erro:
+        print(f"portao do harness: {erro}", file=sys.stderr)
+        return 2
+    except Exception as erro:  # falha fechada: portao quebrado nao libera escrita
+        print(f"portao do harness falhou ({erro.__class__.__name__}: {erro}); escrita negada", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

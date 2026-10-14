@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "harness": {
+      "type": "stdio",
+      "command": "python",
+      "args": [".harness/mcp_harness.py"],
+      "timeout": 30000
+    }
+  }
+}

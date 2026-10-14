@@ -1,0 +1,54 @@
+{
+  "schema_version": 2,
+  "taxonomia": "mapeamento-semantico-v2",
+  "ordem": [
+    "forte",
+    "medio",
+    "economico",
+    "deterministico"
+  ],
+  "execucao": {
+    "paralelismo": 3,
+    "chars_por_token_estimado": 3,
+    "chars_por_evento_estimado": 1000,
+    "saida_tokens_maximo_particao": 48000
+  },
+  "escalonamento_excepcional": {
+    "agente": "mapear-excepcional",
+    "modelo": "claude-opus-5",
+    "acionamento": "somente-escalonamento-sonnet",
+    "concorrente": false,
+    "contexto_tokens_alvo": 120000,
+    "contexto_tokens_maximo": 150000
+  },
+  "tiers": {
+    "forte": {
+      "modelo": "claude-sonnet-5",
+      "contexto_tokens_alvo": 160000,
+      "contexto_tokens_maximo": 200000,
+      "paralelismo": 3,
+      "finalidade": "regras, alto impacto, alta ambiguidade e ancoras fortes; Opus somente por escalonamento excepcional"
+    },
+    "medio": {
+      "modelo": "claude-haiku-4.5",
+      "contexto_tokens_alvo": 160000,
+      "contexto_tokens_maximo": 200000,
+      "paralelismo": 3,
+      "finalidade": "orquestracao, integracoes, contratos executaveis, testes comportamentais e transformacoes; escala ao forte por regra densa em vez de encarecer o tier inteiro"
+    },
+    "economico": {
+      "modelo": "claude-haiku-4.5",
+      "contexto_tokens_alvo": 160000,
+      "contexto_tokens_maximo": 200000,
+      "paralelismo": 3,
+      "finalidade": "estruturas simples delegadas, auxiliares, scaffolding e ruido preservado"
+    },
+    "deterministico": {
+      "modelo": null,
+      "contexto_tokens_alvo": 0,
+      "contexto_tokens_maximo": 0,
+      "paralelismo": 0,
+      "finalidade": "somente casos integralmente comprovados pelo catalogo tecnico, sem anotacao semantica pendente"
+    }
+  }
+}

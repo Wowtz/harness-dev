@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Teste de ponta a ponta da ingestão de envelopes do /mapear, num repositório sintético.
+
+Monta um repo C# pequeno num diretório temporário, instala o núcleo de
+`harness-core/` na `.harness/` dele, roda extrair → planejar de verdade e
+exercita, com os defeitos que já aconteceram em campanha real:
+
+- validação que lista TODOS os erros de uma vez (--validar-eventos), sem escrever;
+- normalização determinística (bajo→baixo, Médio→medio, origen→origem) e
+  preenchimento das constantes pelo planner;
+- `revisado=true` sem nenhuma evidência arquivo:linha é recusado (mapa fabricado);
+- aplicação por unidade: as íntegras entram, as com defeito ficam no envelope;
+- planner e extrator recusam rodar com envelope pendente, e o escape funciona;
+- ferramentas MCP harness_validar_envelope e harness_gravar_eventos, e a
+  paridade entre o schema da ferramenta e o domínio do planner;
+- impacto separado por salto;
+- avaliar_mapeamento.py contra um gabarito.
+
+Não toca em nenhum repositório real. Uso: python testar_envelope.py
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import typing
+from pathlib import Path
+
+NUCLEO = Path(__file__).resolve().parent.parent / "harness-core"
+UTF8 = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+falhas = 0
+
+for _fluxo in (sys.stdout, sys.stderr):
+    try:
+        _fluxo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
+
+def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
+    global falhas
+    falhas += not condicao
+    print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
+
+
+SERVICO = '''namespace Loja.{ns}
+{{
+    public class {nome}Service
+    {{
+        public decimal Calcular{nome}(decimal valor, int quantidade)
+        {{
+            if (valor < 0) throw new System.ArgumentException("valor");
+            if (quantidade <= 0) throw new System.InvalidOperationException("quantidade");
+            var total = valor * quantidade;
+            if (total > 1000) total = total * 0.9m;
+            return total;
+        }}
+
+        public bool Validar{nome}(string codigo, decimal limite)
+        {{
+            if (string.IsNullOrWhiteSpace(codigo)) throw new System.ArgumentException("codigo");
+            if (limite > 5000 && codigo.StartsWith("X")) return false;
+            return codigo.Length > 3;
+        }}
+    }}
+}}
+'''
+
+
+MEDIATR = '''namespace Loja.Mediacao
+{
+    public interface IMediator { object Send(object pedido); }
+    public abstract class CommandHandlerBase<TCmd, TResp> { protected abstract TResp HandleRequest(TCmd comando); }
+    public abstract class TarefaBase<TPedido> { public abstract void Execute(TPedido pedido); }
+
+    public class CriarPedidoCommand { public decimal Valor { get; set; } }
+
+    public class CriarPedidoCommandHandler : CommandHandlerBase<CriarPedidoCommand, bool>
+    {
+        protected override bool HandleRequest(CriarPedidoCommand comando)
+        {
+            if (comando.Valor <= 0) throw new System.ArgumentException("valor");
+            return comando.Valor > 100;
+        }
+    }
+}
+'''
+
+# Lacuna que se repete: handlers que não se chamam *Handler e herdam de uma base
+# que a heurística não reconhece. Só um padrão aprovado liga os três.
+TAREFA = '''namespace Loja.Mediacao
+{{
+    public class Exportar{n}Pedido {{ }}
+
+    public class Exportar{n}Processor : TarefaBase<Exportar{n}Pedido>
+    {{
+        public override void Execute(Exportar{n}Pedido pedido)
+        {{
+            if (pedido == null) throw new System.ArgumentNullException(nameof(pedido));
+        }}
+    }}
+}}
+'''
+
+CONTROLLER = '''namespace Loja.Api
+{
+    [Microsoft.AspNetCore.Mvc.Route("api/pedidos")]
+    public class PedidosController : Microsoft.AspNetCore.Mvc.ControllerBase
+    {
+        private readonly Loja.Mediacao.IMediator _mediator;
+        public PedidosController(Loja.Mediacao.IMediator mediator) { _mediator = mediator; }
+
+        [Microsoft.AspNetCore.Mvc.HttpPost]
+        public object Criar(decimal valor) => _mediator.Send(new Loja.Mediacao.CriarPedidoCommand { Valor = valor });
+
+        [Microsoft.AspNetCore.Mvc.HttpGet("relatorio")]
+        public object Relatorio() => _mediator.Send(new Loja.Mediacao.ExportarRelatorioPedido());
+
+        [Microsoft.AspNetCore.Mvc.HttpGet("nota")]
+        public object Nota() => _mediator.Send(new Loja.Mediacao.ExportarNotaPedido());
+
+        [Microsoft.AspNetCore.Mvc.HttpGet("etiqueta")]
+        public object Etiqueta() => _mediator.Send(new Loja.Mediacao.ExportarEtiquetaPedido());
+    }
+}
+'''
+
+
+def montar_repo(raiz: Path) -> None:
+    src = raiz / "src" / "Loja"
+    src.mkdir(parents=True)
+    for nome in ("Pedido", "Pagamento", "Estoque", "Frete"):
+        (src / f"{nome}Service.cs").write_text(SERVICO.format(ns=nome + "s", nome=nome), encoding="utf-8")
+    (src / "Mediacao.cs").write_text(MEDIATR, encoding="utf-8")
+    for n in ("Relatorio", "Nota", "Etiqueta"):
+        (src / f"Exportar{n}Processor.cs").write_text(TAREFA.format(n=n), encoding="utf-8")
+    (src / "PedidosController.cs").write_text(CONTROLLER, encoding="utf-8")
+    (src / "Loja.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+        "</PropertyGroup></Project>\n", encoding="utf-8")
+    shutil.copytree(NUCLEO, raiz / ".harness", ignore=shutil.ignore_patterns("__pycache__"))
+    for comando in (["git", "init", "-q"], ["git", "add", "-A", "src"],
+                    ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+        subprocess.run(comando, cwd=raiz, **UTF8)
+    (raiz / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
+
+
+def main() -> int:
+    tmp = Path(tempfile.mkdtemp(prefix="harness-envelope-"))
+    try:
+        return executar(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def executar(raiz: Path) -> int:
+    pasta = raiz / ".harness"
+    montar_repo(raiz)
+
+    def py(script: str, *args: str):
+        return subprocess.run([sys.executable, str(pasta / script), *args], cwd=raiz, **UTF8)
+
+    print("=== pipeline no repo sintético")
+    for etapa in ("extrair.py", "planejar_mapeamento.py"):
+        r = py(etapa)
+        checar(f"{etapa} roda", r.returncode == 0, r.stderr[-400:])
+        if r.returncode:
+            return 1
+    recorte = py("planejar_mapeamento.py", "--prompt-particao", "1").stdout
+    cabecalho = json.loads(re.search(r'^\s*(\{"schema_version".*\})\s*$', recorte, re.M).group(1))
+    envelope = raiz / re.search(r"envelope \(grave exatamente aqui\): (\S+)", recorte).group(1)
+    # As unidades se espalham pelas partições (paralelismo). O planner exige que a
+    # unidade seja da campanha, não da partição, então o teste junta todas.
+    recortes, indice = [recorte], 2
+    while True:
+        r = py("planejar_mapeamento.py", "--prompt-particao", str(indice))
+        if r.returncode:
+            break
+        recortes.append(r.stdout)
+        indice += 1
+    por_unidade: dict[str, list] = {}
+    for texto in recortes:
+        for u, s, h, arq, lin in re.findall(
+                r"unidade_id: (\S+)\n\s+simbolo:\s+(\S+)\n\s+hash:\s+(\S+)\n\s+em:\s+(\S+):(\d+)", texto):
+            por_unidade.setdefault(u, []).append((s, h, f"{Path(arq).name}:{lin}"))
+    # Os casos plantam defeitos no 1º e 2º símbolo da unidade: só servem unidades com 2+.
+    unidades = [u for u in por_unidade if len(por_unidade[u]) >= 2]
+    checar("campanha com ao menos 4 unidades", len(unidades) >= 4, str(len(unidades)))
+    checar("cabeçalho do recorte traz agente e modelo", {"agente", "modelo"} <= set(cabecalho))
+    checar("recorte avisa a regra do arquivo:linha", "revisado=true exige" in recorte)
+    if len(unidades) < 4:
+        return 1
+    A, B, C, D = unidades[:4]
+
+    def evento(u, s, h, ancora, **extra):
+        base = {"unidade_id": u, "simbolo": s, "hash": h, "classe": "regra", "risco": "medio",
+                "ambiguidade": "baixo", "impacto": "medio", "confianca": "lido", "tier": "forte",
+                "evidencias": [f"{ancora} valida entrada e lança exceção", "regra de desconto acima de 1000"],
+                "resumo": "Calcula e valida valores do domínio, lido no teste.", "revisado": True}
+        base.update(extra)
+        return base
+
+    linhas = [json.dumps(cabecalho, ensure_ascii=False)]
+    for i, (s, h, anc) in enumerate(por_unidade[A]):
+        ev = evento(A, s, h, anc)
+        if i == 0:
+            ev.update(risco="bajo", impacto="Médio", taxonomia="estrutura",
+                      resumo="Devuelve el total con los descuentos del archivo.")
+            ev["origen"] = "agente:mapear-forte"
+        linhas.append(json.dumps(ev, ensure_ascii=False))
+    for i, (s, h, anc) in enumerate(por_unidade[B]):
+        linha = json.dumps(evento(B, s, h, anc), ensure_ascii=False)
+        linhas.append(linha.replace('"classe":', '"modelo":"classe":', 1) if i == 0 else linha)
+    for i, (s, h, anc) in enumerate(por_unidade[C]):
+        ev = evento(C, s, h, anc)
+        if i == 0:
+            ev["classe"] = "consulta"
+        if i == 1:
+            ev["evidencias"] = ["copiado do palpite do planner", "sem âncora nenhuma"]
+        linhas.append(json.dumps(ev, ensure_ascii=False))
+    for i, (s, h, anc) in enumerate(por_unidade[D]):
+        linhas.append(json.dumps(evento(D, s, "000000000000" if i == 0 else h, anc), ensure_ascii=False))
+    envelope.write_text("\n".join(linhas) + "\n", encoding="utf-8")
+    overlay = pasta / "mapa-semantico.jsonl"
+    linhas_overlay = len(overlay.read_text(encoding="utf-8").splitlines())
+    bytes_envelope = envelope.read_bytes()
+
+    print("\n=== --validar-eventos: todos os erros de uma vez, sem escrever")
+    r = py("planejar_mapeamento.py", "--validar-eventos", str(envelope))
+    checar("sai com 2", r.returncode == 2, r.stdout[-300:] + r.stderr[-300:])
+    checar("lista os 4 erros", "erros (4)" in r.stdout, r.stdout[:400])
+    checar("JSON inválido", "JSON inválido" in r.stdout)
+    checar("classe fora do domínio", "classe deve ser um de" in r.stdout)
+    checar("mapa fabricado recusado", "revisado=true exige" in r.stdout)
+    checar("hash não atual", "não é atual" in r.stdout)
+    for trecho in ("'bajo' → 'baixo'", "'Médio' → 'medio'", "'origen' → 'origem'",
+                   "taxonomia 'estrutura'", "espanhol"):
+        checar(f"normaliza/avisa {trecho}", trecho in r.stdout)
+    checar("não escreveu no envelope", envelope.read_bytes() == bytes_envelope)
+    checar("não escreveu no overlay", len(overlay.read_text(encoding="utf-8").splitlines()) == linhas_overlay)
+
+    print("\n=== com envelope pendente, planner e extrator recusam")
+    r = py("planejar_mapeamento.py")
+    checar("planner recusa (2)", r.returncode == 2 and envelope.name in r.stderr, r.stderr[-300:])
+    r = py("extrair.py")
+    checar("extrator recusa (2)", r.returncode == 2 and envelope.name in r.stderr, r.stderr[-300:])
+    r = py("extrair.py", "--impacto", por_unidade[A][1][0])
+    checar("consulta --impacto não é travada", r.returncode == 0, r.stderr[-300:])
+    # O método tem ao menos o dono (a classe) como dependente de salto 1.
+    checar("impacto separado por salto", "## salto 1" in r.stdout, r.stdout[:300])
+
+    print("\n=== --aplicar-eventos parcial")
+    r = py("planejar_mapeamento.py", "--aplicar-eventos", str(envelope))
+    checar("sai com 3", r.returncode == 3, r.stdout[-300:] + r.stderr[-300:])
+    novos = [json.loads(l) for l in overlay.read_text(encoding="utf-8").splitlines()[linhas_overlay:]]
+    checar("só a unidade A entrou", {e["unidade_id"] for e in novos} == {A})
+    checar("todos os eventos de A", len(novos) == len(por_unidade[A]))
+    primeiro = next(e for e in novos if e["simbolo"] == por_unidade[A][0][0])
+    checar("risco normalizado", primeiro["risco"] == "baixo")
+    checar("origem/agente/modelo herdados", primeiro.get("origem") == "agente:mapear-forte"
+           and primeiro.get("agente") == "mapear-forte" and bool(primeiro.get("modelo")))
+    checar("taxonomia constante", primeiro["taxonomia"] == "mapeamento-semantico-v2")
+    residual = envelope.read_text(encoding="utf-8").splitlines()
+    esperado = 1 + sum(len(por_unidade[u]) for u in (B, C, D))
+    checar("residual = cabeçalho + B, C, D", len(residual) == esperado, f"{len(residual)} != {esperado}")
+
+    print("\n=== MCP: validar, paridade do schema e gravação estruturada")
+    spec = importlib.util.spec_from_file_location("mcp_teste", pasta / "mcp_harness.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    pm = m._planner(pasta)
+    saida = m.harness_validar_envelope(str(envelope), raiz=str(raiz))
+    checar("harness_validar_envelope lista os 4 erros", "erros (4)" in saida, saida[:300])
+    campos = m.EventoMapa.model_fields
+    for campo, dominio in (("classe", pm.CLASSES), ("tier", pm.TIERS), ("risco", pm.NIVEIS),
+                           ("confianca", pm.CONFIANCAS)):
+        checar(f"schema da ferramenta = domínio do planner: {campo}",
+               set(typing.get_args(campos[campo].annotation)) == set(dominio))
+    try:
+        m.EventoMapa(**evento(A, "x", "y", "Pedido.cs:1", risco="bajo"))
+        checar("schema recusa 'bajo' antes de chegar ao planner", False)
+    except Exception:
+        checar("schema recusa 'bajo' antes de chegar ao planner", True)
+
+    # corrige o residual e reaplica: tudo entra, envelope some
+    corrigidas = [residual[0]]
+    for linha in residual[1:]:
+        ev = json.loads(linha.replace('"modelo":"classe":', '"classe":'))
+        if ev.get("classe") == "consulta":
+            ev["classe"] = "regra"
+        if not any(re.search(r"\.\w+:\d+", x) for x in ev["evidencias"]):
+            ev["evidencias"] = [next(a for s, _, a in por_unidade[ev["unidade_id"]] if s == ev["simbolo"])]
+        if ev["hash"] == "000000000000":
+            ev["hash"] = next(h for s, h, _ in por_unidade[D] if s == ev["simbolo"])
+        corrigidas.append(json.dumps(ev, ensure_ascii=False))
+    envelope.write_text("\n".join(corrigidas) + "\n", encoding="utf-8")
+    r = py("planejar_mapeamento.py", "--aplicar-eventos", str(envelope))
+    checar("reaplicado sai com 0", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    checar("envelope apagado", not envelope.exists())
+    total = len(overlay.read_text(encoding="utf-8").splitlines()) - linhas_overlay
+    checar("overlay recebeu as 4 unidades", total == sum(len(por_unidade[u]) for u in (A, B, C, D)), str(total))
+
+    gravar = envelope.with_name(envelope.name.replace("-p1.jsonl", "-p9.jsonl"))
+    (s0, h0, a0), (s1, h1, _a1) = por_unidade[A][0], por_unidade[A][1]
+    saida = m.harness_gravar_eventos(
+        str(gravar), "mapear-forte", "claude-sonnet-5",
+        [m.EventoMapa(**evento(A, s0, h0, a0)),
+         m.EventoMapa(**evento(A, s1, h1, "x", evidencias=["sem âncora"]))],
+        raiz=str(raiz))
+    checar("gravar_eventos aceita o válido e recusa o fabricado", "gravados: 1 · recusados: 1" in saida, saida[:400])
+    conteudo = gravar.read_text(encoding="utf-8").splitlines() if gravar.exists() else []
+    checar("envelope criado com cabeçalho agente/modelo",
+           len(conteudo) == 2 and json.loads(conteudo[0]).get("agente") == "mapear-forte")
+    saida = m.harness_gravar_eventos(str(gravar), "mapear-forte", "claude-sonnet-5",
+                                     [m.EventoMapa(**evento(A, s0, h0, a0))], raiz=str(raiz))
+    checar("gravar_eventos recusa duplicado", "gravados: 0 · recusados: 1" in saida, saida[:300])
+    r = py("planejar_mapeamento.py", "--validar-eventos", str(gravar))
+    checar("o que a ferramenta gravou passa na validação", r.returncode == 0, r.stdout[-300:])
+    checar("gravar_eventos recusa caminho fora de eventos-*",
+           m.harness_gravar_eventos(str(pasta / "anotacoes.md"), "a", "b", [], raiz=str(raiz)).startswith("recusado"))
+
+    print("\n=== escape deliberado com envelope pendente")
+    r = py("extrair.py", "--ignorar-envelopes-pendentes")
+    checar("extrator com --ignorar-envelopes-pendentes roda", r.returncode == 0, r.stderr[-300:])
+    r = py("planejar_mapeamento.py", "--ignorar-envelopes-pendentes")
+    checar("planner com --ignorar-envelopes-pendentes roda", r.returncode == 0, r.stderr[-300:])
+    gravar.unlink(missing_ok=True)
+
+    print("\n=== avaliar_mapeamento.py")
+    gabarito = [{"simbolo": s, "hash": h, "classe": "regra", "tier": "forte"} for s, h, _ in por_unidade[A]]
+    gabarito[0]["tier"] = "deterministico"
+    (pasta / "gabarito-mapeamento.jsonl").write_text(
+        "\n".join(json.dumps(g, ensure_ascii=False) for g in gabarito) + "\n", encoding="utf-8")
+    r = py("avaliar_mapeamento.py")
+    checar("avaliação roda", r.returncode == 0, r.stderr[-300:])
+    checar("mede o modelo que gravou", "claude-sonnet-5 (mapear-forte)" in r.stdout, r.stdout[:400])
+    checar("aponta tier acima do gabarito", "deterministico→forte" in r.stdout, r.stdout[-400:])
+    r = py("avaliar_mapeamento.py", "--sugerir", "3")
+    checar("--sugerir imprime rascunho", r.returncode == 0 and '"nota": "RASCUNHO' in r.stdout, r.stderr[-300:])
+
+    print("\n=== envelope vazio (partição abortada antes do 1º byte) não trava nada")
+    vazio = pasta / "eventos-campanha-abortada-onda-1-p2.jsonl"
+    vazio.write_bytes(b"")
+    r = py("extrair.py")
+    checar("extrator roda com envelope vazio", r.returncode == 0, r.stderr[-300:])
+    r = py("planejar_mapeamento.py")
+    checar("planner roda com envelope vazio", r.returncode == 0, r.stderr[-300:])
+    checar("preflight MCP não acusa envelope vazio",
+           "envelope pendente" not in asyncio.run(m.harness_preflight(raiz=str(raiz))))
+    vazio.write_text('{"schema_version":2}\n', encoding="utf-8")
+    r = py("planejar_mapeamento.py")
+    checar("com conteúdo, volta a travar", r.returncode == 2, r.stderr[-300:])
+    vazio.unlink()
+
+    print("\n=== fluxo pelo MediatR: base genérica, padrão aprovado e ligação curada")
+    r = py("extrair.py", "--fluxo", "POST /api/pedidos")
+    checar("handler por base genérica é ligado", "trata-casada (base-generica)" in r.stdout, r.stdout[-600:])
+    checar("o roteiro desce até o método que trata", "trata (método)" in r.stdout and "HandleRequest" in r.stdout,
+           r.stdout[-600:])
+    r = py("extrair.py", "--fluxo", "GET /api/pedidos/relatorio")
+    checar("lacuna sem padrão continua aberta", "handler fora do mapa" in r.stdout, r.stdout[-400:])
+    r = py("curar_fluxo.py", "--sugerir-padroes")
+    checar("sugere o padrão da lacuna repetida", "base TarefaBase · argumento 1 · 3 handler(s)" in r.stdout, r.stdout)
+    r = py("curar_fluxo.py", "--padrao-base", "TarefaBase", "--trata-argumento", "1", "--aprovado-por", "agente:x")
+    checar("agente não aprova padrão", r.returncode == 2 and "recusado" in r.stdout, r.stdout)
+    r = py("curar_fluxo.py", "--padrao-base", "TarefaBase", "--trata-argumento", "1", "--aprovado-por", "Walter")
+    checar("humano aprova padrão", r.returncode == 0, r.stdout + r.stderr)
+    r = py("extrair.py")
+    checar("extração com padrão roda", r.returncode == 0, r.stderr[-300:])
+    r = py("extrair.py", "--fluxo", "GET /api/pedidos/relatorio")
+    checar("padrão aprovado fecha a lacuna", "trata-casada (padrao)" in r.stdout and "Execute" in r.stdout,
+           r.stdout[-600:])
+
+    catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+    ids = {n["id"] for n in catalogo["nos"]}
+    relatorio = next(i for i in ids if i.startswith("Loja.Api.PedidosController.Relatorio"))
+    frete = next(i for i in ids if i.startswith("Loja.Fretes.FreteService.CalcularFrete"))
+    r = py("curar_fluxo.py", "--de", relatorio, "--para", frete, "--tipo", "chama",
+           "--evidencia", "sem âncora", "--autor", "agente:teste")
+    checar("curadoria exige arquivo:linha", r.returncode == 2 and "arquivo:linha" in r.stdout, r.stdout)
+    r = py("curar_fluxo.py", "--de", relatorio, "--para", frete, "--tipo", "chama",
+           "--evidencia", "PedidosController.cs:14 calcula o frete por reflexão", "--autor", "agente:teste")
+    checar("curadoria com evidência grava", r.returncode == 0, r.stdout + r.stderr)
+    r = py("extrair.py", "--fluxo", "GET /api/pedidos/relatorio")
+    checar("ligação curada vale na hora, sem reextrair", "chama (curada)" in r.stdout and "CalcularFrete" in r.stdout,
+           r.stdout[-600:])
+    frete_cs = raiz / "src" / "Loja" / "FreteService.cs"
+    frete_cs.write_text(frete_cs.read_text(encoding="utf-8").replace("total * 0.9m", "total * 0.8m"), encoding="utf-8")
+    r = py("extrair.py")
+    checar("código mudou: extração avisa curada suspeita", "arestas curadas suspeitas: 1" in r.stdout, r.stdout[-400:])
+    r = py("curar_fluxo.py", "--listar-suspeitas")
+    checar("suspeita listada com o motivo", "mudou desde a curadoria" in r.stdout, r.stdout)
+    r = py("extrair.py", "--fluxo", "GET /api/pedidos/relatorio")
+    checar("ligação suspeita sai do fluxo", "chama (curada)" not in r.stdout, r.stdout[-400:])
+    saida = m.harness_curar_aresta(relatorio, frete, "chama", "sem âncora", "agente:teste", raiz=str(raiz))
+    checar("MCP: curadoria recusa sem arquivo:linha", saida.startswith("recusado"), saida)
+    saida = m.harness_aprovar_padrao("Outra", 1, "agente:teste", raiz=str(raiz))
+    checar("MCP: agente não aprova padrão", saida.startswith("recusado"), saida)
+
+    print("\n=== power: servidor fora do repo descobre a raiz pela pasta aberta")
+    resultados = asyncio.run(sessao_power(pasta / "mcp_harness.py", raiz))
+    checar("sem raiz, a busca ensina o caminho em vez de mandar ler à mão",
+           "harness_preflight sem argumentos" in resultados["antes"], resultados["antes"][:300])
+    checar("preflight sem argumentos descobre o repo", "descoberta pelo workspace" in resultados["preflight"],
+           resultados["preflight"][:300])
+    checar("depois disso as ferramentas funcionam sem raiz", "acertos" in resultados["depois"], resultados["depois"][:300])
+
+    print(f"\nfalhas: {falhas}")
+    return 1 if falhas else 0
+
+
+async def sessao_power(servidor: Path, raiz: Path) -> dict:
+    """Simula o power do Kiro: servidor rodando na pasta do power, cliente informando a pasta aberta."""
+    import warnings
+    from mcp import ClientSession, StdioServerParameters, types
+    from mcp.client.stdio import stdio_client
+    fora = Path(tempfile.mkdtemp(prefix="power-"))
+    shutil.copy2(servidor, fora / "mcp_harness.py")
+
+    async def raizes(_contexto):
+        return types.ListRootsResult(roots=[types.Root(uri=raiz.resolve().as_uri(), name="repo")])
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            parametros = StdioServerParameters(command=sys.executable, args=[str(fora / "mcp_harness.py")],
+                                               cwd=str(fora), env={**os.environ, "HARNESS_HOME": str(fora)})
+            async with stdio_client(parametros) as (leitura, escrita):
+                async with ClientSession(leitura, escrita, list_roots_callback=raizes) as sessao:
+                    await sessao.initialize()
+                    antes = await sessao.call_tool("harness_buscar", {"termos": "pedido"})
+                    preflight = await sessao.call_tool("harness_preflight", {})
+                    depois = await sessao.call_tool("harness_buscar", {"termos": "pedido", "limite": 2})
+        return {"antes": antes.content[0].text, "preflight": preflight.content[0].text, "depois": depois.content[0].text}
+    finally:
+        shutil.rmtree(fora, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

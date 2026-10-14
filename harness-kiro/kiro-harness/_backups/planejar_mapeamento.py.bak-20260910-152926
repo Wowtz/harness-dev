@@ -1,0 +1,4035 @@
+#!/usr/bin/env python3
+"""Planeja a leitura semântica do catálogo técnico por capacidade de modelo.
+
+O programa é determinístico fora do campo ``quando``. Ele não modifica o
+catálogo nem documentos humanos: lê sinais técnicos e um overlay append-only e
+publica plano, relatório de reclassificações e telemetria operacional.
+
+Uso:
+  python .harness/planejar_mapeamento.py
+  python .harness/planejar_mapeamento.py --raiz C:\\repo
+  python .harness/planejar_mapeamento.py --raiz C:\\repo --sem-telemetria
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCHEMA = 2
+TAXONOMIA_PADRAO = "mapeamento-semantico-v2"
+CLASSES = (
+    "regra", "orquestracao", "integracao", "transformacao", "estado",
+    "estrutura", "auxiliar", "ruido", "desconhecido",
+)
+TIERS = ("forte", "medio", "economico", "deterministico")
+NIVEIS = ("alto", "medio", "baixo")
+CONFIANCAS = ("deterministico", "lido", "humano")
+TIPOS_ESTRUTURA = {
+    "contrato", "interface", "record", "struct", "enum", "type", "schema",
+}
+TIPOS_INTEGRACAO = {
+    "endpoint", "chamada-http", "mensageria", "repositorio", "consumer",
+}
+TIPOS_ORQUESTRACAO = {
+    "controller", "component", "entrypoint", "module", "directive", "handler",
+}
+TIPOS_CONTAINER = {
+    "classe", "record", "interface", "struct", "enum", "type", "controller",
+    "handler", "mensageria", "repositorio", "servico", "contrato", "component",
+    "module", "modulo", "directive", "schema",
+}
+TIPOS_CONTAINER_COM_AGREGADO = {
+    "classe", "record", "interface", "struct", "enum", "type", "controller",
+    "handler", "mensageria", "repositorio", "servico", "contrato", "component",
+    "module", "directive",
+}
+TIPOS_MEMBRO_DECLARATIVO = {
+    "campo", "propriedade", "evento", "assinatura", "interface", "record", "struct",
+    "enum", "type", "contrato", "schema",
+}
+TIPOS_CS_ASSINADOS = {"metodo", "endpoint", "construtor", "indexer"}
+LINGUAGENS_ECMA = {"ts", "tsx", "js", "jsx", "mjs", "cjs"}
+CHAVES_SINAIS = {
+    "condicionais", "loops", "excecoes", "calculos", "literais", "chamadas",
+    "side_effects",
+}
+METRICAS_AST_SOMAVEIS = (
+    "condicionais", "loops", "excecoes", "throws", "calculos", "operadores",
+    "operadores_booleanos", "literais", "chamadas", "awaits", "yields",
+    "retornos", "atribuicoes", "complexidade_ciclomatica", "tem_corpo",
+    "declarativo",
+)
+CHAVES_METRICAS_AST = set(METRICAS_AST_SOMAVEIS) | {
+    "profundidade_controle", "origem", "side_effects",
+}
+ORIGENS_METRICAS_AST = {"ast", "regex", "mista"}
+CHAVES_PARSE_HEALTH = {"origem", "ok", "has_error", "errors", "missing"}
+ORDEM_CAPACIDADE_TIER = {
+    "deterministico": 0, "economico": 1, "medio": 2, "forte": 3,
+}
+CAMPOS_GERACAO = {"id", "origem", "head", "dirty", "catalogo_hash"}
+MARCADORES_INCERTOS = re.compile(
+    r"\[(?:inferido)\]|\b(?:STALE|REMOVIDO|suspeit[oa]|otimista|fora-do-mapa)\b",
+    re.IGNORECASE,
+)
+
+
+class ErroPlanejamento(ValueError):
+    """Entrada incompatível com o contrato do planejador."""
+
+
+def agora() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_PROGRESSO_INICIO: float | None = None
+_PROGRESSO_ULTIMO = 0.0
+_PROGRESSO_INTERVALO_SEGUNDOS = 5.0
+
+
+def _registrar_progresso(
+    etapa: str, atual: int | None = None, total: int | None = None,
+    detalhe: str | None = None, *, forcar: bool = False,
+) -> None:
+    """Emite heartbeat limitado no stderr sem alterar os artefatos gerados."""
+    import time
+
+    global _PROGRESSO_INICIO, _PROGRESSO_ULTIMO
+    instante = time.monotonic()
+    if _PROGRESSO_INICIO is None:
+        _PROGRESSO_INICIO = instante
+    if not forcar and instante - _PROGRESSO_ULTIMO < _PROGRESSO_INTERVALO_SEGUNDOS:
+        return
+    _PROGRESSO_ULTIMO = instante
+    decorrido = max(0, int(instante - _PROGRESSO_INICIO))
+    horas, resto = divmod(decorrido, 3600)
+    minutos, segundos = divmod(resto, 60)
+    partes = [f"[planner +{horas:02d}:{minutos:02d}:{segundos:02d}] {etapa}"]
+    if atual is not None and total is not None:
+        percentual = 100.0 if total == 0 else min(100.0, max(0.0, atual * 100.0 / total))
+        partes.append(f"{atual}/{total} ({percentual:.1f}%)")
+    if detalhe:
+        partes.append(detalhe)
+    print(" | ".join(partes), file=sys.stderr, flush=True)
+
+
+def ler_json(caminho: Path, obrigatorio: bool = True) -> Any:
+    if not caminho.exists():
+        if obrigatorio:
+            raise ErroPlanejamento(f"arquivo obrigatório ausente: {caminho}")
+        return None
+    try:
+        return json.loads(caminho.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ErroPlanejamento(f"JSON inválido em {caminho}: {exc}") from exc
+
+
+def ler_texto(caminho: Path) -> str:
+    try:
+        return caminho.read_text(encoding="utf-8-sig") if caminho.exists() else ""
+    except OSError as exc:
+        raise ErroPlanejamento(f"não foi possível ler {caminho}: {exc}") from exc
+
+
+class BloqueioExclusivoPlanejamento:
+    """Compartilha o lock transacional do overlay com o extrator."""
+
+    def __init__(self, pasta: Path):
+        self.caminho = pasta / "mapa-semantico.jsonl.lock"
+        self._criado = False
+        self._identidade: tuple[int, int] | None = None
+
+    def _remover_se_criador(self) -> None:
+        """Nunca remove um lock que tenha sido substituído após sua criação."""
+        try:
+            if not self._criado or self._identidade is None:
+                return
+            try:
+                atual = os.stat(self.caminho, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if (atual.st_dev, atual.st_ino) == self._identidade:
+                self.caminho.unlink()
+        finally:
+            self._criado = False
+            self._identidade = None
+
+    def __enter__(self):
+        self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            descritor = os.open(
+                self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600,
+            )
+        except FileExistsError as exc:
+            raise ErroPlanejamento(
+                "planejamento abortado sem escrever: lock transacional ativo em "
+                f"{self.caminho}"
+            ) from exc
+        except OSError as exc:
+            raise ErroPlanejamento(
+                f"não foi possível criar lock exclusivo {self.caminho}: {exc}"
+            ) from exc
+        criado = os.fstat(descritor)
+        self._criado = True
+        self._identidade = (criado.st_dev, criado.st_ino)
+        try:
+            os.write(
+                descritor,
+                f"pid={os.getpid()} quando={agora()}\n".encode("utf-8"),
+            )
+            os.fsync(descritor)
+        except Exception:
+            self._remover_se_criador()
+            raise
+        finally:
+            os.close(descritor)
+        return self
+
+    def __exit__(self, _tipo, _valor, _traceback):
+        self._remover_se_criador()
+        return False
+
+
+def _ordem_publicacao(caminho: Path) -> tuple[int, str]:
+    """Telemetria é sempre o último destino publicado no lote."""
+    return (int(caminho.name == "telemetria-mapeamento.jsonl"), str(caminho))
+
+
+def validar_plano_publicacao(conteudos: dict[Path, str]) -> None:
+    for caminho, conteudo in conteudos.items():
+        if not isinstance(conteudo, str):
+            raise ErroPlanejamento(f"conteúdo não textual para {caminho}")
+        try:
+            if caminho.name.endswith(".json"):
+                json.loads(conteudo)
+            elif caminho.name.endswith(".jsonl"):
+                for numero, linha in enumerate(conteudo.splitlines(), 1):
+                    if linha.strip():
+                        json.loads(linha)
+        except json.JSONDecodeError as exc:
+            raise ErroPlanejamento(
+                f"{caminho.name} inválido antes da publicação: {exc}"
+            ) from exc
+
+
+def publicar_lote_atomico(conteudos: dict[Path, str]) -> None:
+    """Prepara o lote e restaura todos os destinos se qualquer replace falhar."""
+    temporarios: dict[Path, Path] = {}
+    anteriores: dict[Path, bytes | None] = {}
+    publicados: list[Path] = []
+    try:
+        for caminho, conteudo in sorted(conteudos.items(), key=lambda item: _ordem_publicacao(item[0])):
+            caminho.parent.mkdir(parents=True, exist_ok=True)
+            anteriores[caminho] = caminho.read_bytes() if caminho.exists() else None
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="", delete=False,
+                dir=caminho.parent, prefix=f".{caminho.name}.", suffix=".tmp",
+            ) as arquivo:
+                arquivo.write(conteudo)
+                arquivo.flush()
+                os.fsync(arquivo.fileno())
+                temporarios[caminho] = Path(arquivo.name)
+        for caminho in sorted(temporarios, key=_ordem_publicacao):
+            os.replace(temporarios[caminho], caminho)
+            publicados.append(caminho)
+        temporarios.clear()
+    except Exception as exc:
+        erro_rollback: Exception | None = None
+        for caminho in reversed(publicados):
+            try:
+                anterior = anteriores[caminho]
+                if anterior is None:
+                    caminho.unlink(missing_ok=True)
+                else:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb", delete=False, dir=caminho.parent,
+                        prefix=f".{caminho.name}.", suffix=".rollback",
+                    ) as arquivo:
+                        arquivo.write(anterior)
+                        arquivo.flush()
+                        os.fsync(arquivo.fileno())
+                        restauracao = Path(arquivo.name)
+                    os.replace(restauracao, caminho)
+            except Exception as rollback_exc:  # pragma: no cover - falha operacional extrema
+                erro_rollback = rollback_exc
+                break
+        if erro_rollback is not None:
+            raise ErroPlanejamento(
+                f"falha ao publicar lote ({exc}) e ao restaurar rollback ({erro_rollback})"
+            ) from erro_rollback
+        raise ErroPlanejamento(f"falha ao publicar lote; saídas restauradas: {exc}") from exc
+    finally:
+        for temporario in temporarios.values():
+            temporario.unlink(missing_ok=True)
+
+
+def acrescentar_linha_jsonl(conteudo: str, evento: dict[str, Any]) -> str:
+    if conteudo and not conteudo.endswith("\n"):
+        conteudo += "\n"
+    linha = json.dumps(evento, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return conteudo + linha + "\n"
+
+
+def _executar_git(raiz: Path, *args: str, timeout: int = 120) -> tuple[int | None, str]:
+    import subprocess
+
+    try:
+        processo = subprocess.run(
+            ["git", *args], cwd=raiz, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+        return processo.returncode, processo.stdout
+    except Exception:
+        return None, ""
+
+
+def hash_catalogo_canonico(catalogo: dict[str, Any]) -> str:
+    canonico = {
+        chave: valor for chave, valor in catalogo.items()
+        if chave not in {"quando", "raiz", "geracao"}
+    }
+    serializado = json.dumps(
+        canonico, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(serializado.encode("utf-8")).hexdigest()
+
+
+def construir_geracao(catalogo: dict[str, Any], raiz: Path) -> dict[str, Any]:
+    catalogo_hash = hash_catalogo_canonico(catalogo)
+    codigo_repo, dentro_repo = _executar_git(
+        raiz, "rev-parse", "--is-inside-work-tree",
+    )
+    git_disponivel = codigo_repo == 0 and dentro_repo.strip().lower() == "true"
+    head: str | None = None
+    dirty: bool | None = None
+    if git_disponivel:
+        codigo_head, head_stdout = _executar_git(raiz, "rev-parse", "HEAD")
+        if codigo_head == 0 and head_stdout.strip():
+            head = head_stdout.strip()
+        codigo_status, status_stdout = _executar_git(
+            raiz, "status", "--porcelain=v1", "--untracked-files=all", "--", ".",
+            ":(exclude).harness/**", ":(exclude).harness-staging-*/**",
+            ":(exclude).harness-retiring-*/**",
+        )
+        dirty = bool(status_stdout) if codigo_status == 0 else None
+    return {
+        "id": f"sha256:{catalogo_hash}",
+        "origem": "git" if git_disponivel else "catalogo",
+        "head": head,
+        "dirty": dirty,
+        "catalogo_hash": catalogo_hash,
+    }
+
+
+def validar_metadados_geracao(geracao: Any, contexto: str) -> dict[str, Any]:
+    if not isinstance(geracao, dict) or set(geracao) != CAMPOS_GERACAO:
+        recebidas = sorted(geracao) if isinstance(geracao, dict) else type(geracao).__name__
+        raise ErroPlanejamento(
+            f"{contexto}: geracao deve conter exatamente {sorted(CAMPOS_GERACAO)}; "
+            f"recebido {recebidas}"
+        )
+    catalogo_hash = geracao.get("catalogo_hash")
+    if not isinstance(catalogo_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", catalogo_hash):
+        raise ErroPlanejamento(
+            f"{contexto}: geracao.catalogo_hash deve ser SHA-256 hexadecimal"
+        )
+    esperado_id = f"sha256:{catalogo_hash}"
+    if geracao.get("id") != esperado_id:
+        raise ErroPlanejamento(
+            f"{contexto}: geracao.id incoerente; esperado {esperado_id!r}"
+        )
+    origem = geracao.get("origem")
+    if origem not in {"git", "catalogo"}:
+        raise ErroPlanejamento(f"{contexto}: geracao.origem deve ser git ou catalogo")
+    head, dirty = geracao.get("head"), geracao.get("dirty")
+    if origem == "git":
+        if not isinstance(head, str) or not head.strip():
+            raise ErroPlanejamento(
+                f"{contexto}: geracao.head é obrigatório quando Git está disponível"
+            )
+        if not isinstance(dirty, bool):
+            raise ErroPlanejamento(
+                f"{contexto}: geracao.dirty deve ser booleano quando Git está disponível"
+            )
+    elif head is not None or dirty is not None:
+        raise ErroPlanejamento(
+            f"{contexto}: geracao.head e geracao.dirty devem ser null em origem catalogo"
+        )
+    return copy.deepcopy(geracao)
+
+
+def validar_geracao_atual(
+    catalogo_bruto: dict[str, Any], raiz: Path, contexto: str,
+) -> dict[str, Any]:
+    geracao = validar_metadados_geracao(catalogo_bruto.get("geracao"), contexto)
+    esperada = construir_geracao(catalogo_bruto, raiz)
+    if geracao != esperada:
+        divergencias = ", ".join(
+            f"{campo}: catálogo={geracao.get(campo)!r}, atual={esperada.get(campo)!r}"
+            for campo in sorted(CAMPOS_GERACAO)
+            if geracao.get(campo) != esperada.get(campo)
+        )
+        raise ErroPlanejamento(
+            f"{contexto}: geração diverge do catálogo/repositório atual ({divergencias}); "
+            "execute extrair.py antes de planejar"
+        )
+    return geracao
+
+
+def validar_modelos(config: Any, caminho: Path) -> dict[str, Any]:
+    if not isinstance(config, dict) or config.get("schema_version") != SCHEMA:
+        raise ErroPlanejamento(f"{caminho}: schema_version deve ser {SCHEMA}")
+    taxonomia = config.get("taxonomia")
+    if not isinstance(taxonomia, str) or not taxonomia.strip():
+        raise ErroPlanejamento(f"{caminho}: taxonomia ausente")
+    if config.get("ordem") != list(TIERS):
+        raise ErroPlanejamento(f"{caminho}: ordem deve ser {list(TIERS)}")
+    tiers = config.get("tiers")
+    if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
+        raise ErroPlanejamento(f"{caminho}: tiers inválidos")
+    excepcional = config.get("escalonamento_excepcional")
+    excepcional_esperado = {
+        "agente": "mapear-excepcional",
+        "modelo": "claude-opus-5",
+        "acionamento": "somente-escalonamento-sonnet",
+        "concorrente": False,
+        "contexto_tokens_alvo": 120000,
+        "contexto_tokens_maximo": 150000,
+    }
+    if excepcional != excepcional_esperado:
+        raise ErroPlanejamento(
+            f"{caminho}: escalonamento_excepcional deve ser {excepcional_esperado}"
+        )
+    modelos_esperados = {
+        "forte": "claude-sonnet-5",
+        "medio": "claude-sonnet-5",
+        "economico": "claude-haiku-4.5",
+        "deterministico": None,
+    }
+    alvos_esperados = {
+        "forte": 120000, "medio": 120000, "economico": 120000,
+        "deterministico": 0,
+    }
+    maximos_esperados = {
+        "forte": 150000, "medio": 150000, "economico": 150000,
+        "deterministico": 0,
+    }
+    for tier in TIERS:
+        valor = tiers[tier]
+        if not isinstance(valor, dict):
+            raise ErroPlanejamento(f"{caminho}: configuração de {tier} inválida")
+        modelo = valor.get("modelo")
+        alvo = valor.get("contexto_tokens_alvo")
+        maximo = valor.get("contexto_tokens_maximo")
+        if modelo != modelos_esperados[tier]:
+            raise ErroPlanejamento(
+                f"{caminho}: {tier}.modelo deve ser {modelos_esperados[tier]!r}"
+            )
+        if alvo != alvos_esperados[tier]:
+            raise ErroPlanejamento(
+                f"{caminho}: {tier}.contexto_tokens_alvo deve ser {alvos_esperados[tier]}"
+            )
+        if maximo != maximos_esperados[tier]:
+            raise ErroPlanejamento(
+                f"{caminho}: {tier}.contexto_tokens_maximo deve ser {maximos_esperados[tier]}"
+            )
+        if "lote" in valor:
+            raise ErroPlanejamento(f"{caminho}: {tier}.lote não deve ser publicado")
+        if tier == "deterministico":
+            if modelo is not None:
+                raise ErroPlanejamento(
+                    f"{caminho}: deterministico deve usar modelo=null"
+                )
+        elif not isinstance(modelo, str) or not modelo.strip():
+            raise ErroPlanejamento(f"{caminho}: {tier}.modelo deve ser texto não vazio")
+    execucao = config.get("execucao")
+    execucao_esperada = {
+        "paralelismo": 4,
+        "chars_por_token_estimado": 3,
+        # Leitura não governa o relógio: quem governa é a emissão de eventos.
+        # A partição é fechada também por orçamento de saída estimado.
+        "chars_por_evento_estimado": 1000,
+        "saida_tokens_maximo_particao": 12000,
+    }
+    if execucao != execucao_esperada:
+        raise ErroPlanejamento(f"{caminho}: execucao deve ser {execucao_esperada}")
+    return config
+
+
+def eh_membro_cs_assinado(no: dict[str, Any]) -> bool:
+    return no.get("lang") == "cs" and no.get("kind") in TIPOS_CS_ASSINADOS
+
+
+def eh_identidade_assinada(no: dict[str, Any]) -> bool:
+    return eh_membro_cs_assinado(no) or (
+        no.get("lang") in {"ts", "tsx"} and "assinatura" in no
+    )
+
+
+def validar_texto(objeto: dict[str, Any], campo: str, contexto: str) -> str:
+    valor = objeto.get(campo)
+    if not isinstance(valor, str) or not valor.strip():
+        raise ErroPlanejamento(f"{contexto}: {campo} deve ser texto não vazio")
+    return valor
+
+
+def validar_inteiro_nao_negativo(objeto: dict[str, Any], campo: str, contexto: str) -> int:
+    valor = objeto.get(campo)
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 0:
+        raise ErroPlanejamento(f"{contexto}: {campo} deve ser inteiro não negativo")
+    return valor
+
+
+def validar_inteiro_positivo(objeto: dict[str, Any], campo: str, contexto: str) -> int:
+    valor = objeto.get(campo)
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
+        raise ErroPlanejamento(f"{contexto}: {campo} deve ser inteiro positivo")
+    return valor
+
+
+def erro_catalogo_ast(contexto: str, detalhe: str) -> ErroPlanejamento:
+    return ErroPlanejamento(
+        f"{contexto}: {detalhe}; catálogo AST-first schema 2 obrigatório — "
+        "execute extrair.py antes de planejar"
+    )
+
+
+def validar_sinais(valor: Any, contexto: str) -> dict[str, Any]:
+    if not isinstance(valor, dict) or set(valor) != CHAVES_SINAIS:
+        recebidas = sorted(valor) if isinstance(valor, dict) else type(valor).__name__
+        raise erro_catalogo_ast(
+            contexto,
+            f"sinais deve conter exatamente {sorted(CHAVES_SINAIS)}; recebido {recebidas}",
+        )
+    for campo in CHAVES_SINAIS - {"side_effects"}:
+        itens = valor[campo]
+        if not isinstance(itens, list) or not all(isinstance(item, str) for item in itens):
+            raise erro_catalogo_ast(
+                contexto, f"sinais.{campo} deve ser lista de textos",
+            )
+    side_effects = valor["side_effects"]
+    if not isinstance(side_effects, dict) or set(side_effects) != {"http", "outros"}:
+        raise erro_catalogo_ast(
+            contexto, "sinais.side_effects deve conter exatamente http e outros",
+        )
+    for campo in ("http", "outros"):
+        itens = side_effects[campo]
+        if not isinstance(itens, list) or not all(isinstance(item, str) for item in itens):
+            raise erro_catalogo_ast(
+                contexto, f"sinais.side_effects.{campo} deve ser lista de textos",
+            )
+    return copy.deepcopy(valor)
+
+
+def metricas_ast_vazias(origem: str = "ast") -> dict[str, Any]:
+    return {
+        "condicionais": 0,
+        "loops": 0,
+        "excecoes": 0,
+        "throws": 0,
+        "calculos": 0,
+        "operadores": 0,
+        "operadores_booleanos": 0,
+        "literais": 0,
+        "chamadas": 0,
+        "awaits": 0,
+        "yields": 0,
+        "retornos": 0,
+        "atribuicoes": 0,
+        "profundidade_controle": 0,
+        "complexidade_ciclomatica": 0,
+        "tem_corpo": 0,
+        "declarativo": 0,
+        "origem": origem,
+        "side_effects": {"http": 0, "outros": 0},
+    }
+
+
+def validar_metricas_ast(valor: Any, contexto: str) -> dict[str, Any]:
+    if not isinstance(valor, dict) or set(valor) != CHAVES_METRICAS_AST:
+        recebidas = sorted(valor) if isinstance(valor, dict) else type(valor).__name__
+        raise erro_catalogo_ast(
+            contexto,
+            f"metricas_ast deve conter exatamente {sorted(CHAVES_METRICAS_AST)}; "
+            f"recebido {recebidas}",
+        )
+    for campo in (*METRICAS_AST_SOMAVEIS, "profundidade_controle"):
+        numero = valor[campo]
+        if isinstance(numero, bool) or not isinstance(numero, int) or numero < 0:
+            raise erro_catalogo_ast(
+                contexto, f"metricas_ast.{campo} deve ser inteiro não negativo",
+            )
+    if valor["origem"] not in ORIGENS_METRICAS_AST:
+        raise erro_catalogo_ast(
+            contexto,
+            f"metricas_ast.origem deve ser uma de {sorted(ORIGENS_METRICAS_AST)}",
+        )
+    side_effects = valor["side_effects"]
+    if not isinstance(side_effects, dict) or set(side_effects) != {"http", "outros"}:
+        raise erro_catalogo_ast(
+            contexto, "metricas_ast.side_effects deve conter exatamente http e outros",
+        )
+    for campo in ("http", "outros"):
+        numero = side_effects[campo]
+        if isinstance(numero, bool) or not isinstance(numero, int) or numero < 0:
+            raise erro_catalogo_ast(
+                contexto,
+                f"metricas_ast.side_effects.{campo} deve ser inteiro não negativo",
+            )
+    return copy.deepcopy(valor)
+
+
+def somar_metricas_ast(metricas: list[dict[str, Any]]) -> dict[str, Any]:
+    origens = {atual["origem"] for atual in metricas}
+    origem = next(iter(origens)) if len(origens) == 1 else "mista" if origens else "ast"
+    total = metricas_ast_vazias(origem)
+    for atual in metricas:
+        for campo in METRICAS_AST_SOMAVEIS:
+            total[campo] += atual[campo]
+        total["profundidade_controle"] = max(
+            total["profundidade_controle"], atual["profundidade_controle"],
+        )
+        for campo in ("http", "outros"):
+            total["side_effects"][campo] += atual["side_effects"][campo]
+    return total
+
+
+def validar_parse_health(valor: Any, contexto: str) -> dict[str, Any]:
+    if not isinstance(valor, dict) or set(valor) != CHAVES_PARSE_HEALTH:
+        recebidas = sorted(valor) if isinstance(valor, dict) else type(valor).__name__
+        raise erro_catalogo_ast(
+            contexto,
+            f"parse_health deve conter exatamente {sorted(CHAVES_PARSE_HEALTH)}; "
+            f"recebido {recebidas}",
+        )
+    if valor["origem"] != "tree-sitter":
+        raise erro_catalogo_ast(
+            contexto, "parse_health.origem deve ser tree-sitter",
+        )
+    if type(valor["ok"]) is not bool or type(valor["has_error"]) is not bool:
+        raise erro_catalogo_ast(
+            contexto, "parse_health.ok e has_error devem ser booleanos",
+        )
+    for campo in ("errors", "missing"):
+        numero = valor[campo]
+        if isinstance(numero, bool) or not isinstance(numero, int) or numero < 0:
+            raise erro_catalogo_ast(
+                contexto, f"parse_health.{campo} deve ser inteiro não negativo",
+            )
+    if (valor["errors"] or valor["missing"]) and not valor["has_error"]:
+        raise erro_catalogo_ast(
+            contexto, "parse_health conta erro/missing sem has_error=true",
+        )
+    return copy.deepcopy(valor)
+
+
+def validar_identidade_assinada(no: dict[str, Any], contexto: str) -> dict[str, str]:
+    nome = validar_texto(no, "nome", contexto)
+    dono = validar_texto(no, "dono", contexto)
+    id_base = validar_texto(no, "id_base", contexto)
+    assinatura = validar_texto(no, "assinatura", contexto)
+    id_base_esperado = f"{dono}.{nome}"
+    if id_base != id_base_esperado:
+        raise ErroPlanejamento(
+            f"{contexto}: id_base deve ser dono + '.' + nome; "
+            f"esperado {id_base_esperado!r}, recebido {id_base!r}"
+        )
+    digest = hashlib.sha256(assinatura.encode("utf-8")).hexdigest()[:12]
+    id_esperado = f"{id_base}__sig_{digest}"
+    if no["id"] != id_esperado:
+        raise ErroPlanejamento(
+            f"{contexto}: id incompatível com a assinatura; "
+            f"esperado {id_esperado!r}, recebido {no['id']!r}"
+        )
+    return {
+        "nome": nome,
+        "dono": dono,
+        "id_base": id_base,
+        "assinatura": assinatura,
+        "digest": digest,
+    }
+
+
+def validar_identidade_ecma(no: dict[str, Any], contexto: str) -> None:
+    if no.get("lang") not in LINGUAGENS_ECMA:
+        return
+    if no.get("kind") == "endpoint" and str(no.get("id", "")).startswith("node."):
+        return
+    nome = validar_texto(no, "nome", contexto)
+    dono = validar_texto(no, "dono", contexto)
+    id_base = validar_texto(no, "id_base", contexto)
+    esperado_base = f"{dono}.{nome}"
+    if id_base != esperado_base:
+        raise ErroPlanejamento(
+            f"{contexto}: identidade ECMA inválida; id_base esperado {esperado_base!r}"
+        )
+    if "assinatura" in no:
+        if no.get("lang") not in {"ts", "tsx"}:
+            raise ErroPlanejamento(
+                f"{contexto}: assinatura ECMA só é válida para TS/TSX"
+            )
+        no.update(validar_identidade_assinada(no, contexto))
+    elif no["id"] != esperado_base:
+        raise ErroPlanejamento(
+            f"{contexto}: identidade ECMA inválida; id esperado {esperado_base!r}"
+        )
+
+
+def projetar_saude_parse_no(
+    no: dict[str, Any], inventario: dict[str, dict[str, Any]], contexto: str,
+) -> dict[str, Any]:
+    caminhos = {no["arquivo"]}
+    declaracoes = no.get("declaracoes", [])
+    if declaracoes is not None and not isinstance(declaracoes, list):
+        raise erro_catalogo_ast(contexto, "declaracoes deve ser lista quando presente")
+    for indice, declaracao in enumerate(declaracoes or [], 1):
+        if not isinstance(declaracao, dict):
+            raise erro_catalogo_ast(
+                contexto, f"declaracoes[{indice}] deve ser objeto",
+            )
+        caminho = declaracao.get("arquivo")
+        if not isinstance(caminho, str) or not caminho.strip():
+            raise erro_catalogo_ast(
+                contexto, f"declaracoes[{indice}].arquivo deve ser texto não vazio",
+            )
+        caminhos.add(caminho)
+    fontes = []
+    for caminho in sorted(caminhos):
+        fonte = inventario.get(caminho)
+        if fonte is None:
+            raise erro_catalogo_ast(
+                contexto, f"arquivo {caminho!r} do nó não consta do inventário",
+            )
+        if fonte["estado"] == "ignorado":
+            raise erro_catalogo_ast(
+                contexto, f"nó referencia fonte ignorada {caminho!r}",
+            )
+        fontes.append({
+            "caminho": caminho,
+            "estado": fonte["estado"],
+            "parse_health": copy.deepcopy(fonte["parse_health"]),
+        })
+    suspeitas = [fonte["caminho"] for fonte in fontes if fonte["estado"] == "suspeito"]
+    return {
+        "estado": "suspeito" if suspeitas else "integro",
+        "arquivos": fontes,
+        "fontes_suspeitas": suspeitas,
+    }
+
+
+def validar_agregados_ast_dos_filhos(nos: list[dict[str, Any]]) -> None:
+    por_id = {no["id"]: no for no in nos}
+    filhos: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for no in nos:
+        dono = no.get("dono")
+        if isinstance(dono, str) and dono in por_id:
+            filhos[dono].append(no)
+    memo: dict[str, dict[str, Any]] = {}
+    visitando: set[str] = set()
+
+    def agregado(simbolo: str) -> dict[str, Any]:
+        if simbolo in memo:
+            return memo[simbolo]
+        if simbolo in visitando:
+            raise erro_catalogo_ast(
+                f"catalogo.json: nó {simbolo}", "ciclo de ownership no catálogo",
+            )
+        visitando.add(simbolo)
+        parcelas: list[dict[str, Any]] = []
+        for filho in filhos.get(simbolo, []):
+            parcelas.append(filho["metricas_ast"])
+            parcelas.append(agregado(filho["id"]))
+        visitando.remove(simbolo)
+        memo[simbolo] = somar_metricas_ast(parcelas)
+        return memo[simbolo]
+
+    for no in nos:
+        publicado = no.get("metricas_ast_agregadas_dos_filhos")
+        if no["kind"].lower() in TIPOS_CONTAINER_COM_AGREGADO and publicado is None:
+            raise erro_catalogo_ast(
+                f"catalogo.json: nó {no['id']}",
+                "metricas_ast_agregadas_dos_filhos é obrigatório para containers",
+            )
+        if publicado is not None and publicado != agregado(no["id"]):
+            raise erro_catalogo_ast(
+                f"catalogo.json: nó {no['id']}",
+                "metricas_ast_agregadas_dos_filhos diverge da soma do ownership",
+            )
+
+
+def normalizar_catalogo(catalogo: Any) -> tuple[dict[str, Any], list[str]]:
+    if not isinstance(catalogo, dict):
+        raise ErroPlanejamento("catalogo.json deve conter um objeto")
+    if catalogo.get("schema_version") != SCHEMA:
+        raise ErroPlanejamento(f"catalogo.json: schema_version deve ser {SCHEMA}")
+    campos_ast_raiz = {
+        "arquivos", "fontes_mapeadas", "fontes_suspeitas",
+        "metricas_ast_agregadas", "inventario_arquivos", "geracao",
+    }
+    ausentes_ast = campos_ast_raiz - set(catalogo)
+    if ausentes_ast:
+        raise erro_catalogo_ast(
+            "catalogo.json", f"faltam campos AST-first {sorted(ausentes_ast)}",
+        )
+    quando = validar_texto(catalogo, "quando", "catalogo.json")
+    raiz = validar_texto(catalogo, "raiz", "catalogo.json")
+    nos_brutos = catalogo.get("nos")
+    arestas_brutas = catalogo.get("arestas")
+    inventario_bruto = catalogo.get("inventario_arquivos")
+    if not isinstance(nos_brutos, list):
+        raise ErroPlanejamento("catalogo.json: nos deve ser lista")
+    if not isinstance(arestas_brutas, list):
+        raise ErroPlanejamento("catalogo.json: arestas deve ser lista")
+    if not isinstance(inventario_bruto, list):
+        raise erro_catalogo_ast("catalogo.json", "inventario_arquivos deve ser lista")
+
+    inventario: list[dict[str, Any]] = []
+    inventario_por_caminho: dict[str, dict[str, Any]] = {}
+    estados: Counter[str] = Counter()
+    for indice, bruto in enumerate(inventario_bruto, 1):
+        contexto = f"catalogo.json: inventário {indice}"
+        if not isinstance(bruto, dict):
+            raise erro_catalogo_ast(contexto, "entrada deve ser objeto")
+        obrigatorios = {
+            "caminho", "hash", "linguagem", "estado", "motivo",
+            "parse_health", "metricas_ast",
+        }
+        ausentes = obrigatorios - set(bruto)
+        if ausentes:
+            raise erro_catalogo_ast(contexto, f"faltam campos {sorted(ausentes)}")
+        caminho = validar_texto(bruto, "caminho", contexto)
+        if not isinstance(bruto.get("hash"), str):
+            raise erro_catalogo_ast(contexto, "hash deve ser texto, inclusive vazio em falha de leitura")
+        for campo in ("linguagem", "estado", "motivo"):
+            validar_texto(bruto, campo, contexto)
+        if caminho in inventario_por_caminho:
+            raise ErroPlanejamento(
+                f"catalogo.json: caminho duplicado no inventário: {caminho}"
+            )
+        estado = bruto["estado"]
+        if estado not in {"mapeado", "suspeito", "ignorado"}:
+            raise erro_catalogo_ast(contexto, f"estado inválido {estado!r}")
+        health = validar_parse_health(bruto["parse_health"], contexto)
+        metricas = validar_metricas_ast(bruto["metricas_ast"], contexto)
+        if estado in {"mapeado", "suspeito"} and health["ok"] != (not health["has_error"]):
+            raise erro_catalogo_ast(
+                contexto, "parse_health.ok deve ser o inverso de has_error",
+            )
+        if estado == "mapeado" and (not health["ok"] or health["has_error"]):
+            raise erro_catalogo_ast(contexto, "fonte mapeada sem parse íntegro")
+        if estado == "suspeito" and (health["ok"] or not health["has_error"]):
+            raise erro_catalogo_ast(contexto, "fonte suspeita sem falha explícita")
+        if estado == "ignorado" and (
+            health["ok"] or health["has_error"]
+            or health["errors"] or health["missing"]
+        ):
+            raise erro_catalogo_ast(
+                contexto, "fonte ignorada não pode declarar parse executado/erro AST",
+            )
+        if bruto["linguagem"] == "sem-parser" and estado != "ignorado":
+            raise erro_catalogo_ast(contexto, "fonte sem parser deve permanecer ignorada")
+        item = copy.deepcopy(bruto)
+        item["parse_health"] = health
+        item["metricas_ast"] = metricas
+        inventario.append(item)
+        inventario_por_caminho[caminho] = item
+        estados[estado] += 1
+
+    contadores_esperados = {
+        "arquivos": len(inventario),
+        "fontes_mapeadas": estados["mapeado"],
+        "fontes_suspeitas": estados["suspeito"],
+    }
+    for campo, esperado in contadores_esperados.items():
+        valor = catalogo.get(campo)
+        if isinstance(valor, bool) or not isinstance(valor, int) or valor < 0:
+            raise erro_catalogo_ast(
+                "catalogo.json", f"{campo} deve ser inteiro não negativo",
+            )
+        if valor != esperado:
+            raise erro_catalogo_ast(
+                "catalogo.json", f"{campo}={valor}; esperado {esperado}",
+            )
+    agregado_raiz = validar_metricas_ast(
+        catalogo.get("metricas_ast_agregadas"), "catalogo.json",
+    )
+    agregado_esperado = somar_metricas_ast([
+        item["metricas_ast"] for item in inventario
+        if item["estado"] in {"mapeado", "suspeito"}
+    ])
+    if agregado_raiz != agregado_esperado:
+        raise erro_catalogo_ast(
+            "catalogo.json",
+            "metricas_ast_agregadas diverge da soma das fontes mapeadas/suspeitas",
+        )
+
+    nos: list[dict[str, Any]] = []
+    ids: set[str] = set()
+    campos_universais = {
+        "id", "id_base", "nome", "dono", "kind", "lang", "arquivo",
+        "linha", "hash", "forma", "tam", "sinais", "metricas_ast",
+    }
+    for indice, bruto in enumerate(nos_brutos, 1):
+        contexto_indice = f"catalogo.json: nó {indice}"
+        if not isinstance(bruto, dict):
+            raise erro_catalogo_ast(contexto_indice, "nó deve ser objeto")
+        ausentes = campos_universais - set(bruto)
+        if ausentes:
+            raise erro_catalogo_ast(
+                contexto_indice, f"faltam campos universais {sorted(ausentes)}",
+            )
+        simbolo = validar_texto(bruto, "id", contexto_indice)
+        contexto = f"catalogo.json: nó {simbolo}"
+        for campo in ("id_base", "nome", "kind", "lang", "arquivo", "hash", "forma"):
+            validar_texto(bruto, campo, contexto)
+        dono = bruto.get("dono")
+        if dono is not None and (not isinstance(dono, str) or not dono.strip()):
+            raise erro_catalogo_ast(contexto, "dono deve ser texto não vazio ou null")
+        validar_inteiro_positivo(bruto, "linha", contexto)
+        validar_inteiro_nao_negativo(bruto, "tam", contexto)
+        if simbolo in ids:
+            raise ErroPlanejamento(f"catalogo.json: id duplicado: {simbolo}")
+        no = copy.deepcopy(bruto)
+        no["sinais"] = validar_sinais(no["sinais"], contexto)
+        no["metricas_ast"] = validar_metricas_ast(no["metricas_ast"], contexto)
+        sintetico_regex = no["id"].startswith("node.") or bool(no.get("inline"))
+        if sintetico_regex and no.get("origem") != "regex":
+            raise erro_catalogo_ast(
+                contexto, "nó sintético regex deve declarar origem=regex",
+            )
+        if no.get("origem") in {"ast", "regex"} and (
+            no["metricas_ast"]["origem"] != no["origem"]
+        ):
+            raise erro_catalogo_ast(
+                contexto, "origem do nó diverge de metricas_ast.origem",
+            )
+        if no.get("origem") == "regex" and (
+            no["metricas_ast"] != metricas_ast_vazias("regex")
+        ):
+            raise erro_catalogo_ast(
+                contexto, "nó regex não pode publicar métricas AST não observadas",
+            )
+        if "metricas_ast_agregadas_dos_filhos" in no:
+            no["metricas_ast_agregadas_dos_filhos"] = validar_metricas_ast(
+                no["metricas_ast_agregadas_dos_filhos"], contexto,
+            )
+        if eh_membro_cs_assinado(no):
+            no.update(validar_identidade_assinada(no, contexto))
+        validar_identidade_ecma(no, contexto)
+        no["saude_parse"] = projetar_saude_parse_no(
+            no, inventario_por_caminho, contexto,
+        )
+        nos.append(no)
+        ids.add(simbolo)
+
+    validar_agregados_ast_dos_filhos(nos)
+
+    arestas: list[dict[str, Any]] = []
+    for indice, bruto in enumerate(arestas_brutas, 1):
+        contexto = f"catalogo.json: aresta {indice}"
+        if not isinstance(bruto, dict):
+            raise ErroPlanejamento(f"{contexto} não é objeto")
+        for campo in ("de", "para", "tipo"):
+            validar_texto(bruto, campo, contexto)
+        arestas.append(copy.deepcopy(bruto))
+
+    try:
+        geracao = validar_metadados_geracao(catalogo.get("geracao"), "catalogo.json")
+    except ErroPlanejamento as exc:
+        raise erro_catalogo_ast("catalogo.json", str(exc)) from exc
+    normalizado = copy.deepcopy(catalogo)
+    normalizado.update({
+        "schema_version": SCHEMA,
+        "quando": quando,
+        "raiz": raiz,
+        "geracao": geracao,
+        "metricas_ast_agregadas": agregado_raiz,
+        "nos": sorted(nos, key=lambda no: (no["id"], no["arquivo"], no["linha"])),
+        "arestas": sorted(arestas, key=lambda aresta: (aresta["de"], aresta["tipo"], aresta["para"])),
+        "inventario_arquivos": sorted(inventario, key=lambda item: item["caminho"]),
+    })
+    return normalizado, []
+
+
+def validar_meta_overlay(objeto: Any, linha: int, taxonomia: str) -> None:
+    if not isinstance(objeto, dict):
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: objeto esperado")
+    permitidas = {"tipo", "schema_version", "taxonomia", "descricao", "quando"}
+    extras = set(objeto) - permitidas
+    if extras:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: campos desconhecidos {sorted(extras)}")
+    if objeto.get("tipo") != "meta" or objeto.get("schema_version") != SCHEMA:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: meta schema 2 obrigatória")
+    if objeto.get("taxonomia") != taxonomia:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: taxonomia incompatível")
+    for campo in ("descricao", "quando"):
+        if campo in objeto and (not isinstance(objeto[campo], str) or not objeto[campo].strip()):
+            raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: {campo} deve ser texto não vazio")
+
+
+def validar_evento_overlay(objeto: Any, linha: int, taxonomia: str) -> dict[str, Any]:
+    if not isinstance(objeto, dict):
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: objeto esperado")
+    obrigatorios = {
+        "tipo", "simbolo", "hash", "taxonomia", "classe", "risco",
+        "ambiguidade", "impacto", "confianca", "origem", "tier",
+        "evidencias", "resumo", "revisado",
+    }
+    opcionais = {
+        "quando", "modelo", "agente", "campanha_id", "geracao_catalogo",
+        "unidade_id", "escalonado_por_modelo", "motivo_escalonamento",
+    }
+    ausentes = obrigatorios - set(objeto)
+    extras = set(objeto) - obrigatorios - opcionais
+    if ausentes:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: faltam campos {sorted(ausentes)}")
+    if extras:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: campos desconhecidos {sorted(extras)}")
+    if objeto.get("tipo") != "classificacao":
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: tipo deve ser classificacao")
+    if objeto.get("taxonomia") != taxonomia:
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: taxonomia incompatível")
+    validacoes = (
+        ("classe", CLASSES), ("risco", NIVEIS), ("ambiguidade", NIVEIS),
+        ("impacto", NIVEIS), ("confianca", CONFIANCAS), ("tier", TIERS),
+    )
+    for campo, valores in validacoes:
+        if objeto.get(campo) not in valores:
+            raise ErroPlanejamento(
+                f"mapa-semantico.jsonl linha {linha}: {campo} deve ser um de {list(valores)}"
+            )
+    for campo in ("simbolo", "hash", "origem", "resumo"):
+        if not isinstance(objeto.get(campo), str) or not objeto[campo].strip():
+            raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: {campo} deve ser texto não vazio")
+    evidencias = objeto.get("evidencias")
+    if not isinstance(evidencias, list) or not evidencias or not all(
+        isinstance(x, str) and x.strip() for x in evidencias
+    ):
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: evidencias deve ser lista de textos")
+    for campo in (
+        "quando", "agente", "campanha_id", "geracao_catalogo", "unidade_id",
+        "escalonado_por_modelo", "motivo_escalonamento",
+    ):
+        if campo in objeto and (not isinstance(objeto[campo], str) or not objeto[campo].strip()):
+            raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: {campo} deve ser texto não vazio")
+    if "modelo" in objeto and objeto["modelo"] is not None and (
+        not isinstance(objeto["modelo"], str) or not objeto["modelo"].strip()
+    ):
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: modelo deve ser texto não vazio ou null")
+    if objeto.get("modelo") == "claude-opus-5":
+        esperados_opus = {
+            "agente": "mapear-excepcional",
+            "escalonado_por_modelo": "claude-sonnet-5",
+        }
+        for campo, esperado in esperados_opus.items():
+            if objeto.get(campo) != esperado:
+                raise ErroPlanejamento(
+                    f"mapa-semantico.jsonl linha {linha}: evento Opus exige "
+                    f"{campo}={esperado!r}"
+                )
+        motivo = objeto.get("motivo_escalonamento")
+        if not isinstance(motivo, str) or not motivo.strip():
+            raise ErroPlanejamento(
+                f"mapa-semantico.jsonl linha {linha}: evento Opus exige "
+                "motivo_escalonamento não vazio"
+            )
+    if not isinstance(objeto.get("revisado"), bool):
+        raise ErroPlanejamento(f"mapa-semantico.jsonl linha {linha}: revisado deve ser booleano")
+    return copy.deepcopy(objeto)
+
+
+def ler_overlay(caminho: Path, taxonomia: str) -> tuple[list[dict[str, Any]], list[str]]:
+    if not caminho.exists():
+        raise ErroPlanejamento(f"overlay obrigatório ausente: {caminho}")
+    eventos: list[dict[str, Any]] = []
+    avisos: list[str] = []
+    encontrou_meta = False
+    for numero, linha in enumerate(caminho.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not linha.strip():
+            continue
+        try:
+            objeto = json.loads(linha)
+        except json.JSONDecodeError as exc:
+            raise ErroPlanejamento(f"mapa-semantico.jsonl linha {numero}: JSON inválido: {exc.msg}") from exc
+        if not encontrou_meta:
+            validar_meta_overlay(objeto, numero, taxonomia)
+            encontrou_meta = True
+            continue
+        eventos.append(validar_evento_overlay(objeto, numero, taxonomia))
+    if not encontrou_meta:
+        raise ErroPlanejamento("mapa-semantico.jsonl: primeira linha não vazia deve ser meta")
+    contagem = Counter((e["simbolo"], e["hash"]) for e in eventos)
+    for (simbolo, corpo_hash), total in sorted(contagem.items()):
+        if total > 1:
+            avisos.append(
+                f"Overlay possui {total} eventos para {simbolo}@{corpo_hash}; o último evento prevalece."
+            )
+    return eventos, avisos
+
+
+def validar_envelope_eventos(objeto: Any) -> dict[str, Any]:
+    contexto = "--aplicar-eventos"
+    if not isinstance(objeto, dict):
+        raise ErroPlanejamento(f"{contexto}: envelope deve ser objeto JSON")
+    obrigatorios = {"schema_version", "geracao_catalogo", "campanha_id", "eventos"}
+    ausentes = obrigatorios - set(objeto)
+    extras = set(objeto) - obrigatorios
+    if ausentes:
+        raise ErroPlanejamento(f"{contexto}: faltam campos {sorted(ausentes)}")
+    if extras:
+        raise ErroPlanejamento(f"{contexto}: campos desconhecidos {sorted(extras)}")
+    if objeto.get("schema_version") != SCHEMA:
+        raise ErroPlanejamento(f"{contexto}: schema_version deve ser {SCHEMA}")
+    for campo in ("geracao_catalogo", "campanha_id"):
+        if not isinstance(objeto.get(campo), str) or not objeto[campo].strip():
+            raise ErroPlanejamento(f"{contexto}: {campo} deve ser texto não vazio")
+    eventos = objeto.get("eventos")
+    if not isinstance(eventos, list) or not eventos:
+        raise ErroPlanejamento(f"{contexto}: eventos deve ser lista não vazia")
+    # Provenance de campanha/geração é a mesma para todo o envelope: fica no
+    # cabeçalho e é herdada. Repetir por evento só inflava a saída do modelo.
+    campos_evento = {"unidade_id", "simbolo", "hash"}
+    herdaveis = ("campanha_id", "geracao_catalogo")
+    normalizado = copy.deepcopy(objeto)
+    for indice, evento in enumerate(normalizado["eventos"], 1):
+        if not isinstance(evento, dict):
+            raise ErroPlanejamento(f"{contexto}: evento {indice} deve ser objeto JSON")
+        faltantes_evento = campos_evento - set(evento)
+        if faltantes_evento:
+            raise ErroPlanejamento(
+                f"{contexto}: evento {indice} sem campos obrigatórios {sorted(faltantes_evento)}"
+            )
+        for campo in campos_evento:
+            if not isinstance(evento.get(campo), str) or not evento[campo].strip():
+                raise ErroPlanejamento(
+                    f"{contexto}: evento {indice}: {campo} deve ser texto não vazio"
+                )
+        for campo in herdaveis:
+            if campo not in evento:
+                evento[campo] = normalizado[campo]
+                continue
+            if not isinstance(evento[campo], str) or not evento[campo].strip():
+                raise ErroPlanejamento(
+                    f"{contexto}: evento {indice}: {campo} deve ser texto não vazio"
+                )
+            if evento[campo] != normalizado[campo]:
+                raise ErroPlanejamento(
+                    f"{contexto}: evento {indice}: {campo} diverge do envelope"
+                )
+    return normalizado
+
+
+def carregar_envelope_eventos(caminho: Path) -> dict[str, Any]:
+    """Aceita envelope JSON ou JSONL apendável: cabeçalho na primeira linha.
+
+    O formato JSONL existe para que o subagente possa acrescentar eventos em
+    blocos sem reescrever o arquivo. Reescrever um array JSON fechado a cada
+    bloco torna a emissão quadrática no número de eventos.
+    """
+    if caminho.suffix.lower() != ".jsonl":
+        return ler_json(caminho)
+    texto = ler_texto(caminho)
+    linhas = [linha for linha in texto.splitlines() if linha.strip()]
+    if not linhas:
+        raise ErroPlanejamento(f"--aplicar-eventos: {caminho} está vazio")
+    try:
+        cabecalho = json.loads(linhas[0])
+    except json.JSONDecodeError as exc:
+        raise ErroPlanejamento(
+            f"--aplicar-eventos: cabeçalho JSONL inválido em {caminho}: {exc}"
+        ) from exc
+    if not isinstance(cabecalho, dict):
+        raise ErroPlanejamento("--aplicar-eventos: cabeçalho JSONL deve ser objeto")
+    if "eventos" in cabecalho:
+        raise ErroPlanejamento(
+            "--aplicar-eventos: cabeçalho JSONL não deve conter eventos; use uma linha por evento"
+        )
+    eventos: list[Any] = []
+    for numero, linha in enumerate(linhas[1:], 2):
+        try:
+            eventos.append(json.loads(linha))
+        except json.JSONDecodeError as exc:
+            raise ErroPlanejamento(
+                f"--aplicar-eventos: linha {numero} inválida em {caminho}: {exc}"
+            ) from exc
+    envelope = dict(cabecalho)
+    envelope["eventos"] = eventos
+    return envelope
+
+
+def aplicar_eventos_transacional(
+    pasta: Path, envelope: dict[str, Any], raiz: Path,
+) -> dict[str, Any]:
+    """Valida e publica um lote no overlay sem regenerar o plano."""
+    raiz = raiz.resolve()
+    pasta = pasta.resolve()
+    if not pasta.is_dir():
+        raise ErroPlanejamento(f"diretório .harness ausente: {pasta}")
+    envelope = validar_envelope_eventos(envelope)
+    overlay = pasta / "mapa-semantico.jsonl"
+    with BloqueioExclusivoPlanejamento(pasta):
+        catalogo_bruto = ler_json(pasta / "catalogo.json")
+        if not isinstance(catalogo_bruto, dict):
+            raise ErroPlanejamento("catalogo.json deve conter um objeto")
+        catalogo, _ = normalizar_catalogo(catalogo_bruto)
+        validar_geracao_atual(
+            catalogo_bruto, raiz, "catalogo.json na aplicação de eventos",
+        )
+        plano = ler_json(pasta / "plano-mapeamento.json")
+        if not isinstance(plano, dict) or plano.get("schema_version") != SCHEMA:
+            raise ErroPlanejamento("plano-mapeamento.json deve estar no schema 2")
+        taxonomia = (plano.get("taxonomia") or {}).get("id")
+        if not isinstance(taxonomia, str) or not taxonomia.strip():
+            raise ErroPlanejamento("plano-mapeamento.json: taxonomia.id ausente")
+        ler_overlay(overlay, taxonomia)
+
+        geracao_catalogo = catalogo["geracao"]
+        geracao_plano = validar_metadados_geracao(
+            plano.get("geracao_catalogo"), "plano-mapeamento.json",
+        )
+        if geracao_plano != geracao_catalogo:
+            raise ErroPlanejamento(
+                "geração completa divergente entre catálogo e plano: "
+                f"catalogo={geracao_catalogo!r}, plano={geracao_plano!r}"
+            )
+        if envelope["geracao_catalogo"] != geracao_catalogo["id"]:
+            raise ErroPlanejamento(
+                "geração divergente entre catálogo e envelope: "
+                f"catalogo={geracao_catalogo['id']!r}, "
+                f"envelope={envelope['geracao_catalogo']!r}"
+            )
+
+        campanha = plano.get("campanha")
+        if not isinstance(campanha, dict) or campanha.get("estado") != "pronta":
+            raise ErroPlanejamento("plano-mapeamento.json: campanha não está pronta")
+        if campanha.get("id") != envelope["campanha_id"]:
+            raise ErroPlanejamento(
+                "campanha divergente entre plano e envelope: "
+                f"plano={campanha.get('id')!r}, envelope={envelope['campanha_id']!r}"
+            )
+        unidades_campanha = campanha.get("unidades")
+        simbolos_campanha = campanha.get("simbolos")
+        if not isinstance(unidades_campanha, list) or not all(
+            isinstance(item, str) and item for item in unidades_campanha
+        ):
+            raise ErroPlanejamento("plano-mapeamento.json: campanha.unidades inválida")
+        if not isinstance(simbolos_campanha, list) or not all(
+            isinstance(item, str) and item for item in simbolos_campanha
+        ):
+            raise ErroPlanejamento("plano-mapeamento.json: campanha.simbolos inválida")
+
+        unidades_lista = plano.get("unidades_leitura")
+        if not isinstance(unidades_lista, list):
+            raise ErroPlanejamento("plano-mapeamento.json: unidades_leitura deve ser lista")
+        unidades_por_id: dict[str, dict[str, Any]] = {}
+        for indice, unidade in enumerate(unidades_lista, 1):
+            if not isinstance(unidade, dict) or not isinstance(unidade.get("id"), str):
+                raise ErroPlanejamento(
+                    f"plano-mapeamento.json: unidade {indice} inválida"
+                )
+            if unidade["id"] in unidades_por_id:
+                raise ErroPlanejamento(
+                    f"plano-mapeamento.json: unidade duplicada {unidade['id']}"
+                )
+            unidades_por_id[unidade["id"]] = unidade
+        faltantes = sorted(set(unidades_campanha) - set(unidades_por_id))
+        if faltantes:
+            raise ErroPlanejamento(
+                "plano-mapeamento.json: campanha referencia unidades ausentes: "
+                + ", ".join(faltantes)
+            )
+
+        nos_atuais = {no["id"]: no for no in catalogo["nos"]}
+        chaves_eventos: set[tuple[str, str]] = set()
+        eventos_validados: list[dict[str, Any]] = []
+        for indice, bruto in enumerate(envelope["eventos"], 1):
+            evento = validar_evento_overlay(bruto, indice, taxonomia)
+            simbolo, corpo_hash = evento["simbolo"], evento["hash"]
+            chave = (simbolo, corpo_hash)
+            if chave in chaves_eventos:
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: evento duplicado para {simbolo}@{corpo_hash}"
+                )
+            chaves_eventos.add(chave)
+            no = nos_atuais.get(simbolo)
+            if no is None or no.get("hash") != corpo_hash:
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: símbolo/hash não é atual: {simbolo}@{corpo_hash}"
+                )
+            if simbolo not in simbolos_campanha:
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: símbolo fora da campanha: {simbolo}"
+                )
+            unidade_id = evento.get("unidade_id")
+            if not isinstance(unidade_id, str) or not unidade_id.strip():
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: unidade_id é obrigatório para {simbolo}"
+                )
+            if unidade_id not in unidades_campanha:
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: unidade {unidade_id} não pertence à campanha"
+                )
+            unidade = unidades_por_id[unidade_id]
+            pares = unidade.get("simbolo_hashes")
+            if not isinstance(pares, list) or not all(isinstance(par, dict) for par in pares):
+                raise ErroPlanejamento(
+                    f"plano-mapeamento.json: simbolo_hashes inválido em {unidade_id}"
+                )
+            pares_unidade = {(par.get("simbolo"), par.get("hash")) for par in pares}
+            if chave not in pares_unidade:
+                raise ErroPlanejamento(
+                    f"--aplicar-eventos: {simbolo}@{corpo_hash} não pertence à unidade {unidade_id}"
+                )
+            for campo, esperado in (
+                ("campanha_id", envelope["campanha_id"]),
+                ("geracao_catalogo", geracao_catalogo["id"]),
+            ):
+                if campo in evento and evento[campo] != esperado:
+                    raise ErroPlanejamento(
+                        f"--aplicar-eventos: {campo} divergente em {simbolo}"
+                    )
+                evento[campo] = esperado
+            eventos_validados.append(evento)
+
+        anterior = ler_texto(overlay)
+        novo_overlay = anterior
+        for evento in eventos_validados:
+            novo_overlay = acrescentar_linha_jsonl(novo_overlay, evento)
+        conteudos = {overlay: novo_overlay}
+        validar_plano_publicacao(conteudos)
+        validar_geracao_atual(
+            catalogo_bruto, raiz,
+            "catalogo.json imediatamente antes de publicar eventos",
+        )
+        publicar_lote_atomico(conteudos)
+        return {
+            "eventos": len(eventos_validados),
+            "unidades": len({evento["unidade_id"] for evento in eventos_validados}),
+            "campanha_id": envelope["campanha_id"],
+            "geracao_catalogo": geracao_catalogo["id"],
+        }
+
+
+def parsear_anotacoes(texto: str) -> dict[str, str]:
+    resultado: dict[str, str] = {}
+    for linha in texto.splitlines():
+        achado = re.match(r"^\s*-\s*`([^`]+)`\s*[—-]+\s*(.*)$", linha)
+        if achado:
+            resultado[achado.group(1).strip()] = achado.group(2).strip()
+    return resultado
+
+
+def parsear_blocos(texto: str) -> dict[str, str]:
+    partes = re.split(r"^##\s+(.+?)\s*$", texto, flags=re.MULTILINE)
+    resultado: dict[str, str] = {}
+    for indice in range(1, len(partes), 2):
+        cabecalho = partes[indice].strip()
+        corpo = partes[indice + 1].strip() if indice + 1 < len(partes) else ""
+        simbolos = re.findall(r"`([^`]+)`", cabecalho)
+        chave = simbolos[-1] if simbolos else cabecalho
+        resultado[chave] = corpo
+    return resultado
+
+
+def documentos(pasta: Path) -> dict[str, Any]:
+    anotacoes = parsear_anotacoes(ler_texto(pasta / "anotacoes.md"))
+    regras = parsear_blocos(ler_texto(pasta / "regras.md"))
+    fluxos = parsear_blocos(ler_texto(pasta / "fluxos-e2e.md"))
+    estado = ler_json(pasta / "estado-docs.json", obrigatorio=False)
+    if not isinstance(estado, dict):
+        estado = {}
+    confiaveis_anot = {
+        simbolo for simbolo, texto in anotacoes.items() if not MARCADORES_INCERTOS.search(texto)
+    }
+    confiaveis_regras = {
+        simbolo for simbolo, texto in regras.items() if texto and not MARCADORES_INCERTOS.search(texto)
+    }
+    fluxos_lidos: set[str] = set()
+    for chave, corpo in fluxos.items():
+        if re.search(r"^confianca:\s*(?:lido|humano)\s*$", corpo, re.MULTILINE):
+            fluxos_lidos.add(chave)
+            fluxos_lidos.update(re.findall(r"`([^`]+)`", chave + "\n" + corpo))
+    return {
+        "anotacoes": anotacoes,
+        "regras": regras,
+        "fluxos": fluxos,
+        "estado": estado,
+        "anotacoes_confiaveis": confiaveis_anot,
+        "regras_confiaveis": confiaveis_regras,
+        "fluxos_lidos": fluxos_lidos,
+    }
+
+
+def indice_grafo(catalogo: dict[str, Any]) -> dict[str, Any]:
+    ids = {n["id"] for n in catalogo["nos"]}
+    entrada: defaultdict[str, int] = defaultdict(int)
+    saida: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    filhos: defaultdict[str, list[str]] = defaultdict(list)
+    formas: Counter[str] = Counter()
+    por_arquivo: defaultdict[str, list[str]] = defaultdict(list)
+    for no in catalogo["nos"]:
+        por_arquivo[no["arquivo"]].append(no["id"])
+        if no.get("forma"):
+            formas[str(no["forma"])] += 1
+        dono = no.get("dono")
+        if isinstance(dono, str) and dono:
+            filhos[dono].append(no["id"])
+        elif not eh_identidade_assinada(no) and "." in no["id"]:
+            filhos[no["id"].rsplit(".", 1)[0]].append(no["id"])
+    for aresta in catalogo["arestas"]:
+        saida[aresta["de"]].append(aresta)
+        if aresta["para"] in ids:
+            entrada[aresta["para"]] += 1
+    return {
+        "entrada": entrada, "saida": saida, "filhos": filhos,
+        "formas": formas, "por_arquivo": por_arquivo,
+        "nos_por_id": {no["id"]: no for no in catalogo["nos"]},
+    }
+
+
+def nivel_por_valor(valor: int, medio: int, alto: int) -> str:
+    if valor >= alto:
+        return "alto"
+    if valor >= medio:
+        return "medio"
+    return "baixo"
+
+
+def dominio_de(no: dict[str, Any]) -> str:
+    arquivo = str(no.get("arquivo", "")).replace("\\", "/")
+    partes = [p for p in arquivo.split("/") if p]
+    if len(partes) >= 2:
+        return "/".join(partes[:2]).lower()
+    simbolo = no["id"].split(".")
+    return ".".join(simbolo[:2]).lower() if len(simbolo) >= 2 else simbolo[0].lower()
+
+
+def sinais_teste(no: dict[str, Any]) -> tuple[bool, bool, bool, list[str]]:
+    """Projeta o sinal de teste publicado pelo extrator sem inferir regra pelo nome."""
+    teste = no.get("teste")
+    if not isinstance(teste, dict):
+        return False, False, False, []
+    marcadores = teste.get("marcadores")
+    if not isinstance(marcadores, list):
+        marcadores = []
+    marcadores = [str(item) for item in marcadores if str(item).strip()]
+    eh_teste = bool(teste.get("arquivo") or marcadores)
+    comportamental = eh_teste and bool(teste.get("comportamental"))
+    scaffolding = eh_teste and bool(teste.get("scaffolding")) and not comportamental
+    return eh_teste, comportamental, scaffolding, marcadores
+
+
+def _valor_semantico_relevante(valor: Any) -> bool:
+    if valor is None or valor is False:
+        return False
+    if isinstance(valor, str):
+        return bool(valor.strip())
+    if isinstance(valor, (list, tuple, set, dict)):
+        return bool(valor)
+    return True
+
+
+def _metadados_estruturais_relevantes(no: dict[str, Any]) -> list[str]:
+    relevantes = []
+    for campo in (
+        "default", "initializer", "optional", "nullable", "nullability",
+        "decorators", "atributos", "attributes",
+    ):
+        if campo not in no:
+            continue
+        valor = no[campo]
+        relevante = (
+            valor is not None and (not isinstance(valor, str) or bool(valor.strip()))
+            if campo in {"default", "initializer"}
+            else _valor_semantico_relevante(valor)
+        )
+        if relevante:
+            relevantes.append(campo)
+    tipo = no.get("tipo")
+    if isinstance(tipo, str) and (
+        "?" in tipo or re.search(
+            r"\b(?:Nullable|Optional)\s*[<\[]|\b(?:None|null|undefined)\b",
+            tipo, re.IGNORECASE,
+        )
+    ):
+        relevantes.append("nullability:tipo")
+    parametros = no.get("parametros")
+    if isinstance(parametros, list):
+        for parametro in parametros:
+            if not isinstance(parametro, dict):
+                continue
+            if "default" in parametro:
+                valor_default = parametro["default"]
+                if valor_default is not None and (
+                    not isinstance(valor_default, str) or bool(valor_default.strip())
+                ):
+                    relevantes.append("parametros.default")
+            if parametro.get("opcional") is True or parametro.get("optional") is True:
+                relevantes.append("parametros.optional")
+            tipo_parametro = parametro.get("tipo")
+            if isinstance(tipo_parametro, str) and (
+                "?" in tipo_parametro or re.search(
+                    r"\b(?:Nullable|Optional)\s*[<\[]|\b(?:None|null|undefined)\b",
+                    tipo_parametro, re.IGNORECASE,
+                )
+            ):
+                relevantes.append("parametros.nullability")
+    return sorted(set(relevantes))
+
+
+def _metricas_tem_execucao(metricas: dict[str, Any]) -> bool:
+    return bool(
+        metricas["condicionais"]
+        or metricas["loops"]
+        or metricas["excecoes"]
+        or metricas["throws"]
+        or metricas["calculos"]
+        or metricas["operadores"]
+        or metricas["operadores_booleanos"]
+        or metricas["chamadas"]
+        or metricas["awaits"]
+        or metricas["yields"]
+        or metricas["atribuicoes"]
+        or metricas["side_effects"]["http"]
+        or metricas["side_effects"]["outros"]
+    )
+
+
+def _descendentes_no(simbolo: str, grafo: dict[str, Any]) -> list[dict[str, Any]]:
+    resultado: list[dict[str, Any]] = []
+    vistos: set[str] = set()
+    pilha = list(reversed(sorted(grafo["filhos"].get(simbolo, []))))
+    while pilha:
+        atual = pilha.pop()
+        if atual in vistos:
+            continue
+        vistos.add(atual)
+        no = grafo["nos_por_id"].get(atual)
+        if no is not None:
+            resultado.append(no)
+        pilha.extend(reversed(sorted(grafo["filhos"].get(atual, []))))
+    return resultado
+
+
+def _eh_declarativo_puro(no: dict[str, Any]) -> bool:
+    metricas = no["metricas_ast"]
+    return bool(
+        metricas["declarativo"]
+        and not metricas["tem_corpo"]
+        and (
+            no["kind"].lower() in TIPOS_MEMBRO_DECLARATIVO
+            or no["kind"].lower() in TIPOS_ESTRUTURA
+            or no["kind"].lower() in {"metodo", "construtor", "indexer"}
+        )
+    )
+
+
+def _eh_construtor_somente_di(no: dict[str, Any]) -> bool:
+    return no["kind"].lower() == "construtor" and no.get("somente_di") is True
+
+
+def _estrutura_no_sem_execucao(no: dict[str, Any]) -> bool:
+    metricas = no["metricas_ast"]
+    hard_behavior = bool(
+        metricas["condicionais"]
+        or metricas["loops"]
+        or metricas["excecoes"]
+        or metricas["throws"]
+        or metricas["awaits"]
+        or metricas["yields"]
+        or metricas["side_effects"]["http"]
+        or metricas["side_effects"]["outros"]
+    )
+    if hard_behavior:
+        return False
+    kind = no["kind"].lower()
+    if kind not in TIPOS_CONTAINER and not _eh_declarativo_puro(no):
+        return False
+    metadados = _metadados_estruturais_relevantes(no)
+    comportamento_declarativo = bool(
+        metricas["calculos"] or metricas["operadores"]
+        or metricas["operadores_booleanos"] or metricas["chamadas"]
+        or metricas["atribuicoes"]
+    )
+    return not comportamento_declarativo or bool(metadados)
+
+
+def _estrutura_sem_execucao(
+    no: dict[str, Any], descendentes: list[dict[str, Any]],
+) -> bool:
+    if not _estrutura_no_sem_execucao(no):
+        return False
+    for filho in descendentes:
+        if _eh_construtor_somente_di(filho):
+            continue
+        if _estrutura_no_sem_execucao(filho):
+            continue
+        return False
+    return True
+
+
+def _resumo_metricas(prefixo: str, metricas: dict[str, Any]) -> str:
+    side = metricas["side_effects"]
+    return (
+        f"{prefixo}: condicionais={metricas['condicionais']}, loops={metricas['loops']}, "
+        f"throws={metricas['throws']}, calculos={metricas['calculos']}, "
+        f"chamadas={metricas['chamadas']}, awaits={metricas['awaits']}, "
+        f"yields={metricas['yields']}, atribuicoes={metricas['atribuicoes']}, "
+        f"side_effects=http:{side['http']}/outros:{side['outros']}, "
+        f"origem={metricas['origem']}"
+    )
+
+
+_METRICAS_COMPORTAMENTO = (
+    "condicionais", "loops", "excecoes", "throws", "calculos",
+    "operadores_booleanos", "chamadas", "awaits", "yields", "atribuicoes",
+)
+
+
+def _metricas_inertes(metricas: Any) -> bool:
+    """Verdadeiro quando nenhuma métrica indica comportamento executável."""
+    if not isinstance(metricas, dict):
+        return False
+    if any(int(metricas.get(chave) or 0) for chave in _METRICAS_COMPORTAMENTO):
+        return False
+    efeitos = metricas.get("side_effects") or {}
+    return not (int(efeitos.get("http") or 0) or int(efeitos.get("outros") or 0))
+
+
+def _pode_materializar_estrutural(
+    no: dict[str, Any], metricas_local: Any, metricas_filhos: Any,
+    eh_container: bool, saude_parse: Any, risco: str, impacto: str,
+) -> bool:
+    """Guardas da poda determinística; qualquer dúvida mantém o símbolo na fila.
+
+    1. sem corpo e declarativo, com todas as métricas locais inertes;
+    2. container só entra se o agregado dos filhos também for inerte, senão a
+       poda cegaria comportamento que vive nos membros;
+    3. parse suspeito nunca é materializado;
+    4. risco ou impacto alto nunca é materializado, porque é exatamente onde
+       `/reuso` e `/saude` precisam olhar.
+    """
+    if not isinstance(metricas_local, dict):
+        return False
+    if metricas_local.get("tem_corpo") or not metricas_local.get("declarativo"):
+        return False
+    if not _metricas_inertes(metricas_local):
+        return False
+    if eh_container and not _metricas_inertes(metricas_filhos):
+        return False
+    if isinstance(saude_parse, dict) and saude_parse.get("ok") is False:
+        return False
+    if risco == "alto" or impacto == "alto":
+        return False
+    return True
+
+
+def _resumo_estrutural(no: dict[str, Any]) -> str:
+    """Descreve o contrato declarativo a partir do que o extrator já provou.
+
+    Carrega tipo, nullability, default, opcionalidade, acessores e atributos:
+    é onde vive o contrato de DTO, e é o que `/reuso` precisa para avaliar
+    mudança de contrato. Nunca afirma significado de negócio.
+    """
+    partes: list[str] = []
+    kind = str(no.get("kind") or "símbolo")
+    nome = str(no.get("nome") or str(no.get("id", "")).rsplit(".", 1)[-1])
+    dono = no.get("dono")
+    cabeca = f"{kind} `{nome}`"
+    if isinstance(dono, str) and dono.strip():
+        cabeca += f" de `{dono}`"
+    partes.append(cabeca)
+    tipo = no.get("tipo")
+    if isinstance(tipo, str) and tipo.strip():
+        partes.append(f"tipo {tipo.strip()}")
+    if no.get("optional") is True:
+        partes.append("opcional")
+    if no.get("readonly") is True:
+        partes.append("somente leitura")
+    if no.get("parameter_property") is True:
+        partes.append("propriedade de parâmetro")
+    for campo, rotulo in (("default", "default"), ("initializer", "inicializador")):
+        valor = no.get(campo)
+        if isinstance(valor, str) and valor.strip():
+            partes.append(f"{rotulo} {valor.strip()[:60]}")
+            break
+    for campo, rotulo in (
+        ("accessors", "acessores"), ("decorators", "decorators"),
+        ("atributos", "atributos"), ("modifiers", "modificadores"),
+    ):
+        valores = no.get(campo)
+        if isinstance(valores, list) and valores:
+            itens = ", ".join(str(v)[:40] for v in valores[:4])
+            partes.append(f"{rotulo} [{itens}]")
+    texto = "Estrutural (determinístico): " + " · ".join(partes)
+    return texto[:240]
+
+
+def classificar(no: dict[str, Any], grafo: dict[str, Any], docs: dict[str, Any]) -> dict[str, Any]:
+    simbolo = no["id"]
+    nome = str(no.get("nome") or simbolo.split(".")[-1])
+    kind = no["kind"].lower()
+    metricas_local = no["metricas_ast"]
+    eh_container = kind in TIPOS_CONTAINER
+    metricas_filhos = (
+        no.get("metricas_ast_agregadas_dos_filhos", metricas_ast_vazias())
+        if eh_container else metricas_ast_vazias()
+    )
+    metricas_avaliadas = somar_metricas_ast(
+        [metricas_local, metricas_filhos] if eh_container else [metricas_local]
+    )
+    descendentes = _descendentes_no(simbolo, grafo) if eh_container else []
+    estrutura_pura = _estrutura_sem_execucao(no, descendentes)
+    somente_di = _eh_construtor_somente_di(no)
+    participantes_estrutura = [no, *descendentes] if estrutura_pura else [no]
+    metadados_estrutura = sorted({
+        campo
+        for participante in participantes_estrutura
+        for campo in _metadados_estruturais_relevantes(participante)
+    })
+
+    condicionais = metricas_avaliadas["condicionais"]
+    loops = metricas_avaliadas["loops"]
+    calculos = metricas_avaliadas["calculos"]
+    operadores = metricas_avaliadas["operadores"]
+    excecoes = metricas_avaliadas["excecoes"]
+    throws = metricas_avaliadas["throws"]
+    chamadas = metricas_avaliadas["chamadas"]
+    awaits = metricas_avaliadas["awaits"]
+    yields = metricas_avaliadas["yields"]
+    atribuicoes = metricas_avaliadas["atribuicoes"]
+    efeitos_http = metricas_avaliadas["side_effects"]["http"]
+    efeitos_outros = metricas_avaliadas["side_effects"]["outros"]
+    tam = int(no.get("tam") or 0)
+    grau = max(int(no.get("grau_entrada") or 0), grafo["entrada"].get(simbolo, 0))
+    saidas = grafo["saida"].get(simbolo, [])
+    tipos_saida = {aresta["tipo"] for aresta in saidas}
+    alvos_saida = " ".join(aresta["para"] for aresta in saidas)
+    filhos = grafo["filhos"].get(simbolo, [])
+    filhos_impactantes = [
+        grafo["nos_por_id"][filho]
+        for filho in filhos
+        if filho in grafo["nos_por_id"]
+        and not _eh_construtor_somente_di(grafo["nos_por_id"][filho])
+        and not _estrutura_no_sem_execucao(grafo["nos_por_id"][filho])
+    ]
+    forma_repetida = bool(
+        no.get("forma") and grafo["formas"].get(str(no["forma"]), 0) > 1
+    )
+    tem_doc = simbolo in docs["anotacoes_confiaveis"] or simbolo in docs["regras_confiaveis"]
+    eh_teste, teste_comportamental, teste_scaffolding, marcadores_teste = sinais_teste(no)
+    saude_parse = copy.deepcopy(no["saude_parse"])
+    parse_suspeito = saude_parse["estado"] == "suspeito"
+
+    evidencias: list[str] = [
+        "parse:estado=" + saude_parse["estado"]
+        + f", fontes={len(saude_parse['arquivos'])}"
+        + (
+            ", suspeitas=" + ",".join(saude_parse["fontes_suspeitas"])
+            if saude_parse["fontes_suspeitas"] else ""
+        ),
+        _resumo_metricas("ast.local", metricas_local),
+    ]
+    if eh_container:
+        evidencias.append(_resumo_metricas("ast.filhos", metricas_filhos))
+    evidencias.append(
+        f"estrutura:kind={kind}, container={str(eh_container).lower()}, "
+        f"declarativo={str(_eh_declarativo_puro(no)).lower()}, "
+        f"pura={str(estrutura_pura).lower()}, somente_di={str(somente_di).lower()}"
+    )
+    if metadados_estrutura:
+        evidencias.append(
+            "estrutura:metadados-semanticos=" + ",".join(metadados_estrutura)
+        )
+    if forma_repetida:
+        evidencias.append("estrutura:forma-sintatica-repetida")
+    if tem_doc:
+        evidencias.append("estrutura:documentacao-confiavel-referencia-o-simbolo")
+    if eh_teste:
+        papel_teste = "contrato-executavel" if teste_comportamental else (
+            "scaffolding" if teste_scaffolding else "teste-a-confirmar"
+        )
+        marcador = ", marcadores=" + ",".join(marcadores_teste[:8]) if marcadores_teste else ""
+        evidencias.append(f"estrutura:teste={papel_teste}{marcador}")
+
+    nome_regra = bool(re.search(
+        r"valid|calcul|prec|tax|saldo|limite|eleg|permit|regra|policy|decid|liquid|aprova|rejeita",
+        nome, re.IGNORECASE,
+    ))
+    nome_transformacao = bool(re.search(
+        r"mapper|mapping|convert|transform|serializ|normaliz|adapt|project|traduz",
+        nome, re.IGNORECASE,
+    ))
+    nome_estado = bool(re.search(
+        r"entity|entidade|aggregate|agregado|state|estado|context$|model$",
+        nome, re.IGNORECASE,
+    ))
+    nome_auxiliar = bool(re.search(
+        r"helper|util|extension|factory|builder|wrapper|constant|constants",
+        nome, re.IGNORECASE,
+    ))
+    nome_integracao = bool(re.search(
+        r"(?:ApiClient|HttpClient|RestClient|SoapClient|ExternalClient|Gateway|Integracao|Integration|Adapter|Repository|Repositorio|Consumer|Producer)$",
+        nome, re.IGNORECASE,
+    ))
+    controle = condicionais + loops
+    regra_observada = bool(
+        not estrutura_pura and (
+            controle or calculos or throws or kind == "validacao"
+            or no.get("transversal") == "validacao" or teste_comportamental
+        )
+    )
+    integracao_observada = bool(
+        efeitos_http or "http" in tipos_saida or "http-casada" in tipos_saida
+        or re.search(r"https?://|queue|topic|fila|topico", alvos_saida, re.IGNORECASE)
+    )
+    integracao_sugerida = kind in TIPOS_INTEGRACAO or nome_integracao
+    estrutura_sugerida = kind in TIPOS_ESTRUTURA or bool(re.search(
+        r"(?:Dto|Request|Response|Command|Query|Event|Message|Options|Config)$", nome
+    ))
+    trivial = not _metricas_tem_execucao(metricas_avaliadas) and tam <= 180
+
+    candidatos: set[str] = set()
+    if regra_observada or nome_regra:
+        candidatos.add("regra")
+    if estrutura_sugerida:
+        candidatos.add("estrutura")
+    if integracao_observada or integracao_sugerida:
+        candidatos.add("integracao")
+    if nome_transformacao or no.get("transversal") in {"mapeamento", "conversor"}:
+        candidatos.add("transformacao")
+    if nome_estado and kind not in {"interface", "contrato"}:
+        candidatos.add("estado")
+    if kind in TIPOS_ORQUESTRACAO or no.get("transversal") in {
+        "pipeline", "middleware", "filtro", "job", "excecao", "autorizacao",
+        "interceptor",
+    }:
+        candidatos.add("orquestracao")
+    if teste_scaffolding or nome_auxiliar or (
+        kind in {"funcao", "metodo", "classe"} and trivial
+    ):
+        candidatos.add("auxiliar")
+    if kind in {"modulo", "module"} and trivial and not filhos:
+        candidatos.add("ruido")
+
+    if regra_observada:
+        classe = "regra"
+    elif integracao_observada or integracao_sugerida:
+        classe = "integracao"
+    elif nome_transformacao or no.get("transversal") in {"mapeamento", "conversor"}:
+        classe = "transformacao"
+    elif kind in TIPOS_ORQUESTRACAO or no.get("transversal") in {
+        "pipeline", "middleware", "filtro", "job", "excecao", "autorizacao",
+        "interceptor",
+    }:
+        classe = "orquestracao"
+    elif nome_estado and kind not in {"interface", "contrato"}:
+        classe = "estado"
+    elif estrutura_sugerida:
+        classe = "estrutura"
+    elif teste_scaffolding or nome_auxiliar or (
+        kind in {"funcao", "metodo", "classe"} and trivial
+    ):
+        classe = "auxiliar"
+    elif kind in {"modulo", "module"} and trivial and not filhos:
+        classe = "ruido"
+    elif nome_regra:
+        classe = "regra"
+    else:
+        classe = "desconhecido"
+
+    impacto_valor = grau + len(filhos_impactantes) + len(saidas)
+    if kind in {"endpoint", "mensageria", "entrypoint"}:
+        impacto_valor += 3
+    if no.get("transversal"):
+        impacto_valor += 6
+    impacto = nivel_por_valor(impacto_valor, 3, 8)
+    evidencias.append(
+        f"grafo:entrada={grau}, saidas={len(saidas)}, filhos={len(filhos)}, "
+        f"filhos_impactantes={len(filhos_impactantes)}, "
+        f"impacto_valor={impacto_valor}, impacto={impacto}"
+    )
+    if no.get("transversal"):
+        evidencias.append(f"grafo:transversal={no['transversal']}")
+
+    ambiguidade_valor = len(candidatos)
+    if classe == "desconhecido":
+        ambiguidade_valor += 3
+    if tam == 0:
+        ambiguidade_valor += 1
+    if estrutura_pura:
+        ambiguidade_valor = max(0, ambiguidade_valor - 1)
+    ambiguidade = nivel_por_valor(ambiguidade_valor, 2, 4)
+
+    atribuicao_estado = bool(
+        atribuicoes and not estrutura_pura and not somente_di
+    )
+    getter_calculado = bool(
+        "get" in no.get("accessors", [])
+        and (calculos or operadores or chamadas or controle)
+    )
+    validacao_ou_throw = bool(
+        throws or kind == "validacao" or no.get("transversal") == "validacao"
+    )
+    comportamento_ast = bool(
+        not estrutura_pura and not somente_di and (
+            getter_calculado or validacao_ou_throw or controle or excecoes
+            or efeitos_http or efeitos_outros or awaits or yields
+            or atribuicao_estado or calculos or chamadas
+        )
+    )
+
+    risco_valor = 0
+    risco_valor += min(controle, 4)
+    risco_valor += 3 if validacao_ou_throw else 0
+    risco_valor += 2 if (efeitos_http or efeitos_outros) else 0
+    risco_valor += 1 if (awaits or yields) else 0
+    risco_valor += 1 if atribuicao_estado else 0
+    risco_valor += 1 if calculos else 0
+    risco_valor += 2 if integracao_observada else 0
+    risco_valor += 2 if metricas_avaliadas["complexidade_ciclomatica"] >= 5 else 0
+    risco_valor += 2 if impacto == "alto" else 1 if impacto == "medio" else 0
+    risco_valor += 1 if parse_suspeito else 0
+    risco = nivel_por_valor(risco_valor, 2, 6)
+
+    materializado = False
+    if parse_suspeito:
+        piso_tier = "forte" if risco == "alto" or impacto == "alto" else "medio"
+        tier = piso_tier
+        motivo_tier = (
+            f"parse suspeito impõe piso {piso_tier}; risco={risco}, impacto={impacto}"
+        )
+    elif teste_comportamental or comportamento_ast:
+        piso_tier = "forte" if risco == "alto" or impacto == "alto" else "medio"
+        tier = piso_tier
+        origem_piso = "teste comportamental" if teste_comportamental else "comportamento AST"
+        motivo_tier = (
+            f"{origem_piso} impõe piso {piso_tier}; risco={risco}, impacto={impacto}"
+        )
+    elif somente_di and impacto == "baixo":
+        piso_tier = "deterministico"
+        tier = "deterministico"
+        motivo_tier = "construtor somente_di íntegro e de baixo impacto"
+    elif somente_di:
+        piso_tier = "medio" if impacto == "alto" else "economico"
+        tier = piso_tier
+        motivo_tier = (
+            f"construtor somente_di íntegro, mas impacto {impacto} impede resolução determinística"
+        )
+    elif estrutura_pura:
+        # A ordem das ramificações é preservada; o que muda é que leitura
+        # econômica só é paga quando a estrutura não descreve o contrato.
+        pode_materializar = _pode_materializar_estrutural(
+            no, metricas_local, metricas_filhos, eh_container, saude_parse,
+            risco, impacto,
+        )
+        if metadados_estrutura:
+            piso_tier = "economico"
+            if pode_materializar:
+                tier = "deterministico"
+                materializado = True
+                motivo_tier = (
+                    "metadado declarativo integralmente conhecido pelo extrator: "
+                    "descrição materializada sem leitura de modelo"
+                )
+            else:
+                tier = "economico"
+                motivo_tier = (
+                    "estrutura declarativa com metadado/default/nullability/optionalidade/"
+                    "decorator/atributo/initializer relevante"
+                )
+        elif impacto == "baixo":
+            piso_tier = "deterministico"
+            tier = "deterministico"
+            motivo_tier = "estrutura/container/membro declarativo puro, íntegro e de baixo impacto"
+        elif impacto == "medio":
+            piso_tier = "economico"
+            if pode_materializar:
+                tier = "deterministico"
+                materializado = True
+                motivo_tier = (
+                    "estrutura pura de impacto médio sem comportamento: "
+                    "descrição materializada sem leitura de modelo"
+                )
+            else:
+                tier = "economico"
+                motivo_tier = "estrutura pura com impacto médio requer revisão econômica"
+        else:
+            piso_tier = "medio"
+            tier = "medio"
+            motivo_tier = "estrutura pura de alto impacto requer Sonnet"
+    elif teste_scaffolding:
+        piso_tier = "economico"
+        tier = "economico"
+        motivo_tier = "scaffolding de teste requer leitura econômica"
+    elif eh_teste:
+        piso_tier = "medio"
+        tier = "medio"
+        motivo_tier = "teste sem contrato comportamental inequívoco requer Sonnet"
+    elif impacto == "alto" or risco == "alto":
+        piso_tier = "medio"
+        tier = "medio"
+        motivo_tier = "alto risco/impacto sem piso comportamental requer Sonnet"
+    else:
+        piso_tier = "deterministico"
+        # O piso já disse que nada aqui exige modelo. Se o símbolo é declarativo
+        # inerte, a estrutura extraída descreve o contrato por inteiro e a
+        # anotação é materializada sem gastar leitura.
+        if _pode_materializar_estrutural(
+            no, metricas_local, metricas_filhos, eh_container, saude_parse,
+            risco, impacto,
+        ):
+            tier = "deterministico"
+            materializado = True
+            motivo_tier = (
+                "declarativo sem comportamento: descrição materializada da estrutura"
+            )
+        else:
+            tier = "economico"
+            motivo_tier = "símbolo não trivial sem comportamento de piso requer leitura econômica"
+
+    evidencias.append(f"tier:{tier} — {motivo_tier}")
+    resumo_materializado = ""
+    estado = "deterministico" if tier == "deterministico" else "pendente"
+    if tem_doc:
+        estado = "documentado" if tier == "deterministico" else "revisao-pendente"
+    if materializado:
+        # Estado próprio: sai da fila de modelo sem se passar por `revisado`.
+        estado = "estrutural"
+        resumo_materializado = _resumo_estrutural(no)
+        evidencias.append(f"estrutura:materializado — {resumo_materializado}")
+    pesos_tier = {"forte": 4000, "medio": 3000, "economico": 2000, "deterministico": 1000}
+    pesos_nivel = {"alto": 300, "medio": 150, "baixo": 0}
+    pontuacao = (
+        pesos_tier[tier] + pesos_nivel[risco] + pesos_nivel[ambiguidade]
+        + pesos_nivel[impacto] + min(tam // 50, 100) + min(grau * 5, 100)
+    )
+    return {
+        "classe": classe,
+        "tier": tier,
+        "piso_tier": piso_tier,
+        "motivo_piso_tecnico": motivo_tier,
+        "motivo_tier": motivo_tier,
+        "risco": risco,
+        "ambiguidade": ambiguidade,
+        "impacto": impacto,
+        "confianca": "deterministico",
+        "origem": "materializacao-estrutural" if materializado else "heuristica-ast",
+        "estado": estado,
+        "evidencias": evidencias,
+        "evidencias_tecnicas": list(evidencias),
+        "resumo": (
+            resumo_materializado if materializado
+            else f"Triagem determinística AST-first: {classe}; requer tier {tier}."
+        ),
+        "pontuacao": pontuacao,
+        "dominio": dominio_de(no),
+        "saude_parse": saude_parse,
+        "metricas_ast_local": copy.deepcopy(metricas_local),
+        "metricas_ast_filhos": copy.deepcopy(metricas_filhos) if eh_container else None,
+    }
+
+
+def aplicar_heranca_por_hash(
+    catalogo: dict[str, Any], itens: list[dict[str, Any]], avisos: list[str],
+) -> int:
+    """Herda comportamento de exemplar já lido quando o corpo é idêntico.
+
+    Vale somente para grupo de clones cujo `identicos` é verdadeiro, isto é,
+    todos os membros compartilham o mesmo hash de corpo. Ler um deles é ler os
+    outros — isso é fato, não inferência. A herança afirma **comportamento**;
+    contexto próprio não é afirmado, porque o mesmo corpo pode viver em donos
+    diferentes. Se o corpo do exemplar mudar, o hash muda e a herança cai
+    sozinha na geração seguinte.
+    """
+    clones = catalogo.get("clones") or []
+    if not clones:
+        return 0
+    itens_por_id = {item["simbolo"]: item for item in itens}
+    herdados = 0
+    for grupo in clones:
+        if not isinstance(grupo, dict) or grupo.get("identicos") is not True:
+            continue
+        exemplar_id = grupo.get("exemplar")
+        exemplar = itens_por_id.get(exemplar_id) if isinstance(exemplar_id, str) else None
+        if exemplar is None or exemplar.get("estado") != "revisado":
+            continue
+        hash_exemplar = exemplar.get("hash")
+        if not isinstance(hash_exemplar, str) or not hash_exemplar:
+            continue
+        for membro_id in grupo.get("membros", []):
+            if membro_id == exemplar_id:
+                continue
+            item = itens_por_id.get(membro_id)
+            if item is None or item.get("hash") != hash_exemplar:
+                continue
+            if item.get("estado") in {"revisado", "reclassificado-pendente", "herdado"}:
+                continue
+            item["estado"] = "herdado"
+            item["herdado_de"] = f"{exemplar_id}@{hash_exemplar}"
+            item["confianca"] = "deterministico"
+            item["origem"] = "heranca-hash-identico"
+            item["resumo"] = (
+                f"Herdado: corpo idêntico a `{exemplar_id}` (hash {hash_exemplar[:12]}); "
+                "mesmo comportamento, contexto próprio não afirmado."
+            )[:240]
+            item["evidencias"] = [
+                *item.get("evidencias", []),
+                f"heranca:igual a {exemplar_id}@{hash_exemplar[:12]}",
+            ]
+            herdados += 1
+    if herdados:
+        avisos.append(
+            f"herança por hash idêntico aplicada a {herdados} símbolo(s) a partir de "
+            "exemplar já revisado"
+        )
+    return herdados
+
+
+def aplicar_overlay(
+    catalogo: dict[str, Any], eventos: list[dict[str, Any]],
+    itens: list[dict[str, Any]], avisos: list[str],
+) -> None:
+    nos = {no["id"]: no for no in catalogo["nos"]}
+    ultimos: dict[tuple[str, str], dict[str, Any]] = {}
+    for evento in eventos:
+        ultimos[(evento["simbolo"], evento["hash"])] = evento
+    por_simbolo: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for evento in eventos:
+        por_simbolo[evento["simbolo"]].append(evento)
+    itens_por_id = {item["simbolo"]: item for item in itens}
+
+    for simbolo, historico in sorted(por_simbolo.items()):
+        no = nos.get(simbolo)
+        if no is None:
+            avisos.append(f"Overlay referencia símbolo fora do catálogo atual: {simbolo}.")
+            continue
+        evento = ultimos.get((simbolo, no["hash"]))
+        if evento is None:
+            hashes = sorted({item["hash"] for item in historico})
+            avisos.append(
+                f"Overlay de {simbolo} não corresponde ao hash atual {no['hash']}; "
+                f"hashes registrados: {', '.join(hashes)}."
+            )
+            continue
+        item = itens_por_id[simbolo]
+        anterior = {
+            eixo: item[eixo]
+            for eixo in ("classe", "tier", "risco", "ambiguidade", "impacto")
+        }
+        tier_solicitado = evento["tier"]
+        for eixo in ("classe", "tier", "risco", "ambiguidade", "impacto", "confianca"):
+            item[eixo] = evento[eixo]
+        item["origem"] = f"overlay:{evento['origem']}"
+        item["estado"] = "revisado" if evento["revisado"] else "reclassificado-pendente"
+        tecnicas = [
+            evidencia for evidencia in item.get("evidencias_tecnicas", [])
+            if not evidencia.startswith("tier:")
+        ]
+        item["evidencias"] = list(evento["evidencias"]) + tecnicas
+        item["resumo"] = evento["resumo"]
+        piso = item["piso_tier"]
+        violou_piso = ORDEM_CAPACIDADE_TIER[item["tier"]] < ORDEM_CAPACIDADE_TIER[piso]
+        if violou_piso:
+            item["tier"] = piso
+            item["estado"] = "reclassificado-pendente"
+            detalhe_piso = (
+                f"overlay tentou {tier_solicitado}, mas piso técnico {piso} foi reaplicado: "
+                f"{item['motivo_piso_tecnico']}"
+            )
+            item["motivo_tier"] = detalhe_piso
+            item["evidencias"].append(f"tier:{detalhe_piso}")
+            avisos.append(f"{simbolo}: {detalhe_piso}.")
+        else:
+            item["motivo_tier"] = (
+                f"overlay {evento['origem']} definiu {item['tier']}; piso técnico {piso}: "
+                f"{item['motivo_piso_tecnico']}"
+            )
+            item["evidencias"].append(f"tier:{item['motivo_tier']}")
+        item["overlay"] = {
+            campo: copy.deepcopy(evento[campo])
+            for campo in (
+                "origem", "modelo", "agente", "escalonado_por_modelo",
+                "motivo_escalonamento",
+            )
+            if campo in evento
+        }
+        mudancas = [
+            f"{eixo} {anterior[eixo]}→{item[eixo]}"
+            for eixo in anterior if anterior[eixo] != item[eixo]
+        ]
+        if violou_piso:
+            mudancas.append(f"tier solicitado {tier_solicitado} bloqueado pelo piso {piso}")
+        if mudancas:
+            item["motivo_reclassificacao"] = "; ".join(mudancas)
+        pesos_tier = {
+            "forte": 4000, "medio": 3000, "economico": 2000,
+            "deterministico": 1000,
+        }
+        item["pontuacao"] = pesos_tier[item["tier"]] + 900
+
+
+def ordenar_forte_diverso(itens: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    base = sorted(itens, key=lambda i: (not i.get("tocado", False), -i["pontuacao"], i["simbolo"]))
+    escolhidos: list[dict[str, Any]] = []
+    restantes = list(base)
+    dominios: set[str] = set()
+    arquivos: set[str] = set()
+    while restantes:
+        prioridade_tocada = restantes[0].get("tocado", False)
+        indice = next((
+            i for i, item in enumerate(restantes)
+            if item.get("tocado", False) == prioridade_tocada
+            and item["dominio"] not in dominios and item["arquivo"] not in arquivos
+        ), None)
+        if indice is None:
+            indice = next((
+                i for i, item in enumerate(restantes)
+                if item.get("tocado", False) == prioridade_tocada
+                and item["arquivo"] not in arquivos
+            ), None)
+        if indice is None:
+            indice = 0
+        item = restantes.pop(indice)
+        escolhidos.append(item)
+        dominios.add(item["dominio"])
+        arquivos.add(item["arquivo"])
+    return escolhidos
+
+
+def ordenar_itens(itens: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
+    por_tier: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in itens:
+        por_tier[item["tier"]].append(item)
+    resultado: list[dict[str, Any]] = []
+    for tier in config["ordem"]:
+        grupo = por_tier[tier]
+        if tier == "forte":
+            grupo = ordenar_forte_diverso(grupo)
+        else:
+            grupo = sorted(
+                grupo,
+                key=lambda i: (not i.get("tocado", False), -i["pontuacao"], i["simbolo"]),
+            )
+        resultado.extend(grupo)
+    for posicao, item in enumerate(resultado, 1):
+        item["posicao"] = posicao
+        item["modelo"] = config["tiers"][item["tier"]]["modelo"]
+    return resultado
+
+
+def percentual(atual: int, total: int) -> dict[str, int]:
+    return {
+        "atual": atual,
+        "total": total,
+        "percentual": round(atual * 100 / total) if total else 0,
+    }
+
+
+def montar_inventario(
+    catalogo: dict[str, Any], itens: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    nos_por_arquivo = Counter(item["arquivo"] for item in itens)
+    resultado: list[dict[str, Any]] = []
+    for bruto in catalogo["inventario_arquivos"]:
+        item = copy.deepcopy(bruto)
+        caminho = item["caminho"]
+        quantidade = nos_por_arquivo.get(caminho, 0)
+        item["nos"] = quantidade
+        item["estado_planejamento"] = "triado" if quantidade else "preservado"
+        if quantidade:
+            item["motivo_planejamento"] = f"{quantidade} nó(s) técnico(s) incluído(s) no plano"
+        else:
+            motivo = item.get("motivo") or item.get("estado") or "sem nó técnico"
+            item["motivo_planejamento"] = f"inventariado sem nó: {motivo}"
+        resultado.append(item)
+    return resultado
+
+
+def montar_coberturas(
+    itens: list[dict[str, Any]], inventario: list[dict[str, Any]], docs: dict[str, Any],
+) -> dict[str, dict[str, int]]:
+    revisados = {i["simbolo"] for i in itens if i["estado"] == "revisado"}
+    regras = [i for i in itens if i["classe"] == "regra"]
+    contratos = [
+        i for i in itens
+        if i["classe"] in ("integracao", "estrutura")
+        or i["kind"] in TIPOS_INTEGRACAO | TIPOS_ESTRUTURA
+    ]
+    portas = [i for i in itens if i["kind"] in ("endpoint", "mensageria", "entrypoint")]
+    ruidos_nos = [i for i in itens if i["classe"] == "ruido"]
+    ruidos_arquivos = [i for i in inventario if i["nos"] == 0]
+    regras_feitas = {
+        i["simbolo"] for i in regras
+        if i["simbolo"] in revisados or i["simbolo"] in docs["regras_confiaveis"]
+    }
+    contratos_feitos = {
+        i["simbolo"] for i in contratos
+        if i["simbolo"] in revisados or i["simbolo"] in docs["anotacoes_confiaveis"]
+    }
+    fluxos_feitos = {
+        i["simbolo"] for i in portas if i["simbolo"] in docs["fluxos_lidos"]
+    }
+    return {
+        "inventario": percentual(len(inventario), len(inventario)),
+        "triagem": percentual(len(itens), len(itens)),
+        "revisao_semantica": percentual(len(revisados), len(itens)),
+        "regras": percentual(len(regras_feitas), len(regras)),
+        "contratos_integracoes": percentual(len(contratos_feitos), len(contratos)),
+        "fluxos": percentual(len(fluxos_feitos), len(portas)),
+        "ruidos": percentual(len(ruidos_nos) + len(ruidos_arquivos), len(ruidos_nos) + len(ruidos_arquivos)),
+    }
+
+
+ESTADOS_RESOLVIDOS = ("revisado", "herdado", "estrutural")
+
+
+def _item_pendente(item: dict[str, Any]) -> bool:
+    if item["tier"] == "deterministico":
+        return item["estado"] == "reclassificado-pendente"
+    # `revisado` é leitura de modelo; `herdado` é corpo idêntico já lido;
+    # `estrutural` é contrato materializado. Nenhum deles volta para a fila.
+    return item["estado"] not in ESTADOS_RESOLVIDOS
+
+
+BUCKETS_SEMANTICOS = ("lido", "herdado", "estrutural", "deterministico", "pendente")
+
+
+def bucket_semantico(item: dict[str, Any]) -> str:
+    """Classifica o item em exatamente um bucket de procedência.
+
+    Os buckets são exaustivos e mutuamente exclusivos, então a soma fecha com o
+    total de itens. `lido` é leitura de corpo por modelo ou humano; `herdado` é
+    corpo idêntico a exemplar lido; `estrutural` é contrato materializado do
+    parser; `deterministico` é o que sinais técnicos resolveram sem materializar
+    resumo; `pendente` é o que ainda exige leitura.
+    """
+    estado = item["estado"]
+    if estado == "revisado":
+        return "lido"
+    if estado == "herdado":
+        return "herdado"
+    if estado == "estrutural":
+        return "estrutural"
+    return "pendente" if _item_pendente(item) else "deterministico"
+
+
+def montar_cobertura_semantica(itens: list[dict[str, Any]]) -> dict[str, Any]:
+    """Publica cobertura por procedência e o marco de suficiência do tier forte.
+
+    O marco existe para separar o que dá utilidade ao mapa do que é varredura:
+    com as âncoras de tier forte resolvidas, `/explicar`, `/impacto` e `/reuso`
+    já respondem sobre o que decide comportamento. O resto da fila é escolha,
+    não pedágio.
+    """
+    total = len(itens)
+    buckets = {nome: 0 for nome in BUCKETS_SEMANTICOS}
+    por_tier: dict[str, dict[str, Any]] = {
+        tier: {nome: 0 for nome in BUCKETS_SEMANTICOS} for tier in TIERS
+    }
+    for item in itens:
+        bucket = bucket_semantico(item)
+        buckets[bucket] += 1
+        por_tier[item["tier"]][bucket] += 1
+    for tier, contagem in por_tier.items():
+        soma = sum(contagem[nome] for nome in BUCKETS_SEMANTICOS)
+        contagem["total"] = soma
+        contagem["resolvido"] = soma - contagem["pendente"]
+        contagem["percentual_resolvido"] = (
+            100 * contagem["resolvido"] // soma if soma else 0
+        )
+    resolvido = total - buckets["pendente"]
+    forte = por_tier["forte"]
+    return {
+        "total": total,
+        "buckets": buckets,
+        "resolvido": resolvido,
+        "percentual_resolvido": 100 * resolvido // total if total else 0,
+        "percentual_lido": 100 * buckets["lido"] // total if total else 0,
+        "por_tier": por_tier,
+        "suficiencia": {
+            "criterio": (
+                "âncoras de tier forte resolvidas por leitura, herança de corpo "
+                "idêntico ou materialização estrutural"
+            ),
+            "total": forte["total"],
+            "resolvidas": forte["resolvido"],
+            "pendentes": forte["pendente"],
+            "percentual": forte["percentual_resolvido"],
+            "atingido": forte["pendente"] == 0,
+            "significado": (
+                "com o marco atingido o mapa já responde comportamento de risco; "
+                "medio e economico passam a ser varredura opcional, não pedágio"
+            ),
+        },
+    }
+
+
+def carregar_deriva_atual(pasta: Path, catalogo: dict[str, Any], avisos: list[str]) -> dict[str, Any]:
+    deriva = ler_json(pasta / "deriva.json", obrigatorio=False)
+    if not isinstance(deriva, dict):
+        avisos.append("deriva.json ausente ou inválida; prioridade incremental não foi aplicada.")
+        return {}
+    geracao_catalogo = (catalogo.get("geracao") or {}).get("id")
+    geracao_deriva = ((deriva.get("geracao") or {}).get("atual") or {}).get("id")
+    if geracao_catalogo and geracao_deriva != geracao_catalogo:
+        avisos.append("deriva.json pertence a outra geração; prioridade incremental não foi aplicada.")
+        return {}
+    return deriva
+
+
+def simbolos_tocados(deriva: dict[str, Any], catalogo: dict[str, Any]) -> set[str]:
+    if not isinstance(deriva, dict):
+        return set()
+    simbolos = deriva.get("simbolos")
+    arquivos = deriva.get("arquivos")
+    tem_indices = isinstance(simbolos, dict) and isinstance(arquivos, dict) \
+        and "tocados" in simbolos and "tocados" in arquivos
+    if tem_indices:
+        simbolos_lista = simbolos.get("tocados")
+        arquivos_lista = arquivos.get("tocados")
+        if not isinstance(simbolos_lista, list) or not all(isinstance(x, str) for x in simbolos_lista):
+            raise ErroPlanejamento("deriva.json: simbolos.tocados deve ser lista de textos")
+        if not isinstance(arquivos_lista, list) or not all(isinstance(x, str) for x in arquivos_lista):
+            raise ErroPlanejamento("deriva.json: arquivos.tocados deve ser lista de textos")
+        tocados = set(simbolos_lista)
+        arquivos_tocados = set(arquivos_lista)
+    else:
+        arquivos_tocados = {
+            item["caminho"] for item in deriva.get("arquivos_tocados", [])
+            if isinstance(item, dict) and isinstance(item.get("caminho"), str)
+        }
+        tocados = {
+            simbolo for chave in ("novos", "corpo_mudou")
+            for simbolo in deriva.get(chave, []) if isinstance(simbolo, str)
+        }
+        tocados.update(
+            item["para"] for item in deriva.get("renames", [])
+            if isinstance(item, dict) and isinstance(item.get("para"), str)
+        )
+    tocados.update(
+        no["id"] for no in catalogo["nos"]
+        if no.get("arquivo") in arquivos_tocados
+        or any(d.get("arquivo") in arquivos_tocados for d in no.get("declaracoes", []))
+    )
+    ids_atuais = {no["id"] for no in catalogo["nos"]}
+    return tocados & ids_atuais
+
+
+_KINDS_NAO_ANCORA = ("metodo", "funcao", "endpoint", "chamada-http", "entrypoint")
+
+
+def _ancora_unidade(
+    no: dict[str, Any], indice_arquivo: dict[str, dict[str, Any]],
+) -> tuple[str, tuple[str, ...]]:
+    """Âncora da unidade por consulta indexada, sem varrer o arquivo inteiro."""
+    linguagem = str(no.get("lang", "")).lower()
+    arquivo = no["arquivo"]
+    if linguagem == "cs":
+        ancora = no.get("dono") or no["id"]
+        dono = indice_arquivo.get(ancora)
+        declaracoes = (dono or no).get("declaracoes", [])
+        arquivos = {arquivo} | {d.get("arquivo") for d in declaracoes if d.get("arquivo")}
+        return f"cs:{ancora}", tuple(sorted(arquivos))
+    # Só um prefixo delimitado por ponto pode satisfazer
+    # `no["id"].startswith(candidato + ".")`; o mais longo vence, como no max().
+    ancora = arquivo
+    maior = -1
+    for candidato in (*_prefixos_ancestrais(no["id"]), no["id"]):
+        vizinho = indice_arquivo.get(candidato)
+        if vizinho is None or vizinho.get("kind") in _KINDS_NAO_ANCORA:
+            continue
+        if len(candidato) > maior:
+            maior = len(candidato)
+            ancora = candidato
+    return f"{linguagem}:{arquivo}:{ancora}", (arquivo,)
+
+
+def _arquivos_dos_simbolos(simbolos: list[str], nos_por_id: dict[str, dict[str, Any]]) -> list[str]:
+    arquivos = set()
+    for simbolo in simbolos:
+        no = nos_por_id[simbolo]
+        if no.get("arquivo"):
+            arquivos.add(no["arquivo"])
+        arquivos.update(
+            declaracao["arquivo"] for declaracao in no.get("declaracoes", [])
+            if declaracao.get("arquivo")
+        )
+    return sorted(arquivos)
+
+
+def _representacao_contexto(contexto: dict[str, Any]) -> str:
+    return json.dumps(
+        contexto, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+
+
+def _uniao_contextos_estavel(
+    *listas: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    vistos: set[str] = set()
+    resultado: list[dict[str, Any]] = []
+    for lista in listas:
+        for contexto in lista:
+            chave = _representacao_contexto(contexto)
+            if chave not in vistos:
+                vistos.add(chave)
+                resultado.append(contexto)
+    return resultado
+
+
+_BASE_PAYLOAD_CHARS = len(json.dumps(
+    {"simbolos": [], "contexto_relacionado": []},
+    ensure_ascii=False, separators=(",", ":"),
+))
+_CACHE_JSON_SIMBOLO: dict[tuple[Any, ...], str] = {}
+_CACHE_CHARS_CONTEXTO: dict[str, int] = {}
+_CACHE_PREFIXOS: dict[str, tuple[str, ...]] = {}
+
+
+def _prefixos_ancestrais(identificador: str) -> tuple[str, ...]:
+    """Prefixos delimitados por ponto: os únicos ancestrais possíveis do ID."""
+    prefixos = _CACHE_PREFIXOS.get(identificador)
+    if prefixos is None:
+        prefixos = tuple(
+            identificador[:posicao]
+            for posicao, caractere in enumerate(identificador)
+            if caractere == "."
+        )
+        _CACHE_PREFIXOS[identificador] = prefixos
+    return prefixos
+
+
+def _json_metadado_simbolo(no: dict[str, Any]) -> str:
+    """Serializa o metadado do símbolo uma única vez por identidade."""
+    chave = (no["id"], no["hash"], no["arquivo"], no["linha"])
+    serializado = _CACHE_JSON_SIMBOLO.get(chave)
+    if serializado is None:
+        serializado = json.dumps(
+            {"simbolo": no["id"], "hash": no["hash"], "arquivo": no["arquivo"],
+             "linha": no["linha"]},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        _CACHE_JSON_SIMBOLO[chave] = serializado
+    return serializado
+
+
+def _chars_json_contexto(contexto: dict[str, Any], chave: str) -> int:
+    tamanho = _CACHE_CHARS_CONTEXTO.get(chave)
+    if tamanho is None:
+        tamanho = len(json.dumps(
+            contexto, ensure_ascii=False, separators=(",", ":"),
+        ))
+        _CACHE_CHARS_CONTEXTO[chave] = tamanho
+    return tamanho
+
+
+class _DeltaContexto:
+    """Inclusão avaliada e ainda não confirmada em um acumulador."""
+
+    __slots__ = (
+        "simbolos", "contextos", "ids", "contar", "descontar",
+        "chars_simbolos", "chars_contextos", "corpos_chars",
+    )
+
+    def __init__(self) -> None:
+        self.simbolos: list[str] = []
+        self.contextos: list[tuple[str, dict[str, Any]]] = []
+        self.ids: list[str] = []
+        self.contar: list[str] = []
+        self.descontar: list[str] = []
+        self.chars_simbolos = 0
+        self.chars_contextos = 0
+        self.corpos_chars = 0
+
+
+class _AcumuladorContexto:
+    """Custo contextual exato mantido incrementalmente.
+
+    Publica os mesmos símbolos, contextos e tokens da montagem integral, mas
+    avalia cada candidato pelo delta: nada de reconstruir listas, deduplicar
+    tudo outra vez ou reserializar o payload inteiro por tentativa.
+
+    Invariantes:
+      * ``simbolos`` e ``contextos`` preservam a ordem de primeira ocorrência;
+      * ``contados`` é uma anticadeia: nenhum corpo contado é descendente de
+        outro corpo contado;
+      * ``corpos_chars`` é a soma de ``tam`` apenas das raízes contadas.
+    """
+
+    __slots__ = (
+        "nos_por_id", "chars_por_token", "simbolos", "simbolos_vistos",
+        "contextos", "contextos_vistos", "ids_corpos", "contados",
+        "descendentes_presentes", "corpos_chars", "chars_simbolos",
+        "chars_contextos",
+    )
+
+    def __init__(
+        self, nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+    ) -> None:
+        self.nos_por_id = nos_por_id
+        self.chars_por_token = chars_por_token
+        self.simbolos: list[str] = []
+        self.simbolos_vistos: set[str] = set()
+        self.contextos: list[dict[str, Any]] = []
+        self.contextos_vistos: set[str] = set()
+        self.ids_corpos: set[str] = set()
+        self.contados: set[str] = set()
+        self.descendentes_presentes: defaultdict[str, set[str]] = defaultdict(set)
+        self.corpos_chars = 0
+        self.chars_simbolos = 0
+        self.chars_contextos = 0
+
+    def _tam(self, identificador: str) -> int:
+        return int(self.nos_por_id[identificador].get("tam") or 0)
+
+    def _tokens(
+        self, corpos: int, chars_simbolos: int, total_simbolos: int,
+        chars_contextos: int, total_contextos: int,
+    ) -> int:
+        total = (
+            corpos + _BASE_PAYLOAD_CHARS
+            + chars_simbolos + max(0, total_simbolos - 1)
+            + chars_contextos + max(0, total_contextos - 1)
+        )
+        return (total + self.chars_por_token - 1) // self.chars_por_token
+
+    def custo(self) -> int:
+        return self._tokens(
+            self.corpos_chars, self.chars_simbolos, len(self.simbolos),
+            self.chars_contextos, len(self.contextos),
+        )
+
+    def custo_com(self, delta: _DeltaContexto) -> int:
+        return self._tokens(
+            self.corpos_chars + delta.corpos_chars,
+            self.chars_simbolos + delta.chars_simbolos,
+            len(self.simbolos) + len(delta.simbolos),
+            self.chars_contextos + delta.chars_contextos,
+            len(self.contextos) + len(delta.contextos),
+        )
+
+    def preparar(
+        self, simbolos: Any = (), contextos: Any = (),
+    ) -> _DeltaContexto:
+        """Mede a inclusão sem alterar o estado; permite descartar o delta."""
+        delta = _DeltaContexto()
+        vistos_simbolos: set[str] = set()
+        for simbolo in simbolos:
+            if simbolo in self.simbolos_vistos or simbolo in vistos_simbolos:
+                continue
+            vistos_simbolos.add(simbolo)
+            delta.simbolos.append(simbolo)
+            delta.chars_simbolos += len(
+                _json_metadado_simbolo(self.nos_por_id[simbolo])
+            )
+        vistos_contextos: set[str] = set()
+        for contexto in contextos:
+            chave = _representacao_contexto(contexto)
+            if chave in self.contextos_vistos or chave in vistos_contextos:
+                continue
+            vistos_contextos.add(chave)
+            delta.contextos.append((chave, contexto))
+            delta.chars_contextos += _chars_json_contexto(contexto, chave)
+        ids_novos: set[str] = set()
+        for identificador in delta.simbolos:
+            if identificador not in self.ids_corpos and identificador not in ids_novos:
+                ids_novos.add(identificador)
+                delta.ids.append(identificador)
+        for _, contexto in delta.contextos:
+            relacionado = contexto["simbolo"]
+            if relacionado not in self.ids_corpos and relacionado not in ids_novos:
+                ids_novos.add(relacionado)
+                delta.ids.append(relacionado)
+        for identificador in delta.ids:
+            coberto = any(
+                prefixo in self.ids_corpos or prefixo in ids_novos
+                for prefixo in _prefixos_ancestrais(identificador)
+            )
+            if not coberto:
+                delta.contar.append(identificador)
+                delta.corpos_chars += self._tam(identificador)
+        descontar: set[str] = set()
+        for identificador in delta.ids:
+            presentes = self.descendentes_presentes.get(identificador)
+            if not presentes:
+                continue
+            descontar.update(presentes & self.contados)
+        for presente in descontar:
+            delta.descontar.append(presente)
+            delta.corpos_chars -= self._tam(presente)
+        return delta
+
+    def confirmar(self, delta: _DeltaContexto) -> None:
+        if delta.simbolos:
+            self.simbolos.extend(delta.simbolos)
+            self.simbolos_vistos.update(delta.simbolos)
+            self.chars_simbolos += delta.chars_simbolos
+        for chave, contexto in delta.contextos:
+            self.contextos_vistos.add(chave)
+            self.contextos.append(contexto)
+        self.chars_contextos += delta.chars_contextos
+        for identificador in delta.ids:
+            self.ids_corpos.add(identificador)
+            for prefixo in _prefixos_ancestrais(identificador):
+                self.descendentes_presentes[prefixo].add(identificador)
+        if delta.descontar:
+            self.contados.difference_update(delta.descontar)
+        if delta.contar:
+            self.contados.update(delta.contar)
+        self.corpos_chars += delta.corpos_chars
+
+    def adicionar(self, simbolos: Any = (), contextos: Any = ()) -> int:
+        self.confirmar(self.preparar(simbolos, contextos))
+        return self.custo()
+
+    def dados(self) -> dict[str, Any]:
+        return {
+            "simbolos": list(self.simbolos),
+            "quantidade_simbolos": len(self.simbolos),
+            "contexto_relacionado": list(self.contextos),
+            "contexto_estimado_tokens": self.custo(),
+        }
+
+
+def _custo_contexto_tokens(
+    simbolos: list[str], nos_por_id: dict[str, dict[str, Any]],
+    chars_por_token_estimado: int,
+    contexto_relacionado: list[dict[str, Any]] | None = None,
+) -> int:
+    """Custo canônico de uma leitura; entradas já vêm deduplicadas."""
+    acumulador = _AcumuladorContexto(nos_por_id, chars_por_token_estimado)
+    return acumulador.adicionar(simbolos, contexto_relacionado or ())
+
+
+def custo_saida_tokens(
+    quantidade_simbolos: int, chars_por_evento_estimado: int,
+    chars_por_token_estimado: int,
+) -> int:
+    """Custo de emissão: um evento por símbolo, estimado deterministicamente.
+
+    A leitura é prefill e é rápida; a emissão é decodificação e é o que define
+    a duração de uma onda. Sem este orçamento, uma partição equilibrada por
+    leitura pode conter símbolos pequenos em excesso e demorar demais.
+    """
+    total_chars = max(0, int(quantidade_simbolos)) * chars_por_evento_estimado
+    return (total_chars + chars_por_token_estimado - 1) // chars_por_token_estimado
+
+
+def _fragmentar_unidade(
+    unidade: dict[str, Any], nos_por_id: dict[str, dict[str, Any]],
+    itens_por_id: dict[str, dict[str, Any]], config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    alvo = config["tiers"][unidade["tier"]]["contexto_tokens_alvo"]
+    maximo = config["tiers"][unidade["tier"]]["contexto_tokens_maximo"]
+    chars_por_token = config["execucao"]["chars_por_token_estimado"]
+    chars_por_evento = config["execucao"]["chars_por_evento_estimado"]
+    saida_maxima = config["execucao"]["saida_tokens_maximo_particao"]
+    simbolos = unidade["simbolos"]
+    custo_unidade = _custo_contexto_tokens(simbolos, nos_por_id, chars_por_token)
+    saida_unidade = custo_saida_tokens(len(simbolos), chars_por_evento, chars_por_token)
+    # Oversized é qualquer um dos dois orçamentos. Só o de leitura não basta:
+    # unidade com muitos símbolos pequenos cabe no contexto e ainda assim obriga
+    # a partição a escrever mais eventos do que o orçamento de saída permite,
+    # o que estouraria a onda e quebraria o invariante de partição.
+    unidade_original_oversized = custo_unidade > maximo or saida_unidade > saida_maxima
+    fragmentos: list[list[str]] = []
+    if not unidade_original_oversized:
+        fragmentos.append(simbolos)
+    else:
+        atual: list[str] = []
+        acumulador = _AcumuladorContexto(nos_por_id, chars_por_token)
+        for simbolo in simbolos:
+            delta = acumulador.preparar((simbolo,))
+            custo = acumulador.custo_com(delta)
+            saida_com = custo_saida_tokens(
+                len(atual) + 1, chars_por_evento, chars_por_token,
+            )
+            if atual and (custo > maximo or saida_com > saida_maxima):
+                fragmentos.append(atual)
+                atual = [simbolo]
+                acumulador = _AcumuladorContexto(nos_por_id, chars_por_token)
+                acumulador.adicionar((simbolo,))
+            else:
+                acumulador.confirmar(delta)
+                atual.append(simbolo)
+        if atual:
+            fragmentos.append(atual)
+    saida = []
+    total_partes = len(fragmentos)
+    for indice, membros in enumerate(fragmentos, 1):
+        custo = _custo_contexto_tokens(membros, nos_por_id, chars_por_token)
+        fragmento = dict(unidade)
+        if total_partes > 1:
+            fragmento["id"] = f"{unidade['id']}-parte-{indice}"
+            fragmento["parte_de"] = unidade["id"]
+            fragmento["indice_parte"] = indice
+            fragmento["total_partes"] = total_partes
+        fragmento.update({
+            "arquivos": _arquivos_dos_simbolos(membros, nos_por_id),
+            "simbolos": membros,
+            "simbolo_hashes": [
+                {"simbolo": simbolo, "hash": nos_por_id[simbolo]["hash"]}
+                for simbolo in membros
+            ],
+            "quantidade_simbolos": len(membros),
+            "contexto_estimado_tokens": custo,
+            "contexto_alvo_tokens": alvo,
+            "limite_contexto_tokens": maximo,
+            "saida_estimada_tokens": custo_saida_tokens(
+                len(membros), chars_por_evento, chars_por_token,
+            ),
+            "unidade_original_oversized": unidade_original_oversized,
+            "contexto_original_estimado_tokens": custo_unidade,
+            # Publicado junto do custo de contexto porque a fragmentação pode ter
+            # sido motivada só pelo orçamento de saída; sem este número o
+            # validador não consegue distinguir fragmento legítimo de arbitrário.
+            "saida_original_estimada_tokens": saida_unidade,
+            "excede_alvo": custo > alvo,
+            "excede_orcamento": custo > maximo,
+            "tocado": any(itens_por_id[simbolo].get("tocado", False) for simbolo in membros),
+            "contexto_relacionado": [],
+            "unidades_relacionadas": [],
+        })
+        saida.append(fragmento)
+    return saida
+
+
+def _sufixo_chave(valor: str) -> str:
+    return valor.rsplit(".", 1)[-1]
+
+
+def _indice_resolucao_arestas(
+    nos_por_id: dict[str, dict[str, Any]],
+) -> dict[str, set[str]]:
+    indice: defaultdict[str, set[str]] = defaultdict(set)
+    for simbolo, no in nos_por_id.items():
+        valores = {
+            simbolo,
+            no.get("id_base"),
+            no.get("nome"),
+            no.get("sufixo"),
+            _sufixo_chave(simbolo),
+        }
+        if isinstance(no.get("id_base"), str):
+            valores.add(_sufixo_chave(no["id_base"]))
+        for valor in valores:
+            if isinstance(valor, str) and valor.strip():
+                indice[valor].add(simbolo)
+    return indice
+
+
+def _resolver_endpoint_aresta(
+    referencia: Any, nos_por_id: dict[str, dict[str, Any]],
+    indice: dict[str, set[str]],
+) -> tuple[str | None, str | None]:
+    if not isinstance(referencia, str) or not referencia.strip():
+        return None, None
+    if referencia in nos_por_id:
+        return referencia, "exata"
+    candidatos: set[str] = set()
+    for chave in {referencia, _sufixo_chave(referencia)}:
+        candidatos.update(indice.get(chave, set()))
+    if len(candidatos) == 1:
+        return next(iter(candidatos)), "conservadora"
+    return None, None
+
+
+def _resolver_com_memo(
+    referencia: Any, nos_por_id: dict[str, dict[str, Any]],
+    indice: dict[str, set[str]], memo: dict[str, tuple[str | None, str | None]],
+) -> tuple[str | None, str | None]:
+    """Resolve cada referência textual uma única vez por execução."""
+    if not isinstance(referencia, str):
+        return None, None
+    resultado = memo.get(referencia)
+    if resultado is None:
+        resultado = _resolver_endpoint_aresta(referencia, nos_por_id, indice)
+        memo[referencia] = resultado
+    return resultado
+
+
+def _peso_aresta(tipo: str) -> float:
+    if tipo in ("http-casada", "trata-casada"):
+        return 1.0
+    if tipo in ("injeta", "herda"):
+        return 0.9
+    if tipo == "chama":
+        return 0.4
+    if tipo in ("http", "despacha"):
+        return 0.3
+    return 0.3
+
+
+def _objeto_contexto_aresta(
+    simbolo: str, direcao: str, tipo: str, origem: str, destino: str,
+    resolucao_origem: str, resolucao_destino: str,
+    nos_por_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "simbolo": simbolo,
+        "hash": nos_por_id[simbolo]["hash"],
+        "direcao": direcao,
+        "tipo_aresta": tipo,
+        "peso": _peso_aresta(tipo),
+        "origem": origem,
+        "motivo": (
+            f"{origem} → {destino} via {tipo}; resolução "
+            f"{resolucao_origem} na origem e {resolucao_destino} no destino"
+        ),
+    }
+
+
+def _ligar_unidades(
+    unidades: list[dict[str, Any]], catalogo: dict[str, Any],
+    nos_por_id: dict[str, dict[str, Any]], config: dict[str, Any],
+) -> None:
+    unidade_por_id = {unidade["id"]: unidade for unidade in unidades}
+    unidade_por_simbolo = {
+        simbolo: unidade["id"] for unidade in unidades for simbolo in unidade["simbolos"]
+    }
+    simbolos_por_unidade = {
+        unidade["id"]: set(unidade["simbolos"]) for unidade in unidades
+    }
+    memo_resolucao: dict[str, tuple[str | None, str | None]] = {}
+    relacionadas: defaultdict[str, set[str]] = defaultdict(set)
+    contexto: defaultdict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    indice_resolucao = _indice_resolucao_arestas(nos_por_id)
+    arestas = catalogo["arestas"]
+    total_arestas = len(arestas)
+    _registrar_progresso(
+        "resolvendo arestas entre unidades", 0, total_arestas,
+        f"unidades={len(unidades)}", forcar=True,
+    )
+    for indice_aresta, aresta in enumerate(arestas, 1):
+        if indice_aresta % 250 == 0 or indice_aresta == total_arestas:
+            _registrar_progresso(
+                "resolvendo arestas entre unidades",
+                indice_aresta, total_arestas,
+                f"unidades={len(unidades)}",
+            )
+        origem, resolucao_origem = _resolver_com_memo(
+            aresta.get("de"), nos_por_id, indice_resolucao, memo_resolucao,
+        )
+        destino, resolucao_destino = _resolver_com_memo(
+            aresta.get("para"), nos_por_id, indice_resolucao, memo_resolucao,
+        )
+        if origem is None or destino is None:
+            continue
+        tipo = str(aresta.get("tipo") or "")
+        unidade_origem = unidade_por_simbolo.get(origem)
+        unidade_destino = unidade_por_simbolo.get(destino)
+        if (
+            unidade_origem
+            and destino not in simbolos_por_unidade[unidade_origem]
+        ):
+            objeto = _objeto_contexto_aresta(
+                destino, "saida", tipo, origem, destino,
+                resolucao_origem, resolucao_destino, nos_por_id,
+            )
+            contexto[unidade_origem][_representacao_contexto(objeto)] = objeto
+        if (
+            unidade_destino
+            and origem not in simbolos_por_unidade[unidade_destino]
+        ):
+            objeto = _objeto_contexto_aresta(
+                origem, "entrada", tipo, origem, destino,
+                resolucao_origem, resolucao_destino, nos_por_id,
+            )
+            contexto[unidade_destino][_representacao_contexto(objeto)] = objeto
+        if unidade_origem and unidade_destino and unidade_origem != unidade_destino:
+            relacionadas[unidade_origem].add(unidade_destino)
+            relacionadas[unidade_destino].add(unidade_origem)
+    por_unidade_original: defaultdict[str, list[str]] = defaultdict(list)
+    for unidade in unidades:
+        por_unidade_original[unidade.get("parte_de", unidade["id"])].append(unidade["id"])
+    for partes in por_unidade_original.values():
+        for atual in partes:
+            relacionadas[atual].update(outra for outra in partes if outra != atual)
+    chars_por_token = config["execucao"]["chars_por_token_estimado"]
+    total_unidades = len(unidade_por_id)
+    _registrar_progresso(
+        "selecionando contexto das unidades", 0, total_unidades,
+        f"arestas={total_arestas}", forcar=True,
+    )
+    for indice_unidade, (unidade_id, unidade) in enumerate(
+        unidade_por_id.items(), 1,
+    ):
+        if indice_unidade % 10 == 0 or indice_unidade == total_unidades:
+            _registrar_progresso(
+                "selecionando contexto das unidades",
+                indice_unidade, total_unidades,
+                f"candidatos={len(contexto[unidade_id])}",
+            )
+        unidade["unidades_relacionadas"] = sorted(relacionadas[unidade_id])
+        selecionado: list[dict[str, Any]] = []
+        alvo = unidade["contexto_alvo_tokens"]
+        # A chave do dicionário já é a representação canônica: ordenar por
+        # (-peso, representação) sem reserializar cada candidato.
+        candidatos = sorted(
+            contexto[unidade_id].items(),
+            key=lambda par: (-par[1]["peso"], par[0]),
+        )
+        acumulador = _AcumuladorContexto(nos_por_id, chars_por_token)
+        acumulador.adicionar(unidade["simbolos"])
+        for _, objeto in candidatos:
+            delta = acumulador.preparar((), (objeto,))
+            if acumulador.custo_com(delta) <= alvo:
+                acumulador.confirmar(delta)
+                selecionado.append(objeto)
+        unidade["contexto_relacionado"] = selecionado
+        unidade["contexto_estimado_tokens"] = acumulador.custo()
+        unidade["excede_alvo"] = unidade["contexto_estimado_tokens"] > alvo
+        unidade["excede_orcamento"] = (
+            unidade["contexto_estimado_tokens"] > unidade["limite_contexto_tokens"]
+        )
+    _registrar_progresso(
+        "contexto das unidades concluido", total_unidades, total_unidades,
+        f"arestas={total_arestas}", forcar=True,
+    )
+
+
+def montar_unidades_leitura(
+    catalogo: dict[str, Any], itens: list[dict[str, Any]], config: dict[str, Any],
+) -> list[dict[str, Any]]:
+    nos_por_id = {no["id"]: no for no in catalogo["nos"]}
+    itens_por_id = {item["simbolo"]: item for item in itens}
+    por_arquivo: defaultdict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for no in catalogo["nos"]:
+        por_arquivo[no["arquivo"]].setdefault(no["id"], no)
+    grupos: defaultdict[tuple[str, str, tuple[str, ...]], list[dict[str, Any]]] = defaultdict(list)
+    for item in itens:
+        if not _item_pendente(item) or item["tier"] == "deterministico":
+            continue
+        no = nos_por_id[item["simbolo"]]
+        ancora, arquivos = _ancora_unidade(no, por_arquivo[no["arquivo"]])
+        grupos[(item["tier"], ancora, arquivos)].append(item)
+    unidades_base: list[dict[str, Any]] = []
+    for (tier, ancora, arquivos), membros in grupos.items():
+        membros.sort(key=lambda item: item["posicao"])
+        chave = json.dumps(
+            {"tier": tier, "ancora": ancora, "arquivos": arquivos},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        )
+        unidade_id = "leitura-" + hashlib.sha256(chave.encode("utf-8")).hexdigest()[:16]
+        unidades_base.append({
+            "id": unidade_id,
+            "tier": tier,
+            "modelo": config["tiers"][tier]["modelo"],
+            "ancora": ancora,
+            "arquivos": list(arquivos),
+            "simbolos": [item["simbolo"] for item in membros],
+            "simbolo_hashes": [
+                {"simbolo": item["simbolo"], "hash": item["hash"]} for item in membros
+            ],
+            "quantidade_simbolos": len(membros),
+            "tocado": any(item.get("tocado", False) for item in membros),
+            "posicao": min(item["posicao"] for item in membros),
+        })
+    unidades: list[dict[str, Any]] = []
+    unidades_ordenadas = sorted(
+        unidades_base,
+        key=lambda u: (TIERS.index(u["tier"]), not u["tocado"], u["posicao"], u["id"]),
+    )
+    total_unidades_base = len(unidades_ordenadas)
+    _registrar_progresso(
+        "dimensionando unidades de leitura", 0, total_unidades_base,
+        f"grupos={len(grupos)}", forcar=True,
+    )
+    for indice_unidade, unidade in enumerate(unidades_ordenadas, 1):
+        if indice_unidade % 10 == 0 or indice_unidade == total_unidades_base:
+            _registrar_progresso(
+                "dimensionando unidades de leitura",
+                indice_unidade, total_unidades_base,
+                f"fragmentos={len(unidades)}",
+            )
+        unidades.extend(_fragmentar_unidade(unidade, nos_por_id, itens_por_id, config))
+    _registrar_progresso(
+        "unidades dimensionadas", total_unidades_base, total_unidades_base,
+        f"unidades={len(unidades)}", forcar=True,
+    )
+    _ligar_unidades(unidades, catalogo, nos_por_id, config)
+    return sorted(
+        unidades,
+        key=lambda u: (TIERS.index(u["tier"]), not u["tocado"], u["posicao"],
+                       u.get("indice_parte", 0), u["id"]),
+    )
+
+
+def _afinidade_com_particao(unidade: dict[str, Any], particao: dict[str, Any]) -> int:
+    relacionadas = set(unidade.get("unidades_relacionadas", []))
+    return sum(1 for unidade_id in particao["unidades"] if unidade_id in relacionadas)
+
+
+def _dados_contexto_particao(
+    unidades_ids: list[str], unidades_por_id: dict[str, dict[str, Any]],
+    nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+) -> dict[str, Any]:
+    acumulador = _AcumuladorContexto(nos_por_id, chars_por_token)
+    for unidade_id in unidades_ids:
+        unidade = unidades_por_id[unidade_id]
+        acumulador.adicionar(
+            unidade["simbolos"], unidade.get("contexto_relacionado", ()),
+        )
+    return acumulador.dados()
+
+
+def _cabe_na_particao(
+    unidade: dict[str, Any], particao: dict[str, Any],
+    unidades_por_id: dict[str, dict[str, Any]],
+    nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+) -> bool:
+    if unidade["excede_orcamento"] or particao["excede_orcamento"]:
+        return False
+    dados = _dados_contexto_particao(
+        particao["unidades"] + [unidade["id"]], unidades_por_id,
+        nos_por_id, chars_por_token,
+    )
+    return dados["contexto_estimado_tokens"] <= particao["limite_contexto_tokens"]
+
+
+def _adicionar_a_particao(
+    unidade: dict[str, Any], particao: dict[str, Any],
+    unidades_por_id: dict[str, dict[str, Any]],
+    nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+) -> None:
+    particao["unidades"].append(unidade["id"])
+    dados = _dados_contexto_particao(
+        particao["unidades"], unidades_por_id, nos_por_id, chars_por_token,
+    )
+    particao.update(dados)
+    particao["excede_alvo"] = (
+        particao["contexto_estimado_tokens"] > particao["contexto_alvo_tokens"]
+    )
+    particao["excede_orcamento"] = (
+        particao["contexto_estimado_tokens"] > particao["limite_contexto_tokens"]
+    )
+
+
+def _nova_particao(indice: int, alvo_contexto: int, limite_contexto: int) -> dict[str, Any]:
+    return {
+        "indice": indice,
+        "unidades": [],
+        "simbolos": [],
+        "quantidade_simbolos": 0,
+        "contexto_estimado_tokens": 0,
+        "contexto_alvo_tokens": alvo_contexto,
+        "limite_contexto_tokens": limite_contexto,
+        "contexto_relacionado": [],
+        "excede_alvo": False,
+        "excede_orcamento": False,
+    }
+
+
+class _ParticaoEmMontagem:
+    """Partição com estado incremental; publica exatamente os campos de sempre."""
+
+    __slots__ = ("publica", "acumulador", "unidades", "chars_por_evento", "saida_maxima")
+
+    def __init__(
+        self, indice: int, alvo_contexto: int, limite_contexto: int,
+        nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+        chars_por_evento: int, saida_maxima: int,
+    ) -> None:
+        self.publica = _nova_particao(indice, alvo_contexto, limite_contexto)
+        self.acumulador = _AcumuladorContexto(nos_por_id, chars_por_token)
+        self.unidades: set[str] = set()
+        self.chars_por_evento = chars_por_evento
+        self.saida_maxima = saida_maxima
+        self.publica["saida_maxima_tokens"] = saida_maxima
+        self.publica["saida_estimada_tokens"] = 0
+        self.publica["excede_saida"] = False
+        # As listas publicadas são as próprias do acumulador: nenhuma cópia
+        # por inclusão, e a ordem de primeira ocorrência é preservada.
+        self.publica["simbolos"] = self.acumulador.simbolos
+        self.publica["contexto_relacionado"] = self.acumulador.contextos
+
+    def _saida(self, quantidade_simbolos: int) -> int:
+        return custo_saida_tokens(
+            quantidade_simbolos, self.chars_por_evento,
+            self.acumulador.chars_por_token,
+        )
+
+    def avaliar(
+        self, unidade: dict[str, Any],
+    ) -> tuple[bool, _DeltaContexto | None]:
+        if unidade["excede_orcamento"] or self.publica["excede_orcamento"]:
+            return False, None
+        if self.publica["excede_saida"]:
+            return False, None
+        delta = self.acumulador.preparar(
+            unidade["simbolos"], unidade.get("contexto_relacionado", ()),
+        )
+        cabe_leitura = (
+            self.acumulador.custo_com(delta)
+            <= self.publica["limite_contexto_tokens"]
+        )
+        # Símbolos principais novos definem quantos eventos a mais serão emitidos.
+        simbolos_depois = len(self.acumulador.simbolos) + len(delta.simbolos)
+        cabe_saida = self._saida(simbolos_depois) <= self.saida_maxima
+        # Unidade que sozinha já estoura a saída não pode ser adiada para sempre:
+        # entra numa partição vazia e é publicada como excedente sinalizado.
+        if not cabe_saida and not self.acumulador.simbolos:
+            cabe_saida = True
+        return (cabe_leitura and cabe_saida), delta
+
+    def adicionar(
+        self, unidade: dict[str, Any], delta: _DeltaContexto | None = None,
+    ) -> None:
+        if delta is None:
+            delta = self.acumulador.preparar(
+                unidade["simbolos"], unidade.get("contexto_relacionado", ()),
+            )
+        self.acumulador.confirmar(delta)
+        self.publica["unidades"].append(unidade["id"])
+        self.unidades.add(unidade["id"])
+        custo = self.acumulador.custo()
+        quantidade = len(self.acumulador.simbolos)
+        saida = self._saida(quantidade)
+        self.publica["quantidade_simbolos"] = quantidade
+        self.publica["contexto_estimado_tokens"] = custo
+        self.publica["saida_estimada_tokens"] = saida
+        self.publica["excede_saida"] = saida > self.saida_maxima
+        self.publica["excede_alvo"] = custo > self.publica["contexto_alvo_tokens"]
+        self.publica["excede_orcamento"] = (
+            custo > self.publica["limite_contexto_tokens"]
+        )
+
+    def afinidade(self, relacionadas: frozenset[str]) -> int:
+        return len(self.unidades & relacionadas)
+
+
+def _montar_ondas_adaptativas(
+    unidades: list[dict[str, Any]], paralelismo: int,
+    alvo_contexto: int, limite_contexto: int,
+    nos_por_id: dict[str, dict[str, Any]], chars_por_token: int,
+    chars_por_evento: int = 1000, saida_maxima: int = 12000,
+) -> list[dict[str, Any]]:
+    restantes = list(unidades)
+    relacionadas_por_unidade = {
+        unidade["id"]: frozenset(unidade.get("unidades_relacionadas", ()))
+        for unidade in unidades
+    }
+    ondas = []
+    total_unidades = len(restantes)
+    indice_onda = 0
+    concluidas = 0
+    _registrar_progresso(
+        "montando ondas adaptativas", 0, total_unidades,
+        f"paralelismo={paralelismo}", forcar=True,
+    )
+    while restantes:
+        indice_onda += 1
+        total_nesta_onda = len(restantes)
+        particoes: list[_ParticaoEmMontagem] = []
+        adiadas: list[dict[str, Any]] = []
+        for indice_unidade, unidade in enumerate(restantes, 1):
+            if indice_unidade == 1 or indice_unidade % 25 == 0:
+                _registrar_progresso(
+                    "montando ondas adaptativas", concluidas, total_unidades,
+                    f"onda={indice_onda} avaliando={indice_unidade}/{total_nesta_onda} "
+                    f"particoes={len(particoes)}",
+                )
+            relacionadas_unidade = relacionadas_por_unidade[unidade["id"]]
+            candidatas: list[tuple[_ParticaoEmMontagem, _DeltaContexto]] = []
+            for particao in particoes:
+                cabe, delta = particao.avaliar(unidade)
+                if cabe and delta is not None:
+                    candidatas.append((particao, delta))
+            afins = [
+                par for par in candidatas
+                if par[0].afinidade(relacionadas_unidade) > 0
+            ]
+            delta_escolhido: _DeltaContexto | None
+            if afins:
+                destino, delta_escolhido = min(
+                    afins,
+                    key=lambda par: (-par[0].afinidade(relacionadas_unidade),
+                                     par[0].publica["contexto_estimado_tokens"],
+                                     par[0].publica["quantidade_simbolos"],
+                                     par[0].publica["indice"]),
+                )
+            elif len(particoes) < paralelismo:
+                destino = _ParticaoEmMontagem(
+                    len(particoes) + 1, alvo_contexto, limite_contexto,
+                    nos_por_id, chars_por_token, chars_por_evento, saida_maxima,
+                )
+                particoes.append(destino)
+                delta_escolhido = None
+            elif candidatas:
+                destino, delta_escolhido = min(
+                    candidatas,
+                    key=lambda par: (par[0].publica["contexto_estimado_tokens"],
+                                     par[0].publica["quantidade_simbolos"],
+                                     par[0].publica["indice"]),
+                )
+            else:
+                adiadas.append(unidade)
+                continue
+            destino.adicionar(unidade, delta_escolhido)
+        if not particoes:
+            unidade = adiadas.pop(0)
+            particao = _ParticaoEmMontagem(
+                1, alvo_contexto, limite_contexto, nos_por_id, chars_por_token,
+                chars_por_evento, saida_maxima,
+            )
+            particao.adicionar(unidade)
+            particoes.append(particao)
+        ondas.append({"particoes": [particao.publica for particao in particoes]})
+        restantes = adiadas
+        concluidas = total_unidades - len(restantes)
+        _registrar_progresso(
+            "montando ondas adaptativas", concluidas, total_unidades,
+            f"onda={indice_onda} pronta particoes={len(particoes)} "
+            f"adiadas={len(restantes)}",
+            forcar=not restantes,
+        )
+    return ondas
+
+
+def montar_campanha(
+    unidades: list[dict[str, Any]], config: dict[str, Any], geracao: dict[str, Any],
+    avisos: list[str], nos_por_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    paralelismo = config["execucao"]["paralelismo"]
+    tier = next((t for t in config["ordem"][:-1] if any(u["tier"] == t for u in unidades)), None)
+    if tier is None:
+        return {
+            "id": None, "tier": None, "modelo": None, "estado": "sem-fila-de-modelo",
+            "contexto_alvo_tokens_particao": None,
+            "limite_contexto_tokens_particao": None,
+            "paralelismo": paralelismo, "quantidade_simbolos": 0,
+            "saida_maxima_tokens_particao": config["execucao"]["saida_tokens_maximo_particao"],
+            "unidades": [], "simbolos": [], "ondas": [],
+            "excede_alvo": False, "excede_orcamento": False, "excede_saida": False,
+        }
+    alvo_contexto = config["tiers"][tier]["contexto_tokens_alvo"]
+    limite_contexto = config["tiers"][tier]["contexto_tokens_maximo"]
+    escolhidas = [u for u in unidades if u["tier"] == tier]
+    ondas = _montar_ondas_adaptativas(
+        escolhidas, paralelismo, alvo_contexto, limite_contexto, nos_por_id,
+        config["execucao"]["chars_por_token_estimado"],
+        config["execucao"]["chars_por_evento_estimado"],
+        config["execucao"]["saida_tokens_maximo_particao"],
+    ) if escolhidas else []
+    for indice, onda in enumerate(ondas, 1):
+        onda["indice"] = indice
+        onda["unidades"] = [
+            unidade_id for particao in onda["particoes"] for unidade_id in particao["unidades"]
+        ]
+        onda["simbolos"] = [
+            simbolo for particao in onda["particoes"] for simbolo in particao["simbolos"]
+        ]
+        onda["quantidade_simbolos"] = len(onda["simbolos"])
+        onda["contexto_estimado_tokens"] = sum(
+            particao["contexto_estimado_tokens"] for particao in onda["particoes"]
+        )
+        onda["excede_alvo"] = any(
+            particao["excede_alvo"] for particao in onda["particoes"]
+        )
+        onda["excede_orcamento"] = any(
+            particao["excede_orcamento"] for particao in onda["particoes"]
+        )
+        onda["saida_estimada_tokens"] = sum(
+            particao["saida_estimada_tokens"] for particao in onda["particoes"]
+        )
+        onda["excede_saida"] = any(
+            particao["excede_saida"] for particao in onda["particoes"]
+        )
+        onda["checkpoint"] = {
+            "apos_persistir": "executar planejar_mapeamento.py e arquitetura.py",
+            "replanejar_obrigatorio": tier == "forte",
+        }
+    unidades_campanha = [
+        unidade_id for onda in ondas for unidade_id in onda["unidades"]
+    ]
+    unidades_por_id = {unidade["id"]: unidade for unidade in escolhidas}
+    simbolos = [
+        simbolo for unidade_id in unidades_campanha
+        for simbolo in unidades_por_id[unidade_id]["simbolos"]
+    ]
+    semente = json.dumps(
+        {"geracao": geracao.get("id"), "tier": tier, "simbolos": simbolos,
+         "unidades": unidades_campanha, "contexto_alvo_tokens": alvo_contexto,
+         "limite_contexto_tokens": limite_contexto},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return {
+        "id": "campanha-" + hashlib.sha256(semente.encode("utf-8")).hexdigest()[:16],
+        "tier": tier,
+        "modelo": config["tiers"][tier]["modelo"],
+        "estado": "pronta",
+        "contexto_alvo_tokens_particao": alvo_contexto,
+        "limite_contexto_tokens_particao": limite_contexto,
+        "saida_maxima_tokens_particao": config["execucao"]["saida_tokens_maximo_particao"],
+        "paralelismo": paralelismo,
+        "quantidade_simbolos": len(simbolos),
+        "unidades": unidades_campanha,
+        "simbolos": simbolos,
+        "ondas": ondas,
+        "excede_alvo": any(onda["excede_alvo"] for onda in ondas),
+        "excede_orcamento": any(onda["excede_orcamento"] for onda in ondas),
+        "excede_saida": any(onda["excede_saida"] for onda in ondas),
+    }
+
+
+def montar_filas(
+    itens: list[dict[str, Any]], config: dict[str, Any], campanha: dict[str, Any],
+) -> dict[str, Any]:
+    filas: dict[str, Any] = {}
+    for tier in config["ordem"]:
+        classificados = [i for i in itens if i["tier"] == tier]
+        pendentes = [i for i in classificados if _item_pendente(i)]
+        resolvidos = [i for i in classificados if not _item_pendente(i)]
+        proximo = campanha["simbolos"] if campanha["tier"] == tier else []
+        filas[tier] = {
+            "modelo": config["tiers"][tier]["modelo"],
+            "contexto_alvo_tokens": config["tiers"][tier]["contexto_tokens_alvo"],
+            "limite_contexto_tokens": config["tiers"][tier]["contexto_tokens_maximo"],
+            "classificados": len(classificados),
+            "total": len(pendentes),
+            "concluidos": len(resolvidos),
+            "proximo_lote": proximo,
+            "simbolos": [i["simbolo"] for i in pendentes],
+            "resolvidos": [i["simbolo"] for i in resolvidos],
+        }
+    return filas
+
+
+def comparar_planos(anterior: Any, itens: list[dict[str, Any]]) -> list[dict[str, str]]:
+    if not isinstance(anterior, dict) or anterior.get("schema_version") != SCHEMA:
+        return []
+    anteriores = {
+        item.get("simbolo"): item for item in anterior.get("itens", [])
+        if isinstance(item, dict) and isinstance(item.get("simbolo"), str)
+    }
+    mudancas: list[dict[str, str]] = []
+    eixos = ("classe", "tier", "risco", "ambiguidade", "impacto")
+    for item in itens:
+        velho = anteriores.get(item["simbolo"])
+        if not velho:
+            continue
+        detalhes = [
+            f"{eixo}: {velho.get(eixo)} → {item[eixo]}"
+            for eixo in eixos if velho.get(eixo) != item[eixo]
+        ]
+        if detalhes:
+            if velho.get("hash") != item["hash"]:
+                detalhes.insert(0, "corpo alterado")
+            mudancas.append({"simbolo": item["simbolo"], "mudancas": "; ".join(detalhes)})
+    return mudancas
+
+
+def render_reclassificacoes(mudancas: list[dict[str, str]], quando: str) -> str:
+    linhas = [
+        "# Reclassificações semânticas — GERADO, não editar",
+        f"_execução: {quando}_",
+        "",
+        "Compara os eixos semânticos do mesmo símbolo entre o plano anterior e o atual; mudança de corpo é indicada quando também altera a decisão.",
+        "",
+    ]
+    if not mudancas:
+        linhas.append("- Nenhuma mudança comparável de classe, tier, risco, ambiguidade ou impacto.")
+    else:
+        for mudanca in mudancas:
+            linhas.append(f"- `{mudanca['simbolo']}` — {mudanca['mudancas']}")
+    return "\n".join(linhas) + "\n"
+
+
+def render_plano(plano: dict[str, Any]) -> str:
+    campanha = plano["campanha"]
+    execucao = plano["modelos"]["execucao"]
+    linhas = [
+        "# Plano de mapeamento semântico — GERADO, não editar",
+        f"_schema {plano['schema_version']} · {plano['quando']} · taxonomia `{plano['taxonomia']['id']}`_",
+        "",
+        "O catálogo técnico permanece a fonte de identidade. Este plano decide ordem, capacidade e unidades de leitura.",
+        "",
+        "## Modelos e limites",
+        "",
+        f"Execução: **até {execucao['paralelismo']} partições por onda** · estimativa local: **ceil(chars / {execucao['chars_por_token_estimado']}) tokens**, incluindo payload JSON · sem limite fixo de símbolos.",
+        "Orçamento por partição: forte/médio alvo 120.000 e máximo 150.000 tokens; econômico alvo 120.000 e máximo 150.000 tokens.",
+        f"Opus excepcional: `{plano['modelos']['escalonamento_excepcional']['agente']}` / "
+        f"`{plano['modelos']['escalonamento_excepcional']['modelo']}`, somente após escalonamento Sonnet e fora das partições · "
+        f"alvo {plano['modelos']['escalonamento_excepcional']['contexto_tokens_alvo']} · "
+        f"máximo {plano['modelos']['escalonamento_excepcional']['contexto_tokens_maximo']} tokens.",
+        "",
+        "| tier | modelo | alvo tokens | máximo tokens | fila |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for tier in plano["modelos"]["ordem"]:
+        dados = plano["modelos"]["tiers"][tier]
+        modelo = dados["modelo"] or "sem modelo"
+        linhas.append(
+            f"| {tier} | `{modelo}` | {dados['contexto_tokens_alvo']} | "
+            f"{dados['contexto_tokens_maximo']} | {plano['filas'][tier]['total']} |"
+        )
+    linhas += ["", "## Campanha pronta", ""]
+    if campanha["tier"] is None:
+        linhas.append("- nenhuma fila de modelo pendente")
+    else:
+        linhas.append(
+            f"- `{campanha['id']}` · tier **{campanha['tier']}** · modelo `{campanha['modelo']}` · "
+            f"{campanha['quantidade_simbolos']} símbolos pendentes do tier · "
+            f"{len(campanha['unidades'])} unidade(s) · {len(campanha['ondas'])} onda(s) · "
+            f"alvo/máximo por partição {campanha['contexto_alvo_tokens_particao']}/"
+            f"{campanha['limite_contexto_tokens_particao']} tokens"
+        )
+        for onda in campanha["ondas"]:
+            linhas.append(
+                f"- onda {onda['indice']}: {onda['quantidade_simbolos']} símbolo(s), "
+                f"{len(onda['unidades'])} unidade(s), {len(onda['particoes'])} partição(ões) read-only · "
+                f"contexto estimado {onda['contexto_estimado_tokens']} tokens"
+            )
+            for particao in onda["particoes"]:
+                excesso_alvo = " · acima do alvo" if particao["excede_alvo"] else ""
+                excesso = " · **excede orçamento (símbolo único)**" if particao["excede_orcamento"] else ""
+                linhas.append(
+                    f"  - partição {particao['indice']}: {particao['quantidade_simbolos']} símbolo(s) · "
+                    f"contexto {particao['contexto_estimado_tokens']}/"
+                    f"{particao['contexto_alvo_tokens']}/"
+                    f"{particao['limite_contexto_tokens']} tokens (estimado/alvo/máximo)"
+                    f"{excesso_alvo}{excesso} · "
+                    + ", ".join(f"`{u}`" for u in particao["unidades"])
+                )
+    linhas += ["", "## Unidades prontas da campanha", ""]
+    unidades = {u["id"]: u for u in plano["unidades_leitura"]}
+    for unidade_id in campanha["unidades"]:
+        unidade = unidades[unidade_id]
+        toque = " · tocada" if unidade["tocado"] else ""
+        fragmento = (
+            f" · fragmento {unidade['indice_parte']}/{unidade['total_partes']} "
+            f"de `{unidade['parte_de']}`"
+            if "parte_de" in unidade else ""
+        )
+        origem_oversized = (
+            " · origem oversized · custo original "
+            f"{unidade['contexto_original_estimado_tokens']} tokens"
+            if unidade["unidade_original_oversized"] else ""
+        )
+        excesso_alvo = " · acima do alvo" if unidade["excede_alvo"] else ""
+        excesso = " · excede orçamento" if unidade["excede_orcamento"] else ""
+        linhas.append(
+            f"- `{unidade_id}` — {unidade['quantidade_simbolos']} símbolo(s){toque}"
+            f"{fragmento}{origem_oversized} · "
+            f"contexto {unidade['contexto_estimado_tokens']}/"
+            f"{unidade['contexto_alvo_tokens']}/"
+            f"{unidade['limite_contexto_tokens']} tokens (estimado/alvo/máximo)"
+            f"{excesso_alvo}{excesso} · "
+            f"{', '.join(unidade['arquivos'])} · âncora `{unidade['ancora']}`"
+        )
+        if unidade["contexto_relacionado"]:
+            linhas.append("  - contexto relacionado: " + ", ".join(
+                f"`{contexto['simbolo']}` ({contexto['direcao']} "
+                f"{contexto['tipo_aresta']}, peso {contexto['peso']})"
+                for contexto in unidade["contexto_relacionado"]
+            ))
+        linhas.extend(f"  - `{par['simbolo']}`@`{par['hash']}`" for par in unidade["simbolo_hashes"])
+    if not campanha["unidades"]:
+        linhas.append("- nenhuma")
+    semantica = plano["cobertura_semantica"]
+    significados = {
+        "lido": "corpo lido por modelo ou humano",
+        "herdado": "corpo idêntico a exemplar lido (`herdado_de`)",
+        "estrutural": "contrato materializado pelo parser",
+        "deterministico": "resolvido por sinais técnicos, sem resumo materializado",
+        "pendente": "ainda exige leitura",
+    }
+    total_semantica = semantica["total"] or 1
+    linhas += [
+        "", "## Cobertura semântica (procedência)", "",
+        "Buckets exaustivos e exclusivos: a soma fecha com o total de itens. "
+        "Só `lido` é leitura de corpo; os demais afirmam menos e dizem o quanto.",
+        "", "| bucket | símbolos | % do total | o que afirma |", "|---|---:|---:|---|",
+    ]
+    for nome in BUCKETS_SEMANTICOS:
+        quantidade = semantica["buckets"][nome]
+        linhas.append(
+            f"| {nome} | {quantidade} | {100 * quantidade // total_semantica}% "
+            f"| {significados[nome]} |"
+        )
+    linhas.append(
+        f"| **resolvido** | **{semantica['resolvido']}** "
+        f"| **{semantica['percentual_resolvido']}%** | tudo que não está pendente |"
+    )
+    linhas += ["", "| tier | total | lido | herdado | estrutural | determinístico | pendente | resolvido |",
+               "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for tier in plano["modelos"]["ordem"]:
+        contagem = semantica["por_tier"][tier]
+        linhas.append(
+            f"| {tier} | {contagem['total']} | {contagem['lido']} | {contagem['herdado']} "
+            f"| {contagem['estrutural']} | {contagem['deterministico']} "
+            f"| {contagem['pendente']} | {contagem['percentual_resolvido']}% |"
+        )
+    suficiencia = semantica["suficiencia"]
+    marca = "**atingido**" if suficiencia["atingido"] else "não atingido"
+    linhas += [
+        "", "### Marco de suficiência", "",
+        f"- critério: {suficiencia['criterio']}",
+        f"- estado: {marca} — {suficiencia['resolvidas']}/{suficiencia['total']} "
+        f"({suficiencia['percentual']}%) · pendentes {suficiencia['pendentes']}",
+        f"- {suficiencia['significado']}",
+    ]
+    if not suficiencia["atingido"] and campanha["tier"] == "forte":
+        linhas.append(
+            f"- a campanha publicada cobre {campanha['quantidade_simbolos']} símbolo(s) "
+            f"em {len(campanha['ondas'])} onda(s); é o caminho mais curto até o marco"
+        )
+    linhas += ["", "## Coberturas", "", "| eixo | atual | total | cobertura |", "|---|---:|---:|---:|"]
+    for eixo, valor in plano["coberturas"].items():
+        linhas.append(f"| {eixo.replace('_', ' ')} | {valor['atual']} | {valor['total']} | {valor['percentual']}% |")
+    linhas += ["", "## Próxima campanha", ""]
+    for tier in plano["modelos"]["ordem"]:
+        fila = plano["filas"][tier]
+        modelo = fila["modelo"] or "sem modelo"
+        linhas.append(
+            f"### {tier} — {modelo} · alvo/máximo "
+            f"{fila['contexto_alvo_tokens']}/{fila['limite_contexto_tokens']} tokens"
+        )
+        if tier == "deterministico" and fila["simbolos"]:
+            linhas.append(
+                f"- {fila['total']} reclassificação(ões) indireta(s) pendente(s); "
+                "não foram resolvidas por sinais técnicos e exigem leitura/reclassificação."
+            )
+            linhas.extend(f"- `{simbolo}`" for simbolo in fila["simbolos"])
+        elif fila["proximo_lote"]:
+            linhas.append(
+                f"- campanha publicada com todos os {len(fila['proximo_lote'])} "
+                "símbolo(s) pendentes deste tier; sem limite fixo de símbolos"
+            )
+            linhas.extend(f"- `{simbolo}`" for simbolo in fila["proximo_lote"])
+        elif tier == "deterministico" and fila["concluidos"]:
+            linhas.append(f"- {fila['concluidos']} item(ns) resolvidos por sinais técnicos; nenhuma chamada de modelo.")
+        elif fila["total"]:
+            linhas.append("- aguarda a conclusão do primeiro tier pendente; não integra a campanha atual")
+        else:
+            linhas.append("- fila vazia")
+        linhas.append("")
+    linhas += ["## Filas completas", ""]
+    por_id = {item["simbolo"]: item for item in plano["itens"]}
+    for tier in plano["modelos"]["ordem"]:
+        fila = plano["filas"][tier]
+        linhas.append(f"### {tier} (pendentes {fila['total']} · resolvidos {fila['concluidos']})")
+        if tier == "deterministico":
+            simbolos = fila["simbolos"] + fila["resolvidos"]
+        else:
+            simbolos = fila["simbolos"]
+        for simbolo in simbolos:
+            item = por_id[simbolo]
+            estado = f" · estado {item['estado']}" if tier == "deterministico" else ""
+            linhas.append(
+                f"- {item['posicao']}. `{simbolo}` — {item['classe']} · risco {item['risco']} · "
+                f"ambiguidade {item['ambiguidade']} · impacto {item['impacto']}{estado} · "
+                f"motivo tier: {item['motivo_tier']} · {item['arquivo']}:{item['linha']}"
+            )
+        if not simbolos:
+            linhas.append("- fila vazia")
+        linhas.append("")
+    linhas += ["## Inventário integral", ""]
+    for item in plano["inventario_arquivos"]:
+        linhas.append(
+            f"- `{item['caminho']}` — {item['estado_planejamento']} · {item['motivo_planejamento']}"
+        )
+    linhas += ["", "## Avisos", ""]
+    linhas.extend(f"- {aviso}" for aviso in plano["avisos"])
+    if not plano["avisos"]:
+        linhas.append("- nenhum")
+    return "\n".join(linhas) + "\n"
+
+
+def montar_handoff_campanha(plano: dict[str, Any], quando: str) -> dict[str, Any]:
+    """Publica só a onda corrente, para o /mapear nunca abrir o plano inteiro.
+
+    O plano completo é grande por contrato — cobre todo nó e todo arquivo. Este
+    recorte carrega exatamente o que uma onda precisa: unidades, símbolos com
+    hash, contexto relacionado, custos e o provenance imutável.
+    """
+    campanha = plano["campanha"]
+    itens = {item["simbolo"]: item for item in plano["itens"]}
+    unidades = {u["id"]: u for u in plano["unidades_leitura"]}
+    ondas = campanha.get("ondas") or []
+    onda = copy.deepcopy(ondas[0]) if ondas else None
+    handoff: dict[str, Any] = {
+        "schema_version": SCHEMA,
+        "quando": quando,
+        "geracao_catalogo": copy.deepcopy(plano["geracao_catalogo"]),
+        "campanha_id": campanha["id"],
+        "tier": campanha["tier"],
+        "modelo": campanha["modelo"],
+        "estado": campanha["estado"],
+        "paralelismo": campanha["paralelismo"],
+        "contexto_alvo_tokens_particao": campanha["contexto_alvo_tokens_particao"],
+        "limite_contexto_tokens_particao": campanha["limite_contexto_tokens_particao"],
+        "saida_maxima_tokens_particao": campanha.get("saida_maxima_tokens_particao"),
+        "ondas_na_campanha": len(ondas),
+        "onda": None,
+        # Um envelope por partição, aplicado assim que a partição volta. O
+        # caminho exato vai em cada partição; aqui fica só a forma do comando.
+        "envelope_por_particao": True,
+        "envelope_padrao": ".harness/eventos-<campanha_id>-onda-<indice>-p<particao>.jsonl",
+        "comando_aplicacao": (
+            "python .harness/planejar_mapeamento.py --aplicar-eventos <envelope da partição>"
+        ),
+    }
+    if onda is None:
+        return handoff
+    campos_item = (
+        "tier", "classe", "estado", "risco", "ambiguidade", "impacto",
+        "motivo_tier", "resumo", "evidencias", "saude_parse",
+        "metricas_ast_local", "metricas_ast_filhos", "arquivo", "linha", "kind",
+        "lang", "tocado",
+    )
+    particoes = []
+    for particao in onda.get("particoes", []):
+        unidades_particao = []
+        for unidade_id in particao.get("unidades", []):
+            unidade = unidades[unidade_id]
+            simbolos = []
+            for simbolo in unidade["simbolos"]:
+                item = itens[simbolo]
+                registro = {
+                    "simbolo": simbolo,
+                    "hash": item["hash"],
+                    "campanha_id": campanha["id"],
+                    "geracao_catalogo": plano["geracao_catalogo"]["id"],
+                    "unidade_id": unidade_id,
+                }
+                registro.update({
+                    campo: copy.deepcopy(item[campo])
+                    for campo in campos_item if campo in item
+                })
+                simbolos.append(registro)
+            unidades_particao.append({
+                "id": unidade_id,
+                "tier": unidade["tier"],
+                "modelo": unidade["modelo"],
+                "ancora": unidade["ancora"],
+                "arquivos": list(unidade["arquivos"]),
+                "quantidade_simbolos": unidade["quantidade_simbolos"],
+                "contexto_estimado_tokens": unidade["contexto_estimado_tokens"],
+                "contexto_alvo_tokens": unidade["contexto_alvo_tokens"],
+                "limite_contexto_tokens": unidade["limite_contexto_tokens"],
+                "saida_estimada_tokens": unidade["saida_estimada_tokens"],
+                "excede_alvo": unidade["excede_alvo"],
+                "excede_orcamento": unidade["excede_orcamento"],
+                "unidade_original_oversized": unidade["unidade_original_oversized"],
+                **({"parte_de": unidade["parte_de"],
+                    "indice_parte": unidade["indice_parte"],
+                    "total_partes": unidade["total_partes"]}
+                   if "parte_de" in unidade else {}),
+                "contexto_relacionado": copy.deepcopy(unidade["contexto_relacionado"]),
+                "simbolos": simbolos,
+            })
+        particoes.append({
+            "indice": particao["indice"],
+            "quantidade_simbolos": particao["quantidade_simbolos"],
+            "contexto_estimado_tokens": particao["contexto_estimado_tokens"],
+            "contexto_alvo_tokens": particao["contexto_alvo_tokens"],
+            "limite_contexto_tokens": particao["limite_contexto_tokens"],
+            "saida_estimada_tokens": particao["saida_estimada_tokens"],
+            "saida_maxima_tokens": particao["saida_maxima_tokens"],
+            "excede_alvo": particao["excede_alvo"],
+            "excede_orcamento": particao["excede_orcamento"],
+            "excede_saida": particao["excede_saida"],
+            "envelope": (
+                f".harness/eventos-{campanha['id']}-onda-{onda['indice']}"
+                f"-p{particao['indice']}.jsonl"
+            ),
+            "unidades": unidades_particao,
+        })
+    handoff["onda"] = {
+        "indice": onda["indice"],
+        "quantidade_simbolos": onda["quantidade_simbolos"],
+        "contexto_estimado_tokens": onda["contexto_estimado_tokens"],
+        "saida_estimada_tokens": onda["saida_estimada_tokens"],
+        "excede_alvo": onda["excede_alvo"],
+        "excede_orcamento": onda["excede_orcamento"],
+        "excede_saida": onda["excede_saida"],
+        "checkpoint": copy.deepcopy(onda["checkpoint"]),
+        "particoes": particoes,
+    }
+    return handoff
+
+
+def construir_plano(
+    pasta: Path, catalogo: dict[str, Any], config: dict[str, Any],
+    eventos: list[dict[str, Any]], avisos: list[str], quando: str,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    docs = documentos(pasta)
+    grafo = indice_grafo(catalogo)
+    deriva = carregar_deriva_atual(pasta, catalogo, avisos)
+    tocados = simbolos_tocados(deriva, catalogo)
+    itens: list[dict[str, Any]] = []
+    total_nos = len(catalogo["nos"])
+    _registrar_progresso(
+        "classificando simbolos", 0, total_nos,
+        f"arestas={len(catalogo['arestas'])}", forcar=True,
+    )
+    for indice_no, no in enumerate(catalogo["nos"], 1):
+        decisao = classificar(no, grafo, docs)
+        item = {
+            "simbolo": no["id"],
+            "hash": no["hash"],
+            "kind": no["kind"],
+            "lang": no["lang"],
+            "arquivo": no["arquivo"],
+            "linha": no["linha"],
+            "tocado": no["id"] in tocados,
+            **decisao,
+        }
+        if eh_identidade_assinada(no):
+            item.update({
+                campo: no[campo]
+                for campo in ("nome", "dono", "id_base", "assinatura", "digest")
+            })
+        itens.append(item)
+        if indice_no % 100 == 0 or indice_no == total_nos:
+            _registrar_progresso(
+                "classificando simbolos", indice_no, total_nos,
+                f"itens={len(itens)}",
+            )
+    _registrar_progresso(
+        "classificacao concluida", total_nos, total_nos,
+        f"itens={len(itens)}", forcar=True,
+    )
+    _registrar_progresso(
+        "aplicando overlay e ordenando itens",
+        detalhe=f"eventos={len(eventos)}", forcar=True,
+    )
+    aplicar_overlay(catalogo, eventos, itens, avisos)
+    # Depois do overlay: a herança só existe quando o exemplar já foi lido.
+    aplicar_heranca_por_hash(catalogo, itens, avisos)
+    itens = ordenar_itens(itens, config)
+    inventario = montar_inventario(catalogo, itens)
+    coberturas = montar_coberturas(itens, inventario, docs)
+    cobertura_semantica = montar_cobertura_semantica(itens)
+    _registrar_progresso(
+        "montando unidades de leitura",
+        detalhe=f"itens={len(itens)} inventario={len(inventario)}", forcar=True,
+    )
+    unidades = montar_unidades_leitura(catalogo, itens, config)
+    _registrar_progresso(
+        "montando campanha",
+        detalhe=f"unidades={len(unidades)}", forcar=True,
+    )
+    campanha = montar_campanha(
+        unidades, config, catalogo.get("geracao", {}), avisos,
+        {no["id"]: no for no in catalogo["nos"]},
+    )
+    _registrar_progresso(
+        "campanha concluida",
+        detalhe=f"tier={campanha.get('tier')} ondas={len(campanha.get('ondas', []))}",
+        forcar=True,
+    )
+    filas = montar_filas(itens, config, campanha)
+    anterior = ler_json(pasta / "plano-mapeamento.json", obrigatorio=False)
+    mudancas = comparar_planos(anterior, itens)
+    plano = {
+        "schema_version": SCHEMA,
+        "taxonomia": {
+            "id": config["taxonomia"],
+            "classes": list(CLASSES),
+            "tiers": list(TIERS),
+            "niveis": list(NIVEIS),
+            "confiancas": list(CONFIANCAS),
+        },
+        "quando": quando,
+        "geracao_catalogo": copy.deepcopy(catalogo.get("geracao", {})),
+        "modelos": copy.deepcopy(config),
+        "campanha": campanha,
+        "unidades_leitura": unidades,
+        "coberturas": coberturas,
+        "cobertura_semantica": cobertura_semantica,
+        "filas": filas,
+        "itens": itens,
+        "inventario_arquivos": inventario,
+        "avisos": sorted(set(avisos)),
+    }
+    return plano, mudancas
+
+
+def executar(raiz: Path, sem_telemetria: bool, pasta: Path | None = None) -> dict[str, Any]:
+    raiz = raiz.resolve()
+    pasta = pasta.resolve() if pasta is not None else raiz / ".harness"
+    if not pasta.is_dir():
+        raise ErroPlanejamento(f"diretório .harness ausente em {raiz}")
+    _registrar_progresso(
+        "inicio do planejamento",
+        detalhe=f"raiz={raiz} harness={pasta}", forcar=True,
+    )
+    with BloqueioExclusivoPlanejamento(pasta):
+        config = validar_modelos(
+            ler_json(pasta / "modelos-mapeamento.json"),
+            pasta / "modelos-mapeamento.json",
+        )
+        catalogo_bruto = ler_json(pasta / "catalogo.json")
+        if not isinstance(catalogo_bruto, dict):
+            raise ErroPlanejamento("catalogo.json deve conter um objeto")
+        catalogo, avisos_catalogo = normalizar_catalogo(catalogo_bruto)
+        validar_geracao_atual(
+            catalogo_bruto, raiz, "catalogo.json no início do planejamento",
+        )
+        eventos, avisos_overlay = ler_overlay(
+            pasta / "mapa-semantico.jsonl", config["taxonomia"],
+        )
+        _registrar_progresso(
+            "entradas validadas",
+            detalhe=(
+                f"nos={len(catalogo['nos'])} arestas={len(catalogo['arestas'])} "
+                f"eventos={len(eventos)}"
+            ),
+            forcar=True,
+        )
+        quando = agora()
+        plano, mudancas = construir_plano(
+            pasta, catalogo, config, eventos,
+            avisos_catalogo + avisos_overlay, quando,
+        )
+        _registrar_progresso(
+            "serializando plano",
+            detalhe=f"itens={len(plano['itens'])} unidades={len(plano['unidades_leitura'])}",
+            forcar=True,
+        )
+        conteudos = {
+            pasta / "plano-mapeamento.json": (
+                json.dumps(plano, ensure_ascii=False, indent=2) + "\n"
+            ),
+            pasta / "plano-mapeamento.md": render_plano(plano),
+            pasta / "reclassificacoes.md": render_reclassificacoes(mudancas, quando),
+            pasta / "campanha-atual.json": (
+                json.dumps(
+                    montar_handoff_campanha(plano, quando),
+                    ensure_ascii=False, indent=1,
+                ) + "\n"
+            ),
+        }
+        if not sem_telemetria:
+            evento_telemetria = {
+                "schema_version": SCHEMA,
+                "tipo": "execucao-planejamento",
+                "quando": quando,
+                "geracao_catalogo": plano["geracao_catalogo"]["id"],
+                "itens": len(plano["itens"]),
+                "inventario": len(plano["inventario_arquivos"]),
+                "filas": {
+                    tier: {
+                        "pendentes": plano["filas"][tier]["total"],
+                        "contexto_alvo_tokens": plano["filas"][tier]["contexto_alvo_tokens"],
+                        "limite_contexto_tokens": plano["filas"][tier]["limite_contexto_tokens"],
+                    }
+                    for tier in TIERS
+                },
+                "estimativa": {
+                    "chars_por_token_estimado": plano["modelos"]["execucao"]["chars_por_token_estimado"],
+                },
+                "campanha": {
+                    "id": plano["campanha"]["id"],
+                    "tier": plano["campanha"]["tier"],
+                    "simbolos": plano["campanha"]["quantidade_simbolos"],
+                    "ondas": len(plano["campanha"]["ondas"]),
+                    "contexto_alvo_tokens_particao": plano["campanha"]["contexto_alvo_tokens_particao"],
+                    "limite_contexto_tokens_particao": plano["campanha"]["limite_contexto_tokens_particao"],
+                    "contexto_estimado_tokens": sum(
+                        onda["contexto_estimado_tokens"]
+                        for onda in plano["campanha"]["ondas"]
+                    ),
+                    "excede_alvo": any(
+                        onda["excede_alvo"] for onda in plano["campanha"]["ondas"]
+                    ),
+                    "excede_orcamento": any(
+                        onda["excede_orcamento"] for onda in plano["campanha"]["ondas"]
+                    ),
+                },
+                "avisos": len(plano["avisos"]),
+            }
+            caminho_telemetria = pasta / "telemetria-mapeamento.jsonl"
+            conteudos[caminho_telemetria] = acrescentar_linha_jsonl(
+                ler_texto(caminho_telemetria), evento_telemetria,
+            )
+        _registrar_progresso(
+            "validando e publicando artefatos",
+            detalhe=f"arquivos={len(conteudos)}", forcar=True,
+        )
+        validar_plano_publicacao(conteudos)
+        validar_geracao_atual(
+            catalogo_bruto, raiz,
+            "catalogo.json imediatamente antes de publicar o plano",
+        )
+        publicar_lote_atomico(conteudos)
+        _registrar_progresso(
+            "planejamento concluido",
+            detalhe=f"arquivos={len(conteudos)}", forcar=True,
+        )
+        return plano
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Gera plano semântico schema 2 a partir do catálogo técnico."
+    )
+    parser.add_argument(
+        "--raiz", default=None,
+        help="raiz do repositório; por padrão usa o pai do diretório deste script",
+    )
+    parser.add_argument(
+        "--harness-dir", default=None,
+        help="diretório de entrada/saída; uso interno do instalador atômico",
+    )
+    parser.add_argument(
+        "--sem-telemetria", action="store_true",
+        help="não acrescenta evento em telemetria-mapeamento.jsonl",
+    )
+    parser.add_argument(
+        "--aplicar-eventos", metavar="ARQUIVO",
+        help=(
+            "valida e acrescenta atomicamente o envelope schema 2 do arquivo "
+            "informado ao overlay; não regenera o plano"
+        ),
+    )
+    argumentos = parser.parse_args()
+    raiz = Path(argumentos.raiz).expanduser().resolve() if argumentos.raiz else Path(__file__).resolve().parent.parent
+    pasta = Path(argumentos.harness_dir).expanduser().resolve() if argumentos.harness_dir else None
+    try:
+        if argumentos.aplicar_eventos is not None:
+            caminho_envelope = Path(argumentos.aplicar_eventos).expanduser().resolve()
+            envelope = carregar_envelope_eventos(caminho_envelope)
+            pasta_aplicacao = pasta if pasta is not None else raiz / ".harness"
+            resumo = aplicar_eventos_transacional(
+                pasta_aplicacao, envelope, raiz,
+            )
+            print(
+                f"eventos aplicados: {resumo['eventos']} evento(s), "
+                f"{resumo['unidades']} unidade(s) · campanha "
+                f"{resumo['campanha_id']} · geração {resumo['geracao_catalogo']}"
+            )
+            return 0
+        plano = executar(raiz, argumentos.sem_telemetria, pasta)
+    except KeyboardInterrupt:
+        print(
+            "planejamento interrompido pelo usuario (Ctrl+C); codigo de saida 130",
+            file=sys.stderr, flush=True,
+        )
+        return 130
+    except ErroPlanejamento as exc:
+        print(f"erro: {exc}", file=sys.stderr)
+        return 2
+    totais = ", ".join(f"{tier}={plano['filas'][tier]['total']}" for tier in TIERS)
+    print(
+        f"plano schema {SCHEMA}: {len(plano['itens'])} símbolos, "
+        f"{len(plano['inventario_arquivos'])} arquivos · {totais}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

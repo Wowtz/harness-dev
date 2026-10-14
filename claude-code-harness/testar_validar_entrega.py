@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Testa harness-core/validar_entrega.py de verdade.
+
+Integração .NET: monta num diretório temporário uma solução com biblioteca e
+projeto xUnit (restaurada só do cache local do NuGet, sem rede) e percorre a
+cascata inteira — build quebrado, teste falhando, cobertura abaixo, tudo verde —
+e o teto de rodadas. Jest e tsc: os leitores são testados com saídas de exemplo.
+
+Uso: python testar_validar_entrega.py
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NUCLEO = Path(__file__).resolve().parent.parent / "harness-core"
+UTF8 = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace"}
+CACHE_NUGET = Path(os.environ.get("NUGET_PACKAGES") or Path.home() / ".nuget" / "packages")
+falhas = 0
+
+for _fluxo in (sys.stdout, sys.stderr):
+    try:
+        _fluxo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
+
+def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
+    global falhas
+    falhas += not condicao
+    print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
+
+
+def versao_em_cache(pacote: str, preferidas: list[str]) -> str | None:
+    pasta = CACHE_NUGET / pacote.lower()
+    existentes = {p.name for p in pasta.iterdir()} if pasta.exists() else set()
+    return next((v for v in preferidas if v in existentes), None)
+
+
+CALCULADORA_OK = """namespace Calc;
+
+public class Calculadora
+{
+    public int Somar(int a, int b) => a + b;
+
+    public int Dividir(int a, int b)
+    {
+        if (b == 0)
+            throw new System.DivideByZeroException();
+        return a / b;
+    }
+
+    public string Classificar(int valor)
+    {
+        if (valor < 0)
+            return "negativo";
+        if (valor == 0)
+            return "zero";
+        return "positivo";
+    }
+}
+"""
+
+TESTES_PARCIAIS = """namespace Calc.Tests;
+
+public class CalculadoraTests
+{
+    [Xunit.Fact]
+    public void Soma() => Xunit.Assert.Equal(5, new Calculadora().Somar(2, 3));
+}
+"""
+
+TESTES_COMPLETOS = """namespace Calc.Tests;
+
+public class CalculadoraTests
+{
+    [Xunit.Fact]
+    public void Soma() => Xunit.Assert.Equal(5, new Calculadora().Somar(2, 3));
+
+    [Xunit.Fact]
+    public void Divide() => Xunit.Assert.Equal(2, new Calculadora().Dividir(4, 2));
+
+    [Xunit.Fact]
+    public void DivideZero() => Xunit.Assert.Throws<System.DivideByZeroException>(() => new Calculadora().Dividir(1, 0));
+
+    [Xunit.Theory]
+    [Xunit.InlineData(-1, "negativo")]
+    [Xunit.InlineData(0, "zero")]
+    [Xunit.InlineData(7, "positivo")]
+    public void Classifica(int valor, string esperado) => Xunit.Assert.Equal(esperado, new Calculadora().Classificar(valor));
+}
+"""
+
+
+# Legado grande já commitado: o limite não o cobra, mas ele não pode crescer.
+LEGADO = "namespace Calc;\n\npublic class Legado\n{\n" + "".join(
+    f"    public int Valor{i}() => {i};\n" for i in range(320)) + "}\n"
+
+TRABALHO_PADRAO = "veredito: aprovado\n\n## Arquivos autorizados\n- `Calc/Calculadora.cs`\n- `Calc.Tests/CalculadoraTests.cs`\n"
+TRABALHO_ESTRUTURA = TRABALHO_PADRAO + "- `Calc/Legado.cs`\n- `Calc/Util.cs`\n"
+
+
+def montar_solucao(raiz: Path, versoes: dict) -> tuple[bool, str]:
+    (raiz / "Calc").mkdir()
+    (raiz / "Calc.Tests").mkdir()
+    (raiz / "nuget.config").write_text(
+        '<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear />'
+        f'<add key="cache" value="{CACHE_NUGET}" /></packageSources></configuration>\n', encoding="utf-8")
+    (raiz / "Calc" / "Calc.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+        "<Nullable>enable</Nullable></PropertyGroup></Project>\n", encoding="utf-8")
+    (raiz / "Calc" / "Calculadora.cs").write_text(CALCULADORA_OK, encoding="utf-8")
+    (raiz / "Calc" / "Legado.cs").write_text(LEGADO, encoding="utf-8")
+    (raiz / ".gitignore").write_text("bin/\nobj/\n.harness/\n", encoding="utf-8")
+    refs = "".join(f'<PackageReference Include="{p}" Version="{v}" />' for p, v in versoes.items())
+    (raiz / "Calc.Tests" / "Calc.Tests.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+        "<IsPackable>false</IsPackable></PropertyGroup>"
+        f"<ItemGroup>{refs}</ItemGroup>"
+        '<ItemGroup><ProjectReference Include="..\\Calc\\Calc.csproj" /></ItemGroup></Project>\n', encoding="utf-8")
+    (raiz / "Calc.Tests" / "CalculadoraTests.cs").write_text(TESTES_PARCIAIS, encoding="utf-8")
+    for comando in (["dotnet", "new", "sln", "-n", "Calc", "--format", "sln"],
+                    ["dotnet", "sln", "Calc.sln", "add", "Calc/Calc.csproj", "Calc.Tests/Calc.Tests.csproj"],
+                    ["dotnet", "restore", "Calc.sln"],
+                    ["git", "init", "-q"], ["git", "add", "-A"],
+                    ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+        r = subprocess.run(comando, cwd=raiz, **UTF8)
+        if r.returncode:
+            return False, f"{' '.join(comando)}: {(r.stdout + r.stderr)[-600:]}"
+    h = raiz / ".harness"
+    (h / "trabalhos").mkdir(parents=True)
+    for script in ("validar_entrega.py", "estrutura_codigo.py"):
+        shutil.copy2(NUCLEO / script, h / script)
+    (h / "trabalhos" / "calc.md").write_text(TRABALHO_PADRAO, encoding="utf-8")
+    return True, ""
+
+
+def integracao_dotnet() -> None:
+    print("=== integração .NET (cascata real)")
+    if not shutil.which("dotnet"):
+        checar("dotnet disponível", False, "dotnet não está no PATH")
+        return
+    versoes = {
+        "Microsoft.NET.Test.Sdk": versao_em_cache("microsoft.net.test.sdk", ["18.7.0", "17.6.0"]),
+        "xunit": versao_em_cache("xunit", ["2.9.0"]),
+        "xunit.runner.visualstudio": versao_em_cache("xunit.runner.visualstudio", ["2.8.2", "3.1.5"]),
+        "coverlet.collector": versao_em_cache("coverlet.collector", ["6.0.2", "6.0.0"]),
+    }
+    if not all(versoes.values()):
+        checar("pacotes de teste no cache do NuGet", False, str(versoes))
+        return
+    raiz = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
+    try:
+        ok, erro = montar_solucao(raiz, versoes)
+        checar("solução sintética restaurada só do cache", ok, erro)
+        if not ok:
+            return
+        script = raiz / ".harness" / "validar_entrega.py"
+
+        def validar(*args: str):
+            r = subprocess.run([sys.executable, str(script), "--trabalho", "calc", "--unidade", "Calculadora", *args],
+                               cwd=raiz, **UTF8)
+            return r.returncode, r.stdout + r.stderr
+
+        calc = raiz / "Calc" / "Calculadora.cs"
+        testes = raiz / "Calc.Tests" / "CalculadoraTests.cs"
+
+        # 1) build quebrado: dois erros, os dois de uma vez, com trecho
+        calc.write_text(CALCULADORA_OK.replace("return a / b;", "return a / c;")
+                        .replace('return "zero";', "return 0;"), encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("build quebrado sai com 1", codigo == 1, saida[-500:])
+        checar("lista os 2 erros de compilação", "build quebrado (2)" in saida, saida[:600])
+        checar("cita arquivo:linha", "Calc/Calculadora.cs:11:" in saida, saida[:600])
+        checar("traz o trecho com a linha marcada", ">    11 |" in saida, saida[:800])
+        checar("rodada 1 de 3", "rodada 1 de 3" in saida)
+        checar("console bruto não vaza", "Build FAILED" not in saida and "Microsoft (R)" not in saida)
+
+        # 2) build ok, teste falhando, com o frame do teste
+        calc.write_text(CALCULADORA_OK, encoding="utf-8")
+        testes.write_text(TESTES_PARCIAIS.replace("Equal(5,", "Equal(6,"), encoding="utf-8")
+        codigo, saida = validar()
+        checar("teste falhando sai com 2", codigo == 2, saida[-500:])
+        checar("nomeia o teste reprovado", "Calc.Tests.CalculadoraTests.Soma" in saida, saida[:600])
+        checar("aponta a linha do teste", "Calc.Tests/CalculadoraTests.cs:6:" in saida, saida[:800])
+        checar("rodada 2 de 3", "rodada 2 de 3" in saida)
+
+        # 3) testes ok, cobertura abaixo da meta, só do arquivo autorizado de produção
+        testes.write_text(TESTES_PARCIAIS, encoding="utf-8")
+        codigo, saida = validar()
+        checar("cobertura abaixo sai com 3", codigo == 3, saida[-500:])
+        checar("mede o arquivo autorizado", "Calc/Calculadora.cs: linhas" in saida and "ABAIXO" in saida, saida[-600:])
+        checar("lista as linhas sem teste", "linhas sem teste:" in saida)
+        checar("não mede o arquivo de teste", "CalculadoraTests.cs: linhas" not in saida)
+
+        # 4) teto de rodadas: a 4ª recusa sem rodar nada
+        codigo, saida = validar()
+        checar("4ª rodada bate no teto (4)", codigo == 4 and "TETO DE RODADAS" in saida, saida[-400:])
+
+        # 5) estrutura: três violações de uma vez, sem rodar teste
+        trabalho = raiz / ".harness" / "trabalhos" / "calc.md"
+        trabalho.write_text(TRABALHO_ESTRUTURA, encoding="utf-8")
+        calc.write_text(CALCULADORA_OK.rstrip().rstrip("}") +
+                        "    public int Montar(int a, int b, int c, int d, int e, int f) => a + b + c + d + e + f;\n}\n",
+                        encoding="utf-8")
+        legado = raiz / "Calc" / "Legado.cs"
+        legado.write_text(LEGADO.rstrip().rstrip("}") + "    public int Novo() => -1;\n}\n", encoding="utf-8")
+        (raiz / "Calc" / "Util.cs").write_text("namespace Calc;\n\npublic class Ajudante\n{\n    public int Um() => 1;\n}\n",
+                                               encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("estrutura fora do padrão sai com 6", codigo == 6, saida[-700:])
+        checar("método novo com parâmetros demais", "Calculadora.Montar com 6 parâmetros" in saida, saida[:900])
+        checar("legado acima do limite não pode crescer", "arquivo acima do limite cresceu" in saida, saida[:900])
+        checar("arquivo novo com nome diferente do tipo", "Util.cs não tem tipo com o mesmo nome" in saida, saida[:900])
+        checar("testes não rodam com estrutura quebrada", "teste(s)" not in saida)
+
+        # 6) legado intocado não é cobrado; código ok: tudo verde
+        trabalho.write_text(TRABALHO_PADRAO, encoding="utf-8")
+        calc.write_text(CALCULADORA_OK, encoding="utf-8")
+        legado.write_text(LEGADO, encoding="utf-8")
+        (raiz / "Calc" / "Util.cs").unlink()
+        testes.write_text(TESTES_COMPLETOS, encoding="utf-8")
+        codigo, saida = validar()
+        checar("tudo verde sai com 0", codigo == 0, saida[-600:])
+        checar("estrutura ok reportada", "estrutura ok" in saida)
+        checar("cobertura ok reportada", "Calc/Calculadora.cs: linhas 100%" in saida and "tudo verde" in saida, saida[-600:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
+def leitores() -> None:
+    print("\n=== leitores (Jest, tsc, classificação de arquivo)")
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    tmp = Path(tempfile.mkdtemp(prefix="validar-leitores-"))
+    try:
+        fonte = tmp / "src" / "app"
+        fonte.mkdir(parents=True)
+        spec_ts = fonte / "pedido.service.spec.ts"
+        spec_ts.write_text("\n".join(f"linha {n}" for n in range(1, 30)) + "\n", encoding="utf-8")
+        relatorio = tmp / "jest.json"
+        relatorio.write_text(json.dumps({"numTotalTests": 3, "testResults": [{"name": str(spec_ts), "status": "failed",
+            "assertionResults": [
+                {"status": "passed", "fullName": "PedidoService soma"},
+                {"status": "failed", "fullName": "PedidoService calcula desconto",
+                 "failureMessages": ["\x1b[31mError: expect(received).toBe(expected)\x1b[39m\n\nExpected: 90\nReceived: 100\n"
+                                     f"    at Object.<anonymous> ({tmp}/node_modules/jest/x.js:1:1)\n"
+                                     f"    at Object.<anonymous> ({spec_ts}:12:5)"]}]}]}), encoding="utf-8")
+        falhas_js, total = v.falhas_jest(relatorio, tmp)
+        checar("jest: só o teste reprovado", len(falhas_js) == 1 and total == 3)
+        checar("jest: mensagem sem ANSI", falhas_js and "\x1b" not in falhas_js[0]["titulo"])
+        checar("jest: pula node_modules e acha a linha do spec",
+               falhas_js and falhas_js[0].get("linha") == 12 and falhas_js[0]["arquivo"] == spec_ts.resolve())
+
+        erros = v.erros_de_build(
+            "src/app/pedido.service.ts(14,7): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+            "src/app/pedido.service.ts:20:3 - error TS2304: Cannot find name 'x'.\n", tmp)
+        checar("tsc: os dois formatos de erro", len(erros) == 2 and erros[0]["linha"] == 14 and erros[1]["linha"] == 20)
+        duplicado = "C:\\r\\A.cs(3,5): error CS1002: ; expected [C:\\r\\A.csproj]\n" * 2
+        checar("msbuild: erro repetido conta uma vez", len(v.erros_de_build(duplicado, tmp)) == 1)
+
+        for caminho, teste in (("Calc/Calculadora.cs", False), ("Calc.Tests/CalculadoraTests.cs", True),
+                               ("src/app/pedido.service.ts", False), ("src/app/pedido.service.spec.ts", True),
+                               ("src/Requests/RequestHandler.cs", False), ("tests/unit/helper.ts", True)):
+            checar(f"classificação: {caminho} é {'teste' if teste else 'produção'}",
+                   bool(v.RE_TESTE.search(caminho)) == teste)
+        checar("faixas de linha compactas", v.faixas([3, 4, 5, 9, 11, 12]) == "3-5, 9, 11-12")
+
+        spec_e = importlib.util.spec_from_file_location("estrutura_codigo", NUCLEO / "estrutura_codigo.py")
+        e = importlib.util.module_from_spec(spec_e)
+        spec_e.loader.exec_module(e)
+        gigante = "namespace A;\npublic class G\n{\n    public int F(int x)\n    {\n" + "        x++;\n" * 60 + "        return x;\n    }\n}\n"
+        checar("estrutura: legado gigante intocado não é cobrado", e.avaliar("A/G.cs", gigante, gigante, {}) == [])
+        piorado = gigante.replace("        return x;", "        x++;\n        return x;")
+        checar("estrutura: método gigante que piora é cobrado",
+               any("piorou" in x["titulo"] for x in e.avaliar("A/G.cs", piorado, gigante, {})))
+        checar("estrutura: limite configurável", e.avaliar("A/G.cs", gigante, None, {"metodo_linhas": 100}) == [])
+
+        def titulos(caminho, codigo, anterior=None):
+            return " | ".join(x["titulo"] for x in e.avaliar(caminho, codigo, anterior, {}))
+
+        ns_app = "namespace Loja.Svc.Application.Pedidos;\n"
+        # dado (command/query/DTO): sem comportamento e imutável
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommand.cs",
+                    ns_app + "public class CriarPedidoCommand { public decimal Valor { get; set; } public bool Valido() => Valor > 0; }")
+        checar("fusão: command com método é recusado", "é dado (command/query/DTO)" in t, t)
+        checar("fusão: command com set público é recusado", "deve ser imutável" in t, t)
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommand.cs",
+                    ns_app + "public record CriarPedidoCommand { public decimal Valor { get; init; } }")
+        checar("fusão: command imutável sem comportamento passa", t == "", t)
+        # handler: 1 público; privados alcançáveis, inclusive como method group
+        handler_ok = (ns_app + "public class CriarPedidoCommandHandler {\n"
+                      "  public int Handle(int[] v) => v.Select(Dobrar).Sum() + Base();\n"
+                      "  private int Dobrar(int x) => x * 2;\n  private int Base() => 1;\n}")
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs", handler_ok)
+        checar("fusão: handler com 1 público e privados usados passa", t == "", t)
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
+                    handler_ok.replace("private int Base() => 1;", "private int Base() => 1;\n  public int Outro() => 2;"))
+        checar("fusão: handler com 2 públicos é recusado", "2 métodos públicos (papel tratador: máximo 1)" in t, t)
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
+                    handler_ok.replace("private int Base() => 1;", "private int Base() => 1;\n  private int Solto() => 3;"))
+        checar("fusão: privado que nenhum ponto de entrada usa é recusado", "privado CriarPedidoCommandHandler.Solto" in t, t)
+        # repository: vários públicos da mesma responsabilidade
+        t = titulos("src/Loja.Svc.Data/Pedidos/PedidoRepository.cs",
+                    "namespace Loja.Svc.Data.Pedidos;\npublic class PedidoRepository {\n" +
+                    "".join(f"  public int M{i}() => {i};\n" for i in range(5)) + "}")
+        checar("fusão: repository com 5 públicos passa", t == "", t)
+        # controller fino
+        corpo_gordo = "".join("    if (id == %d) return %d;\n" % (i, i) for i in range(6))
+        t = titulos("src/Loja.Svc.Api/Pedidos/PedidosController.cs",
+                    "namespace Loja.Svc.Api.Pedidos;\npublic class PedidosController {\n"
+                    "  public int Obter(int id)\n  {\n" + corpo_gordo + "    return 0;\n  }\n}")
+        checar("fusão: ação de controller com regra é recusada", "controller só despacha" in t, t)
+        # camadas: dentro da solução, para dentro; lib compartilhada e Facade não contam
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
+                    "using Loja.Svc.Data.Repositorios;\n" + handler_ok)
+        checar("fusão: aplicação usando infraestrutura é recusada", "camada aplicacao não pode depender de infraestrutura" in t, t)
+        t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
+                    "using Loja.Svc.Facade.SignatureManager;\nusing Cadastro.Lib.Framework.Infra.Enums;\n" + handler_ok)
+        checar("fusão: Facade e lib compartilhada não são violação de camada", t == "", t)
+        t = titulos("src/Loja.Svc.Api/Program.cs",
+                    "using Loja.Svc.Data.Repositorios;\nnamespace Loja.Svc.Api;\npublic class Program { public static void Main() { } }")
+        checar("fusão: composition root pode ligar infraestrutura", "camada" not in t, t)
+        # um tipo por arquivo, só para arquivo novo
+        dois = ns_app + "public record ACommand;\npublic class ACommandHandler { public int Handle() => 1; }"
+        checar("fusão: dois tipos em arquivo novo é recusado",
+               "um por arquivo" in titulos("src/Loja.Svc.Application/Pedidos/ACommand.cs", dois))
+        checar("fusão: legado com dois tipos intocado não é cobrado",
+               titulos("src/Loja.Svc.Application/Pedidos/ACommand.cs", dois, dois) == "")
+        # legado: não piora
+        legado = (ns_app + "public class VelhoHandler {\n" + "".join(f"  public int M{i}() => {i};\n" for i in range(3)) + "}")
+        checar("fusão: legado com 3 públicos intocado não é cobrado",
+               titulos("src/Loja.Svc.Application/Pedidos/VelhoHandler.cs", legado, legado) == "")
+        piorado = legado[:-1] + "  public int M9() => 9;\n}"
+        checar("fusão: legado que ganha mais um público é cobrado",
+               "4 métodos públicos" in titulos("src/Loja.Svc.Application/Pedidos/VelhoHandler.cs", piorado, legado))
+
+        spec_a = importlib.util.spec_from_file_location("arquitetura", NUCLEO / "arquitetura.py")
+        a = importlib.util.module_from_spec(spec_a)
+        spec_a.loader.exec_module(a)
+        membros = [{"id": "Cadastro.Lib.X.JobController.Get", "arquivo": "library/Framework/X/JobController.cs", "tam": 800},
+                   {"id": "Gestor.Api.ArquivoController.Get", "arquivo": "source/Gestor.Api/ArquivoController.cs", "tam": 800}]
+        escolhido, _ = a.escolher_exemplar(membros, {}, {}, {}, "endpoint")
+        checar("receita prefere exemplar do próprio serviço à biblioteca", escolhido["id"].startswith("Gestor."))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    leitores()
+    integracao_dotnet()
+    print(f"\nfalhas: {falhas}")
+    raise SystemExit(1 if falhas else 0)

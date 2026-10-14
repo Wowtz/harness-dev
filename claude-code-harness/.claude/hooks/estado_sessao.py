@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Preflight como mecanismo, não como instrução (hook SessionStart).
+
+O protocolo manda conferir geração, HEAD, dirty e pendências antes de agir. Instrução
+em prosa depende do modelo lembrar; este hook põe o estado no contexto antes da primeira
+palavra. Também grava a fotografia do que já estava sujo, que o hook de detecção usa
+depois para saber o que ESTA sessão mexeu.
+
+Silencioso quando não há `.harness/`: repositório sem harness não recebe ruído.
+Nunca bloqueia: erro aqui vira aviso, não parede — quem barra escrita é o portão.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+BASELINE = ".harness/.sessao-baseline.json"
+
+# O preflight tem acento e `·`; no Windows o locale e cp1252 e o texto sairia
+# em bytes que nao sao UTF-8 valido.
+for _fluxo in (sys.stdout, sys.stderr):
+    try:
+        _fluxo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
+
+class GitIndisponivel(Exception):
+    pass
+
+
+def git(raiz: Path, *args: str) -> str:
+    """Saida do git, ou `GitIndisponivel` — nunca vazio disfarcado de sucesso.
+
+    Devolver "" no erro fazia `dirty_agora` virar False numa arvore suja, e o
+    preflight entao AFIRMAVA o contrario do real justamente no campo que a
+    secao 0 do contrato manda conferir. Preflight que falha precisa dizer que
+    falhou; silencio aqui e pior que ausencia.
+    """
+    try:
+        processo = subprocess.run(
+            ["git", *args], cwd=raiz, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=15,
+        )
+    except Exception as erro:
+        raise GitIndisponivel(erro.__class__.__name__) from erro
+    if processo.returncode != 0:
+        raise GitIndisponivel((processo.stderr or "").strip()[:80] or "codigo != 0")
+    return (processo.stdout or "").strip()
+
+
+def sujos(raiz: Path) -> list[str]:
+    linhas = git(raiz, "status", "--porcelain").splitlines()
+    return sorted(l[3:].strip().strip('"') for l in linhas if l[3:].strip())
+
+
+def trabalhos(raiz: Path) -> tuple[list[str], list[str]]:
+    pasta = raiz / ".harness" / "trabalhos"
+    aprovados, abertos = [], []
+    if not pasta.is_dir():
+        return aprovados, abertos
+    for arquivo in sorted(pasta.glob("*.md")):
+        texto = arquivo.read_text(encoding="utf-8", errors="replace")
+        achado = re.search(r"^\s*veredito:\s*(\w+)\s*$", texto, flags=re.MULTILINE)
+        estado = achado.group(1) if achado else "?"
+        if estado == "aprovado":
+            aprovados.append(arquivo.stem)
+        elif estado in {"elaboracao", "pendente"}:
+            abertos.append(f"{arquivo.stem} ({estado})")
+    return aprovados, abertos
+
+
+def main() -> int:
+    try:
+        entrada = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    except Exception:
+        entrada = {}
+    raiz = Path(entrada.get("cwd") or ".").resolve()
+    h = raiz / ".harness"
+    if not (h / "catalogo.json").exists():
+        return 0
+
+    linhas = ["## preflight do harness (injetado pelo hook, não é afirmação do modelo)"]
+    try:
+        catalogo = json.loads((h / "catalogo.json").read_text(encoding="utf-8-sig"))
+        geracao = catalogo.get("geracao") or {}
+    except Exception as erro:
+        catalogo, geracao = None, {}
+        linhas.append(f"- catálogo ilegível ({erro.__class__.__name__}); trate o mapa como ausente")
+
+    if catalogo is not None:
+        try:
+            head_atual = git(raiz, "rev-parse", "--short", "HEAD")
+            dirty_agora = bool(sujos(raiz))
+        except GitIndisponivel as erro:
+            linhas.append(
+                f"- HEAD E DIRTY NÃO VERIFICADOS: git não respondeu ({erro}). "
+                "A seção 0 exige conferir os dois; não afirme que o catálogo está atual."
+            )
+            head_atual, dirty_agora = None, None
+        linhas.append(
+            f"- geração {str(geracao.get('id', '?'))[:12]} · catálogo gravado em HEAD "
+            f"{str(geracao.get('head', '?'))[:7]} (dirty={geracao.get('dirty')}) · HEAD agora "
+            f"{head_atual or '?'} (dirty={'?' if dirty_agora is None else dirty_agora})"
+        )
+        if head_atual and str(geracao.get("head", ""))[:7] not in ("", head_atual[:7]):
+            linhas.append("- CATÁLOGO OBSOLETO: o HEAD mudou desde a extração. Rode /topo antes de afirmar qualquer coisa do mapa.")
+
+    # Vazio é rastro de partição abortada antes do primeiro byte: não é leitura pendente.
+    pendentes = sorted(
+        p.name for p in h.glob("eventos-*.jsonl")
+        if p.stat().st_size > 0 and p.read_text(encoding="utf-8-sig", errors="replace").strip()
+    )
+    if pendentes:
+        linhas.append(f"- ENVELOPE PENDENTE: {', '.join(pendentes[:6])} — aplique pelo planner antes de abrir nova onda")
+
+    aprovados, abertos = trabalhos(raiz)
+    if aprovados:
+        linhas.append(f"- trabalho aprovado (autoriza escrita): {', '.join(aprovados)}")
+    if abertos:
+        linhas.append(f"- trabalhos em aberto: {', '.join(abertos[:6])}")
+    if not aprovados:
+        linhas.append("- nenhum trabalho aprovado: o portão vai recusar escrita em código até /reuso fechar um plano")
+
+    topo = h / "topologia-repos.md"
+    if topo.exists() and (h / "catalogo.json").stat().st_mtime > topo.stat().st_mtime:
+        linhas.append("- par topológico velho: não afirme relação entre repositórios até refederar")
+
+    try:
+        (h / ".sessao-baseline.json").write_text(
+            json.dumps({"sujos": sujos(raiz)}, ensure_ascii=False), encoding="utf-8"
+        )
+    except (GitIndisponivel, Exception):
+        # Sem fotografia a deteccao pos-escrita nao roda, e ela e a metade
+        # "detecta o que o portao nao previne". Dizer isso e obrigatorio.
+        linhas.append("- SEM FOTOGRAFIA INICIAL: a detecção pós-escrita fica cega nesta sessão; só o portão protege")
+
+    print("\n".join(linhas))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as erro:  # preflight nunca derruba a sessão
+        print(f"preflight do harness falhou ({erro.__class__.__name__}: {erro})", file=sys.stderr)
+        raise SystemExit(0)

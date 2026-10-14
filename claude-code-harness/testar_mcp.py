@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Testa as ferramentas novas do mcp_harness.py sem precisar do pacote mcp.
+
+Injeta um stub de MCPServer, monta dois repositorios-fixture (local e remoto)
+com catalogo, topologia e repos.txt, e chama as funcoes de verdade.
+
+Uso:  python testar_mcp.py            (a partir da pasta do pacote)
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+ALVO = AQUI.parent / "harness-core" / "mcp_harness.py"
+
+
+def carregar_com_stub(kiro_home: Path):
+    """Importa o servidor com um MCPServer falso: @srv.tool() vira identidade."""
+    class ServidorFalso:
+        def __init__(self, *a, **k):
+            pass
+
+        def tool(self, *a, **k):
+            return lambda fn: fn
+
+    modulo_mcp = types.ModuleType("mcp")
+    servidor = types.ModuleType("mcp.server")
+    fastmcp = types.ModuleType("mcp.server.fastmcp")
+    fastmcp.FastMCP = ServidorFalso
+    servidor.fastmcp = fastmcp
+    modulo_mcp.server = servidor
+    sys.modules.update({"mcp": modulo_mcp, "mcp.server": servidor, "mcp.server.fastmcp": fastmcp})
+    os.environ["KIRO_HOME"] = str(kiro_home)
+    spec = importlib.util.spec_from_file_location("mcp_harness_teste", ALVO)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo
+
+
+def catalogo(nome: str) -> dict:
+    return {
+        "geracao": {"id": f"ger-{nome}-0123456789abcdef", "head": "abc1234", "dirty": False},
+        "nos": [
+            {
+                "id": f"{nome}.Pedidos.PedidoHandler.Handle",
+                "kind": "handler",
+                "arquivo": "src/PedidoHandler.cs",
+                "linha": 42,
+                "hash": "h1",
+                "literais": ["pedidos.criado"],
+                "transversal": "",
+            }
+        ],
+        "arestas": [
+            {"de": f"{nome}.Api.PedidoController.Post", "para": f"{nome}.Pedidos.PedidoHandler.Handle", "tipo": "chamada"},
+            {"de": f"{nome}.Pedidos.PedidoHandler.Handle", "para": "pedidos.criado", "tipo": "publica-em"},
+        ],
+        "clones": [],
+    }
+
+
+def montar(tmp: Path) -> tuple[Path, Path, Path]:
+    local, remoto, kiro = tmp / "repo-local", tmp / "repo-remoto", tmp / "kiro"
+    for repo, nome in ((local, "local"), (remoto, "remoto")):
+        (repo / ".harness").mkdir(parents=True)
+        (repo / ".harness" / "catalogo.json").write_text(json.dumps(catalogo(nome)), encoding="utf-8")
+        (repo / ".harness" / "anotacoes.md").write_text(
+            f"- `{nome}.Pedidos.PedidoHandler.Handle` — cria o pedido e publica o evento\n", encoding="utf-8"
+        )
+        (repo / ".harness" / "regras.md").write_text(
+            f"## `{nome}.Pedidos.PedidoHandler.Handle`\nvalor acima de 10.000 exige aprovação manual\n", encoding="utf-8"
+        )
+        (repo / ".harness" / "fluxos-e2e.md").write_text("", encoding="utf-8")
+        (repo / ".harness" / "saude.json").write_text(
+            json.dumps({"simbolos": {f"{nome}.Pedidos.PedidoHandler.Handle": {"complexidade": 14}}}), encoding="utf-8"
+        )
+    (local / ".harness" / "topologia-repos.md").write_text(
+        "# topologia\n- `pedidos.criado`: repo-local publica-em → repo-remoto consome-de\n"
+        "- `POST /api/pagamentos`: repo-local http → repo-remoto\n",
+        encoding="utf-8",
+    )
+    # harness_onda/harness_particao carregam o planner do .harness/ do repo
+    # alvo, de proposito: e assim que o handoff e renderizado pelo planner da
+    # mesma geracao que o publicou. Sem esta copia o fixture so exercitaria o
+    # caminho "pipeline ausente".
+    import shutil
+    shutil.copy2(AQUI.parent / "harness-core" / "planejar_mapeamento.py", local / ".harness")
+    (kiro / "harness").mkdir(parents=True)
+    (kiro / "harness" / "repos.txt").write_text(f"{local}\n{remoto}\n", encoding="utf-8")
+    return local, remoto, kiro
+
+
+def main() -> int:
+    falhas = 0
+
+    def checar(descricao: str, condicao: bool) -> None:
+        nonlocal falhas
+        falhas += not condicao
+        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        local, remoto, kiro = montar(Path(tmp))
+        m = carregar_com_stub(kiro)
+
+        print("\n=== harness_no: formato")
+        detalhado = m.harness_no("Handle", raiz=str(local))
+        conciso = m.harness_no("Handle", raiz=str(local), formato="conciso")
+        checar("detalhado traz a identidade", "PedidoHandler.Handle" in detalhado)
+        checar("conciso é menor que detalhado", len(conciso) < len(detalhado))
+        checar("conciso preserva a anotação", "anotação:" in conciso)
+        checar("conciso avisa o que omitiu", "linhas omitidas" in conciso)
+
+        print("\n=== harness_impacto_federado")
+        saida = m.harness_impacto_federado("pedidos.criado", raiz=str(local))
+        checar("acha o outro lado pelo nome do repo", "repo-remoto" in saida)
+        checar("declara a geração de cada repo", saida.count("geração") >= 2)
+        checar("mostra a linha da topologia", "publica-em" in saida)
+        checar("pede o símbolo quando não recebe", "sem `simbolo`" in saida)
+
+        ausente = m.harness_impacto_federado("nao-existe", raiz=str(local))
+        checar("chave ausente não vira ausência", "afirma presença, nunca ausência" in ausente)
+
+        sem_topologia = m.harness_impacto_federado("x", raiz=str(remoto))
+        checar("sem topologia, ensina o comando", "--federar" in sem_topologia)
+
+        print("\n=== frescura do par topológico")
+        os.utime(local / ".harness" / "catalogo.json", None)
+        velho = m.harness_impacto_federado("pedidos.criado", raiz=str(local))
+        checar("catálogo mais novo que a topologia dispara aviso", "PAR TOPOLÓGICO VELHO" in velho)
+
+        print("\n=== campanha (harness_onda / harness_particao)")
+        checar("harness_onda registrada", callable(getattr(m, "harness_onda", None)))
+        checar("harness_particao registrada", callable(getattr(m, "harness_particao", None)))
+
+        sem_campanha = m.harness_onda(raiz=str(local))
+        checar("sem campanha, ensina o comando que publica",
+               "campanha-atual.jsonl" in sem_campanha and "planejar_mapeamento" in sem_campanha)
+        checar("erro volta pelo guard, não derruba o servidor", sem_campanha.startswith("erro ("))
+
+        sem_pipeline = m.harness_onda(raiz=str(remoto))
+        checar("repo sem pipeline diz isso, não 'sem campanha'",
+               "pipeline não foi instalado" in sem_pipeline)
+
+        # Invariante: recorte NUNCA passa por `cortar`. Truncar removeria símbolos
+        # do fim da partição em silêncio, e o analista devolveria um envelope
+        # incompleto que o planner aceita — os cortados ficariam como lidos e
+        # ausentes para sempre. Este teste existe para impedir que alguém
+        # "padronize" a ferramenta acrescentando o cortar das demais.
+        import inspect
+        fonte = inspect.getsource(m.harness_particao)
+        checar("harness_particao não trunca o recorte", "cortar(" not in fonte)
+
+        print("\n=== cortar (já existia, verificando que segue anunciando)")
+        cortado = m.cortar("x" * (m.MAX + 500))
+        checar("truncamento se anuncia", "cortado:" in cortado and "refine" in cortado)
+
+    print(f"\nfalhas: {falhas}")
+    return 1 if falhas else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

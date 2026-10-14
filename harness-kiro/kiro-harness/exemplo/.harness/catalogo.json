@@ -1,0 +1,2432 @@
+{
+ "schema_version": 2,
+ "quando": "2026-09-09 05:28Z",
+ "raiz": "C:\\Repos\\kiro-harness\\exemplo",
+ "arquivos": 13,
+ "fontes_mapeadas": 10,
+ "inventario_arquivos": [
+  {
+   "caminho": "Api/Consumers/LiquidacaoConsumer.cs",
+   "hash": "9f1cb0f7ebae634e6977338cdcedb68b7ad334ad1fa3eb1091d1e99ba66a8eb1",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Contracts/LiquidacaoRequest.cs",
+   "hash": "ea20f31caf5b642d4ed243b3c60a43599434362908987cd2c54e095559c05f72",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Controllers/CustodiaController.cs",
+   "hash": "1d72beb92971a9f1c9b04745f41ba8dc74fac3204bb8457eee4bf27abba9fa20",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Handlers/CriarOrdemHandler.cs",
+   "hash": "4db426a56fe0d27e4ec2cee9f670190af30d787341d7ff293866a67558e9ef7f",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Infra/ReconciliacaoJob.cs",
+   "hash": "d4e5b39088721c725aeb0c7fc206bd7f43cc4ef6e06535d643225c7183211c52",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Laqus.Api.csproj",
+   "hash": "bc31d6d9ea061aaabd9d2159c92f81df0734525302b25e9a0a618c3180b0427e",
+   "linguagem": "sem-parser",
+   "estado": "ignorado",
+   "motivo": "sem parser para .csproj"
+  },
+  {
+   "caminho": "Api/Program.cs",
+   "hash": "0d7c2f099de677c6bb5767e44ed4213e1e69b095ec5f710b3eb5d15d46f9edde",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Repositorios/OrdemRepositorio.cs",
+   "hash": "e3b4dd78d097b1f0dae826c557d1c6e489cfdf28858b528cd8bc4ce19fdd289b",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Api/Services/CustodiaService.cs",
+   "hash": "b5654d21bf27369790b7e3d3b6571c6b0f0f008f7792263ca703d18aa3d7dfe6",
+   "linguagem": "cs",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "Dominio/Laqus.Dominio.csproj",
+   "hash": "7045263158f86ecd3649566e86033a4fb00bd149816068032b64cfb7b72fd8c2",
+   "linguagem": "sem-parser",
+   "estado": "ignorado",
+   "motivo": "sem parser para .csproj"
+  },
+  {
+   "caminho": "README.md",
+   "hash": "158f2ef0f07e61465f8d2b0bd2ccbaf106d3342037a2108a70c61af0a5d3d706",
+   "linguagem": "sem-parser",
+   "estado": "ignorado",
+   "motivo": "sem parser para .md"
+  },
+  {
+   "caminho": "web/src/app/posicao.component.ts",
+   "hash": "a10a8bf1cf10fa2142768ea89fc2ca9c39ca8efb11e4fa44f682d69b6adbf0ad",
+   "linguagem": "ts",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  },
+  {
+   "caminho": "web/src/app/services/custodia.service.ts",
+   "hash": "669d9b1e5f71db11ae60f6dd177744f2ebad4527e7d91dc8dcc5faa37e9acf7c",
+   "linguagem": "ts",
+   "estado": "mapeado",
+   "motivo": "fonte suportada"
+  }
+ ],
+ "nos": [
+  {
+   "id": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "id_base": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "nome": "LiquidacaoConsumer",
+   "dono": "Laqus.Api.Consumers",
+   "kind": "mensageria",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Consumers/LiquidacaoConsumer.cs",
+   "linha": 2,
+   "hash": "7215798fc890",
+   "forma": "159f70d07a92",
+   "tam": 363,
+   "bases": [
+    "IConsumer<LiquidacaoSolicitada>"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Consumers/LiquidacaoConsumer.cs",
+     "linha": 2,
+     "hash": "7215798fc890",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [],
+    "chamadas": [
+     "Consume",
+     "LiquidacaoConsumer",
+     "_svc.ObterPosicao"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Consumers.LiquidacaoConsumer.Consume__sig_1ae3b510314e",
+   "id_base": "Laqus.Api.Consumers.LiquidacaoConsumer.Consume",
+   "nome": "Consume",
+   "dono": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "assinatura": "Consume`0(ConsumeContext<LiquidacaoSolicitada>)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Consumers/LiquidacaoConsumer.cs",
+   "linha": 6,
+   "hash": "d86f2c643f9b",
+   "forma": "2a41b99bb74e",
+   "tam": 177,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Consumers/LiquidacaoConsumer.cs",
+     "linha": 6,
+     "hash": "d86f2c643f9b",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [],
+    "chamadas": [
+     "Consume",
+     "_svc.ObterPosicao"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Contracts.LiquidacaoRequest",
+   "id_base": "Laqus.Api.Contracts.LiquidacaoRequest",
+   "nome": "LiquidacaoRequest",
+   "dono": "Laqus.Api.Contracts",
+   "kind": "contrato",
+   "tipo_declaracao_cs": "record_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Contracts/LiquidacaoRequest.cs",
+   "linha": 2,
+   "hash": "56e9e1c6ce17",
+   "forma": "6cd7feb66a90",
+   "tam": 56,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Contracts/LiquidacaoRequest.cs",
+     "linha": 2,
+     "hash": "56e9e1c6ce17",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "LiquidacaoRequest"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Contracts.PosicaoDto",
+   "id_base": "Laqus.Api.Contracts.PosicaoDto",
+   "nome": "PosicaoDto",
+   "dono": "Laqus.Api.Contracts",
+   "kind": "contrato",
+   "tipo_declaracao_cs": "record_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Contracts/LiquidacaoRequest.cs",
+   "linha": 3,
+   "hash": "c307ac24e8fe",
+   "forma": "6cd7feb66a90",
+   "tam": 54,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Contracts/LiquidacaoRequest.cs",
+     "linha": 3,
+     "hash": "c307ac24e8fe",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "PosicaoDto"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Controllers.CustodiaController",
+   "id_base": "Laqus.Api.Controllers.CustodiaController",
+   "nome": "CustodiaController",
+   "dono": "Laqus.Api.Controllers",
+   "kind": "controller",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Controllers/CustodiaController.cs",
+   "linha": 4,
+   "hash": "ad10724e45c2",
+   "forma": "b87761641bed",
+   "tam": 563,
+   "bases": [
+    "ControllerBase"
+   ],
+   "rota": "api/[controller]",
+   "atributos": [
+    "ApiController",
+    "Route"
+   ],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Controllers/CustodiaController.cs",
+     "linha": 4,
+     "hash": "ad10724e45c2",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [
+     "\"api/[controller]\"",
+     "\"liquidar\"",
+     "\"{id}\""
+    ],
+    "chamadas": [
+     "Accepted",
+     "CustodiaController",
+     "HttpGet",
+     "HttpPost",
+     "Liquidar",
+     "Obter",
+     "Ok",
+     "Route",
+     "_custodia.Liquidar",
+     "_custodia.ObterPosicao"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Controllers.CustodiaController.Liquidar__sig_6c277b2ca923",
+   "id_base": "Laqus.Api.Controllers.CustodiaController.Liquidar",
+   "nome": "Liquidar",
+   "dono": "Laqus.Api.Controllers.CustodiaController",
+   "assinatura": "Liquidar`0(LiquidacaoRequest)",
+   "kind": "endpoint",
+   "lang": "cs",
+   "arquivo": "Api/Controllers/CustodiaController.cs",
+   "linha": 14,
+   "hash": "2288181da7a2",
+   "forma": "fe26f2313db7",
+   "tam": 180,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Controllers/CustodiaController.cs",
+     "linha": 14,
+     "hash": "2288181da7a2",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "\"liquidar\""
+    ],
+    "chamadas": [
+     "Accepted",
+     "HttpPost",
+     "Liquidar",
+     "_custodia.Liquidar"
+    ],
+    "side_effects": {
+     "http": [
+      "POST liquidar"
+     ],
+     "outros": []
+    }
+   },
+   "atributos": [
+    "HttpPost"
+   ],
+   "http": "POST",
+   "rota": "liquidar",
+   "rota_completa": "/api/custodia/liquidar",
+   "grau_entrada": 2
+  },
+  {
+   "id": "Laqus.Api.Controllers.CustodiaController.Obter__sig_974cc5325873",
+   "id_base": "Laqus.Api.Controllers.CustodiaController.Obter",
+   "nome": "Obter",
+   "dono": "Laqus.Api.Controllers.CustodiaController",
+   "assinatura": "Obter`0(Guid)",
+   "kind": "endpoint",
+   "lang": "cs",
+   "arquivo": "Api/Controllers/CustodiaController.cs",
+   "linha": 11,
+   "hash": "41dc12abd6c9",
+   "forma": "32aa8857d226",
+   "tam": 110,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Controllers/CustodiaController.cs",
+     "linha": 11,
+     "hash": "41dc12abd6c9",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "\"{id}\""
+    ],
+    "chamadas": [
+     "HttpGet",
+     "Obter",
+     "Ok",
+     "_custodia.ObterPosicao"
+    ],
+    "side_effects": {
+     "http": [
+      "GET {id}"
+     ],
+     "outros": []
+    }
+   },
+   "atributos": [
+    "HttpGet"
+   ],
+   "http": "GET",
+   "rota": "{id}",
+   "rota_completa": "/api/custodia/{x}",
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Handlers.CriarOrdemCommand",
+   "id_base": "Laqus.Api.Handlers.CriarOrdemCommand",
+   "nome": "CriarOrdemCommand",
+   "dono": "Laqus.Api.Handlers",
+   "kind": "contrato",
+   "tipo_declaracao_cs": "record_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 3,
+   "hash": "1230e7f12cab",
+   "forma": "75b03b0dc333",
+   "tam": 84,
+   "bases": [
+    "IRequest<Guid>"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 3,
+     "hash": "1230e7f12cab",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "CriarOrdemCommand"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "id_base": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "nome": "CriarOrdemHandler",
+   "dono": "Laqus.Api.Handlers",
+   "kind": "handler",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 4,
+   "hash": "ebba89a1c8a5",
+   "forma": "c3309c2f2c6b",
+   "tam": 560,
+   "bases": [
+    "IRequestHandler<CriarOrdemCommand, Guid>"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 4,
+     "hash": "ebba89a1c8a5",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "if"
+    ],
+    "loops": [],
+    "excecoes": [
+     "throw/raise"
+    ],
+    "calculos": [
+     "<="
+    ],
+    "literais": [
+     "\"quantidade\"",
+     "0"
+    ],
+    "chamadas": [
+     "ArgumentException",
+     "CriarOrdemHandler",
+     "Handle",
+     "_repositorio.Inserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Handlers.CriarOrdemHandler.Handle__sig_30167d170012",
+   "id_base": "Laqus.Api.Handlers.CriarOrdemHandler.Handle",
+   "nome": "Handle",
+   "dono": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "assinatura": "Handle`0(CriarOrdemCommand,CancellationToken)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 9,
+   "hash": "636a6a1fd462",
+   "forma": "cb178e22ede2",
+   "tam": 223,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 9,
+     "hash": "636a6a1fd462",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "if"
+    ],
+    "loops": [],
+    "excecoes": [
+     "throw/raise"
+    ],
+    "calculos": [
+     "<="
+    ],
+    "literais": [
+     "\"quantidade\"",
+     "0"
+    ],
+    "chamadas": [
+     "ArgumentException",
+     "Handle",
+     "_repositorio.Inserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "id_base": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "nome": "ObterOrdemHandler",
+   "dono": "Laqus.Api.Handlers",
+   "kind": "handler",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 16,
+   "hash": "219fa24986d0",
+   "forma": "631632c2fa73",
+   "tam": 354,
+   "bases": [
+    "IRequestHandler<ObterOrdemQuery, OrdemDto>"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 16,
+     "hash": "219fa24986d0",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Handle",
+     "ObterOrdemHandler",
+     "_repositorio.Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Handlers.ObterOrdemHandler.Handle__sig_c285ab83091d",
+   "id_base": "Laqus.Api.Handlers.ObterOrdemHandler.Handle",
+   "nome": "Handle",
+   "dono": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "assinatura": "Handle`0(ObterOrdemQuery,CancellationToken)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 20,
+   "hash": "b02e4c8066c0",
+   "forma": "9750acb1139b",
+   "tam": 125,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 20,
+     "hash": "b02e4c8066c0",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Handle",
+     "_repositorio.Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Handlers.ObterOrdemQuery",
+   "id_base": "Laqus.Api.Handlers.ObterOrdemQuery",
+   "nome": "ObterOrdemQuery",
+   "dono": "Laqus.Api.Handlers",
+   "kind": "contrato",
+   "tipo_declaracao_cs": "record_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+   "linha": 15,
+   "hash": "f99078aba14a",
+   "forma": "4140516afffc",
+   "tam": 60,
+   "bases": [
+    "IRequest<OrdemDto>"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Handlers/CriarOrdemHandler.cs",
+     "linha": 15,
+     "hash": "f99078aba14a",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "ObterOrdemQuery"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Infra.ReconciliacaoJob",
+   "id_base": "Laqus.Api.Infra.ReconciliacaoJob",
+   "nome": "ReconciliacaoJob",
+   "dono": "Laqus.Api.Infra",
+   "kind": "classe",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Infra/ReconciliacaoJob.cs",
+   "linha": 2,
+   "hash": "41ef0269f793",
+   "forma": "9a5364545841",
+   "tam": 154,
+   "bases": [
+    "BackgroundService"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Infra/ReconciliacaoJob.cs",
+     "linha": 2,
+     "hash": "41ef0269f793",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "1000"
+    ],
+    "chamadas": [
+     "ExecuteAsync",
+     "Task.Delay"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "transversal": "job",
+   "grau_entrada": 0,
+   "registros": [
+    {
+     "tipo": "job",
+     "arquivo": "Api/Program.cs",
+     "linha": 6,
+     "escopo": "global",
+     "trecho": "builder.Services.AddHostedService<ReconciliacaoJob>();"
+    }
+   ],
+   "ordem_pipeline": 1
+  },
+  {
+   "id": "Laqus.Api.Infra.ReconciliacaoJob.ExecuteAsync__sig_5d5a3ea75960",
+   "id_base": "Laqus.Api.Infra.ReconciliacaoJob.ExecuteAsync",
+   "nome": "ExecuteAsync",
+   "dono": "Laqus.Api.Infra.ReconciliacaoJob",
+   "assinatura": "ExecuteAsync`0(CancellationToken)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Infra/ReconciliacaoJob.cs",
+   "linha": 4,
+   "hash": "7a8c11c7e145",
+   "forma": "033290d005cb",
+   "tam": 96,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Infra/ReconciliacaoJob.cs",
+     "linha": 4,
+     "hash": "7a8c11c7e145",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "1000"
+    ],
+    "chamadas": [
+     "ExecuteAsync",
+     "Task.Delay"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IAuditoriaOrdem",
+   "id_base": "Laqus.Api.Repositorios.IAuditoriaOrdem",
+   "nome": "IAuditoriaOrdem",
+   "dono": "Laqus.Api.Repositorios",
+   "kind": "interface",
+   "tipo_declaracao_cs": "interface_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 11,
+   "hash": "d20289f1ab30",
+   "forma": "1c6e91b176a8",
+   "tam": 90,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 11,
+     "hash": "d20289f1ab30",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Registrar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IAuditoriaOrdem.Registrar__sig_9f5a2dabb997",
+   "id_base": "Laqus.Api.Repositorios.IAuditoriaOrdem.Registrar",
+   "nome": "Registrar",
+   "dono": "Laqus.Api.Repositorios.IAuditoriaOrdem",
+   "assinatura": "Registrar`0((Guid,string?))",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 13,
+   "hash": "af6d084d620f",
+   "forma": "56e15a5ecd13",
+   "tam": 49,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 13,
+     "hash": "af6d084d620f",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Registrar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "id_base": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "nome": "IOrdemRepositorio",
+   "dono": "Laqus.Api.Repositorios",
+   "kind": "interface",
+   "tipo_declaracao_cs": "interface_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 3,
+   "hash": "e9a3aa59fbda",
+   "forma": "3ff2bf3912a0",
+   "tam": 248,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 3,
+     "hash": "e9a3aa59fbda",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Buscar",
+     "Inserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 3
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IOrdemRepositorio.Buscar__sig_76a05ac4682f",
+   "id_base": "Laqus.Api.Repositorios.IOrdemRepositorio.Buscar",
+   "nome": "Buscar",
+   "dono": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "assinatura": "Buscar`0(string)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 7,
+   "hash": "149e78bf7bb2",
+   "forma": "079243d56c40",
+   "tam": 39,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 7,
+     "hash": "149e78bf7bb2",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 2
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IOrdemRepositorio.Buscar__sig_99e7e2d32b68",
+   "id_base": "Laqus.Api.Repositorios.IOrdemRepositorio.Buscar",
+   "nome": "Buscar",
+   "dono": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "assinatura": "Buscar`0(Guid)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 6,
+   "hash": "701e9a28a8fd",
+   "forma": "dbd2e6699bfd",
+   "tam": 31,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 6,
+     "hash": "701e9a28a8fd",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 2
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IOrdemRepositorio.Inserir__sig_bd681490c259",
+   "id_base": "Laqus.Api.Repositorios.IOrdemRepositorio.Inserir",
+   "nome": "Inserir",
+   "dono": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "assinatura": "Inserir`0(object)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 5,
+   "hash": "485f10bc1d89",
+   "forma": "dbd2e6699bfd",
+   "tam": 29,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 5,
+     "hash": "485f10bc1d89",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Inserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IOrdemRepositorio.Projetar__sig_e2baa2e3d76f",
+   "id_base": "Laqus.Api.Repositorios.IOrdemRepositorio.Projetar",
+   "nome": "Projetar",
+   "dono": "Laqus.Api.Repositorios.IOrdemRepositorio",
+   "assinatura": "Projetar`1(!!0,int[,],string[])",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 8,
+   "hash": "1846e0818368",
+   "forma": "6c1029cdde11",
+   "tam": 91,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 8,
+     "hash": "1846e0818368",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IProjetor__arity_1",
+   "id_base": "Laqus.Api.Repositorios.IProjetor__arity_1",
+   "nome": "IProjetor",
+   "dono": "Laqus.Api.Repositorios",
+   "kind": "interface",
+   "tipo_declaracao_cs": "interface_declaration",
+   "aridade_generica": 1,
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 16,
+   "hash": "4c1abf39fecf",
+   "forma": "5324d3c9a246",
+   "tam": 58,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 16,
+     "hash": "4c1abf39fecf",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Projetar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IProjetor__arity_1.Projetar__sig_c1e788e7fb53",
+   "id_base": "Laqus.Api.Repositorios.IProjetor__arity_1.Projetar",
+   "nome": "Projetar",
+   "dono": "Laqus.Api.Repositorios.IProjetor__arity_1",
+   "assinatura": "Projetar`0(!0)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 18,
+   "hash": "0e4c734ed1c9",
+   "forma": "2fe9ee83c612",
+   "tam": 20,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 18,
+     "hash": "0e4c734ed1c9",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Projetar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IProjetor__arity_2",
+   "id_base": "Laqus.Api.Repositorios.IProjetor__arity_2",
+   "nome": "IProjetor",
+   "dono": "Laqus.Api.Repositorios",
+   "kind": "interface",
+   "tipo_declaracao_cs": "interface_declaration",
+   "aridade_generica": 2,
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 21,
+   "hash": "c4f19658c267",
+   "forma": "435960d21eef",
+   "tam": 87,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 21,
+     "hash": "c4f19658c267",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Projetar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.IProjetor__arity_2.Projetar__sig_8be5e6f6bf69",
+   "id_base": "Laqus.Api.Repositorios.IProjetor__arity_2.Projetar",
+   "nome": "Projetar",
+   "dono": "Laqus.Api.Repositorios.IProjetor__arity_2",
+   "assinatura": "Projetar`0(!0,!1)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 23,
+   "hash": "86fdf9af0eb8",
+   "forma": "a62e15301401",
+   "tam": 39,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 23,
+     "hash": "86fdf9af0eb8",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Projetar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "nome": "OrdemRepositorio",
+   "dono": "Laqus.Api.Repositorios",
+   "kind": "repositorio",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 26,
+   "hash": "b7b3c805b0f9",
+   "forma": "1a816aa30116",
+   "tam": 829,
+   "bases": [
+    "IAuditoriaOrdem",
+    "IOrdemRepositorio"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": true,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 26,
+     "hash": "b7b3c805b0f9",
+     "partial": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "null"
+    ],
+    "chamadas": [
+     "AoInserir",
+     "Buscar",
+     "Guid.NewGuid",
+     "IAuditoriaOrdem.Registrar",
+     "Inserir",
+     "OrdemRepositorio",
+     "Task.FromResult"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.AoInserir__sig_6db6ad1b7836",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.AoInserir",
+   "nome": "AoInserir",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "AoInserir`0(Guid)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 48,
+   "hash": "066f65b963b8",
+   "forma": "46f1a82593d3",
+   "tam": 67,
+   "partial": true,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 48,
+     "hash": "07f1d3c06e3d",
+     "partial": true,
+     "tem_corpo": false
+    },
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 49,
+     "hash": "066f65b963b8",
+     "partial": true,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "AoInserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_76a05ac4682f",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.Buscar",
+   "nome": "Buscar",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "Buscar`0(string)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 41,
+   "hash": "70081326a20b",
+   "forma": "b658504c5499",
+   "tam": 87,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 41,
+     "hash": "70081326a20b",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 2
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_99e7e2d32b68",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.Buscar",
+   "nome": "Buscar",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "Buscar`0(Guid)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 39,
+   "hash": "7412dc57d5c8",
+   "forma": "d05e82c9c686",
+   "tam": 60,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 39,
+     "hash": "7412dc57d5c8",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "null"
+    ],
+    "chamadas": [
+     "Buscar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.IAuditoriaOrdem.Registrar__sig_a8b1c6150605",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.IAuditoriaOrdem.Registrar",
+   "nome": "IAuditoriaOrdem.Registrar",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "IAuditoriaOrdem.Registrar`0((Guid,string?))",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 46,
+   "hash": "9f50e2b5dd80",
+   "forma": "117414ff5ec7",
+   "tam": 87,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 46,
+     "hash": "9f50e2b5dd80",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "IAuditoriaOrdem.Registrar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.Inserir__sig_bd681490c259",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.Inserir",
+   "nome": "Inserir",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "Inserir`0(object)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 32,
+   "hash": "5a4eb76ba55c",
+   "forma": "c17f7b195b98",
+   "tam": 128,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 32,
+     "hash": "5a4eb76ba55c",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "AoInserir",
+     "Guid.NewGuid",
+     "Inserir"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Repositorios.OrdemRepositorio.Projetar__sig_e2baa2e3d76f",
+   "id_base": "Laqus.Api.Repositorios.OrdemRepositorio.Projetar",
+   "nome": "Projetar",
+   "dono": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "assinatura": "Projetar`1(!!0,int[,],string[])",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+   "linha": 43,
+   "hash": "53237942c2c8",
+   "forma": "6f90c727650d",
+   "tam": 172,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Repositorios/OrdemRepositorio.cs",
+     "linha": 43,
+     "hash": "53237942c2c8",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "ternario"
+    ],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "null"
+    ],
+    "chamadas": [
+     "Task.FromResult"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Services.CustodiaService",
+   "id_base": "Laqus.Api.Services.CustodiaService",
+   "nome": "CustodiaService",
+   "dono": "Laqus.Api.Services",
+   "kind": "servico",
+   "tipo_declaracao_cs": "class_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 3,
+   "hash": "9e20c4d38ae6",
+   "forma": "cde493f4fef0",
+   "tam": 579,
+   "bases": [
+    "ICustodiaService"
+   ],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 3,
+     "hash": "9e20c4d38ae6",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "if"
+    ],
+    "loops": [],
+    "excecoes": [
+     "throw/raise"
+    ],
+    "calculos": [
+     "<="
+    ],
+    "literais": [
+     "\"custodia.liquidacao.solicitada\"",
+     "\"valor minimo\"",
+     "0"
+    ],
+    "chamadas": [
+     "ArgumentException",
+     "BuscarPosicao",
+     "CustodiaService",
+     "Liquidar",
+     "_produtor.PublicarNoTopico",
+     "_repo.Buscar",
+     "p.ParaDto"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Services.CustodiaService.BuscarPosicao__sig_f8c6951e3c14",
+   "id_base": "Laqus.Api.Services.CustodiaService.BuscarPosicao",
+   "nome": "BuscarPosicao",
+   "dono": "Laqus.Api.Services.CustodiaService",
+   "assinatura": "BuscarPosicao`0(Guid)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 8,
+   "hash": "d241073cfc0c",
+   "forma": "a22f50e1f48d",
+   "tam": 108,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 8,
+     "hash": "d241073cfc0c",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "BuscarPosicao",
+     "_repo.Buscar",
+     "p.ParaDto"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Services.CustodiaService.Liquidar__sig_6c277b2ca923",
+   "id_base": "Laqus.Api.Services.CustodiaService.Liquidar",
+   "nome": "Liquidar",
+   "dono": "Laqus.Api.Services.CustodiaService",
+   "assinatura": "Liquidar`0(LiquidacaoRequest)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 9,
+   "hash": "3f2e65022b23",
+   "forma": "ee410b649abd",
+   "tam": 209,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 9,
+     "hash": "3f2e65022b23",
+     "partial": false,
+     "tem_corpo": true
+    }
+   ],
+   "sinais": {
+    "condicionais": [
+     "if"
+    ],
+    "loops": [],
+    "excecoes": [
+     "throw/raise"
+    ],
+    "calculos": [
+     "<="
+    ],
+    "literais": [
+     "\"custodia.liquidacao.solicitada\"",
+     "\"valor minimo\"",
+     "0"
+    ],
+    "chamadas": [
+     "ArgumentException",
+     "Liquidar",
+     "_produtor.PublicarNoTopico"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "literais": [
+    "custodia.liquidacao.solicitada"
+   ],
+   "grau_entrada": 1
+  },
+  {
+   "id": "Laqus.Api.Services.ICustodiaService",
+   "id_base": "Laqus.Api.Services.ICustodiaService",
+   "nome": "ICustodiaService",
+   "dono": "Laqus.Api.Services",
+   "kind": "interface",
+   "tipo_declaracao_cs": "interface_declaration",
+   "aridade_generica": 0,
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 2,
+   "hash": "ab0c9cc53965",
+   "forma": "bb3825abf8f2",
+   "tam": 114,
+   "bases": [],
+   "rota": null,
+   "atributos": [],
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 2,
+     "hash": "ab0c9cc53965",
+     "partial": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "BuscarPosicao",
+     "Liquidar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 3
+  },
+  {
+   "id": "Laqus.Api.Services.ICustodiaService.BuscarPosicao__sig_f8c6951e3c14",
+   "id_base": "Laqus.Api.Services.ICustodiaService.BuscarPosicao",
+   "nome": "BuscarPosicao",
+   "dono": "Laqus.Api.Services.ICustodiaService",
+   "assinatura": "BuscarPosicao`0(Guid)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 2,
+   "hash": "78ba7d10a7ce",
+   "forma": "dbd2e6699bfd",
+   "tam": 40,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 2,
+     "hash": "78ba7d10a7ce",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "BuscarPosicao"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "Laqus.Api.Services.ICustodiaService.Liquidar__sig_6c277b2ca923",
+   "id_base": "Laqus.Api.Services.ICustodiaService.Liquidar",
+   "nome": "Liquidar",
+   "dono": "Laqus.Api.Services.ICustodiaService",
+   "assinatura": "Liquidar`0(LiquidacaoRequest)",
+   "kind": "metodo",
+   "lang": "cs",
+   "arquivo": "Api/Services/CustodiaService.cs",
+   "linha": 2,
+   "hash": "791f029f3084",
+   "forma": "2fe9ee83c612",
+   "tam": 35,
+   "partial": false,
+   "declaracoes": [
+    {
+     "arquivo": "Api/Services/CustodiaService.cs",
+     "linha": 2,
+     "hash": "791f029f3084",
+     "partial": false,
+     "tem_corpo": false
+    }
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "Liquidar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "ng.CustodiaService",
+   "kind": "servico",
+   "lang": "ts",
+   "arquivo": "web/src/app/services/custodia.service.ts",
+   "linha": 5,
+   "hash": "9b2140967082",
+   "forma": "0056ade24d01",
+   "tam": 225,
+   "bases": [],
+   "decorators": [
+    "@Injectable({ providedIn: 'root' })"
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [
+     "'/api/custodia/liquidar'",
+     "`/api/custodia/${id}`"
+    ],
+    "chamadas": [
+     "constructor",
+     "liquidar",
+     "obter",
+     "this.http.post"
+    ],
+    "side_effects": {
+     "http": [
+      "/api/custodia/liquidar"
+     ],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "ng.CustodiaService.liquidar",
+   "kind": "chamada-http",
+   "lang": "ts",
+   "arquivo": "web/src/app/services/custodia.service.ts",
+   "linha": 8,
+   "hash": "ba51b9d7c784",
+   "forma": "2be069f2bcb1",
+   "tam": 76,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [
+     "'/api/custodia/liquidar'"
+    ],
+    "chamadas": [
+     "liquidar",
+     "this.http.post"
+    ],
+    "side_effects": {
+     "http": [
+      "/api/custodia/liquidar",
+      "POST /api/custodia/liquidar"
+     ],
+     "outros": []
+    }
+   },
+   "urls": [
+    "POST /api/custodia/liquidar"
+   ],
+   "grau_entrada": 0
+  },
+  {
+   "id": "ng.CustodiaService.obter",
+   "kind": "chamada-http",
+   "lang": "ts",
+   "arquivo": "web/src/app/services/custodia.service.ts",
+   "linha": 7,
+   "hash": "50e5a067465a",
+   "forma": "30edb63499df",
+   "tam": 75,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [
+     "`/api/custodia/${id}`"
+    ],
+    "chamadas": [
+     "obter"
+    ],
+    "side_effects": {
+     "http": [
+      "GET /api/custodia/{x}"
+     ],
+     "outros": []
+    }
+   },
+   "urls": [
+    "GET /api/custodia/{x}"
+   ],
+   "grau_entrada": 1
+  },
+  {
+   "id": "ng.PosicaoComponent",
+   "kind": "component",
+   "lang": "ts",
+   "arquivo": "web/src/app/posicao.component.ts",
+   "linha": 4,
+   "hash": "1bc68c9385f3",
+   "forma": "c14a666b1fec",
+   "tam": 322,
+   "bases": [],
+   "decorators": [
+    "@Component({ selector: 'app-posicao', template: '' })"
+   ],
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "'x'",
+     "false"
+    ],
+    "chamadas": [
+     "Input",
+     "carregar",
+     "constructor",
+     "embedded",
+     "subscribe",
+     "this.carregar",
+     "this.custodia.obter"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "ng.PosicaoComponent.carregar",
+   "kind": "metodo",
+   "lang": "ts",
+   "arquivo": "web/src/app/posicao.component.ts",
+   "linha": 19,
+   "hash": "1a528ea1fa8e",
+   "forma": "77a902e4f498",
+   "tam": 52,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [
+     "'x'"
+    ],
+    "chamadas": [
+     "carregar",
+     "subscribe",
+     "this.custodia.obter"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  },
+  {
+   "id": "ng.PosicaoComponent.embedded",
+   "kind": "metodo",
+   "lang": "ts",
+   "arquivo": "web/src/app/posicao.component.ts",
+   "linha": 10,
+   "hash": "784fee9fd69a",
+   "forma": "9342714f4d60",
+   "tam": 139,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [],
+    "literais": [],
+    "chamadas": [
+     "embedded",
+     "this.carregar"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "id_base": "ng.PosicaoComponent.embedded",
+   "nome": "embedded",
+   "dono": "ng.PosicaoComponent",
+   "decorators": [
+    "@Input()"
+   ],
+   "declaracoes": [
+    {
+     "arquivo": "web/src/app/posicao.component.ts",
+     "linha": 10,
+     "hash": "1615ac25251f",
+     "papel": "set"
+    },
+    {
+     "arquivo": "web/src/app/posicao.component.ts",
+     "linha": 15,
+     "hash": "8fc2f4aeee1f",
+     "papel": "get"
+    }
+   ],
+   "accessors": [
+    "get",
+    "set"
+   ],
+   "grau_entrada": 0
+  },
+  {
+   "id": "ts.web.src.app.posicao.component",
+   "kind": "modulo",
+   "lang": "ts",
+   "arquivo": "web/src/app/posicao.component.ts",
+   "linha": 1,
+   "hash": "0dd31a92c4d1",
+   "forma": "971452ca2b9d",
+   "tam": 497,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "-",
+     "/"
+    ],
+    "literais": [
+     "''",
+     "'./services/custodia.service'",
+     "'@angular/core'",
+     "'app-posicao'",
+     "'x'",
+     "false"
+    ],
+    "chamadas": [
+     "Component",
+     "Input",
+     "carregar",
+     "constructor",
+     "embedded",
+     "subscribe",
+     "this.carregar",
+     "this.custodia.obter"
+    ],
+    "side_effects": {
+     "http": [],
+     "outros": []
+    }
+   },
+   "grau_entrada": 0
+  },
+  {
+   "id": "ts.web.src.app.services.custodia.service",
+   "kind": "modulo",
+   "lang": "ts",
+   "arquivo": "web/src/app/services/custodia.service.ts",
+   "linha": 1,
+   "hash": "dcd71dbbb118",
+   "forma": "d8b511fd8314",
+   "tam": 365,
+   "sinais": {
+    "condicionais": [],
+    "loops": [],
+    "excecoes": [],
+    "calculos": [
+     "/"
+    ],
+    "literais": [
+     "'/api/custodia/liquidar'",
+     "'@angular/common/http'",
+     "'@angular/core'",
+     "'root'",
+     "`/api/custodia/${id}`"
+    ],
+    "chamadas": [
+     "Injectable",
+     "constructor",
+     "liquidar",
+     "obter",
+     "this.http.post"
+    ],
+    "side_effects": {
+     "http": [
+      "/api/custodia/liquidar"
+     ],
+     "outros": []
+    }
+   },
+   "grau_entrada": 1
+  }
+ ],
+ "arestas": [
+  {
+   "de": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "para": "IConsumer",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "para": "ICustodiaService",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Consumers.LiquidacaoConsumer",
+   "para": "LiquidacaoSolicitada",
+   "tipo": "trata"
+  },
+  {
+   "de": "Laqus.Api.Consumers.LiquidacaoConsumer.Consume__sig_1ae3b510314e",
+   "para": "svc.ObterPosicao",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Controllers.CustodiaController",
+   "para": "ControllerBase",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Controllers.CustodiaController",
+   "para": "ICustodiaService",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Controllers.CustodiaController",
+   "para": "ILogger",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Controllers.CustodiaController.Liquidar__sig_6c277b2ca923",
+   "para": "custodia.Liquidar",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Controllers.CustodiaController.Obter__sig_974cc5325873",
+   "para": "custodia.ObterPosicao",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemCommand",
+   "para": "IRequest",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "para": "IRequestHandler",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "para": "ILogger",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "para": "IOrdemRepositorio",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemHandler",
+   "para": "CriarOrdemCommand",
+   "tipo": "trata"
+  },
+  {
+   "de": "Laqus.Api.Handlers.CriarOrdemHandler.Handle__sig_30167d170012",
+   "para": "repositorio.Inserir",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "para": "IRequestHandler",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "para": "IOrdemRepositorio",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Handlers.ObterOrdemHandler",
+   "para": "ObterOrdemQuery",
+   "tipo": "trata"
+  },
+  {
+   "de": "Laqus.Api.Handlers.ObterOrdemHandler.Handle__sig_c285ab83091d",
+   "para": "repositorio.Buscar",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Handlers.ObterOrdemQuery",
+   "para": "IRequest",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Infra.ReconciliacaoJob",
+   "para": "BackgroundService",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "para": "IAuditoriaOrdem",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "para": "IOrdemRepositorio",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Repositorios.OrdemRepositorio",
+   "para": "CustodiaDbContext",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService",
+   "para": "ICustodiaService",
+   "tipo": "herda"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService",
+   "para": "IPosicaoRepository",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService",
+   "para": "IProdutor",
+   "tipo": "injeta"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService.BuscarPosicao__sig_f8c6951e3c14",
+   "para": "p.ParaDto",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService.BuscarPosicao__sig_f8c6951e3c14",
+   "para": "repo.Buscar",
+   "tipo": "chama"
+  },
+  {
+   "de": "Laqus.Api.Services.CustodiaService.Liquidar__sig_6c277b2ca923",
+   "para": "produtor.PublicarNoTopico",
+   "tipo": "chama"
+  },
+  {
+   "de": "ng.CustodiaService",
+   "tipo": "injeta",
+   "para": "ng.HttpClient"
+  },
+  {
+   "de": "ng.CustodiaService.liquidar",
+   "para": "this.http.post",
+   "tipo": "chama"
+  },
+  {
+   "de": "ng.CustodiaService.liquidar",
+   "para": "POST /api/custodia/liquidar",
+   "tipo": "http"
+  },
+  {
+   "de": "ng.CustodiaService.liquidar",
+   "para": "Laqus.Api.Controllers.CustodiaController.Liquidar__sig_6c277b2ca923",
+   "tipo": "http-casada"
+  },
+  {
+   "de": "ng.CustodiaService.obter",
+   "para": "this.http.get",
+   "tipo": "chama"
+  },
+  {
+   "de": "ng.CustodiaService.obter",
+   "para": "GET /api/custodia/{x}",
+   "tipo": "http"
+  },
+  {
+   "de": "ng.CustodiaService.obter",
+   "para": "Laqus.Api.Controllers.CustodiaController.Obter__sig_974cc5325873",
+   "tipo": "http-casada"
+  },
+  {
+   "de": "ng.PosicaoComponent",
+   "tipo": "injeta",
+   "para": "ng.CustodiaService"
+  },
+  {
+   "de": "ng.PosicaoComponent.carregar",
+   "para": "this.custodia.obter",
+   "tipo": "chama"
+  },
+  {
+   "de": "ng.PosicaoComponent.carregar",
+   "para": "this.custodia.obter('x').subscribe",
+   "tipo": "chama"
+  },
+  {
+   "de": "ng.PosicaoComponent.embedded",
+   "para": "this.carregar",
+   "tipo": "chama"
+  },
+  {
+   "de": "ts.web.src.app.posicao.component",
+   "para": "Component",
+   "tipo": "chama"
+  },
+  {
+   "de": "ts.web.src.app.posicao.component",
+   "para": "./services/custodia.service",
+   "tipo": "importa"
+  },
+  {
+   "de": "ts.web.src.app.posicao.component",
+   "para": "@angular/core",
+   "tipo": "importa"
+  },
+  {
+   "de": "ts.web.src.app.services.custodia.service",
+   "para": "Injectable",
+   "tipo": "chama"
+  },
+  {
+   "de": "ts.web.src.app.services.custodia.service",
+   "para": "@angular/common/http",
+   "tipo": "importa"
+  },
+  {
+   "de": "ts.web.src.app.services.custodia.service",
+   "para": "@angular/core",
+   "tipo": "importa"
+  }
+ ],
+ "registros": [
+  {
+   "tipo": "varredura:mediatr",
+   "alvo": "",
+   "arquivo": "Api/Program.cs",
+   "linha": 2,
+   "escopo": "assembly",
+   "trecho": "builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(typeof(Program).Assembly));"
+  },
+  {
+   "tipo": "job",
+   "alvo": "ReconciliacaoJob",
+   "arquivo": "Api/Program.cs",
+   "linha": 6,
+   "escopo": "global",
+   "trecho": "builder.Services.AddHostedService<ReconciliacaoJob>();"
+  }
+ ],
+ "hosts": [],
+ "http_casadas": 2,
+ "varreduras": [
+  {
+   "tipo": "varredura:mediatr",
+   "alvo": "",
+   "arquivo": "Api/Program.cs",
+   "linha": 2,
+   "escopo": "assembly",
+   "trecho": "builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(typeof(Program).Assembly));"
+  }
+ ],
+ "geracao": {
+  "id": "142d462de9b7237a7c9cb6b0153a62747b1a3180a38599b7e60c251acb1d1339",
+  "head": null,
+  "gerado_em": "2026-09-09 05:28Z"
+ },
+ "clones": []
+}

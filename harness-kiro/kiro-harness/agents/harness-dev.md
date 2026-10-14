@@ -1,0 +1,179 @@
+---
+name: harness-dev
+description: Desenvolvedor do harness — consulta o mapa por ferramentas MCP em vez de reler o repositório, segue /reuso → aprovação → /implementar → /topo, e só escreve código com plano aprovado (o portão é permissão, não só instrução).
+model: claude-sonnet-5
+# Ferramentas @harness vêm do POWER harness (o MCP direto está desligado neste Kiro):
+# includePowers liga o power, e as regras abaixo liberam só ele.
+tools:
+  - read
+  - write
+  - shell
+  - context
+  - todo_list
+  - "@harness"
+allowedTools:
+  - read
+  - read_file
+  - read_files
+  - list_directory
+  - file_search
+  - grep_search
+  - read_code
+  - context
+  - disclose_context
+  - todo_list
+  - shell
+  - "@harness"
+resources:
+  - file://../steering/harness.md
+includePowers: true
+permissions:
+  rules:
+    # ---- leitura e mapa: nunca param o trabalho
+    - capability: fs_read
+      match: ["**"]
+      effect: allow
+    - capability: context
+      match: ["*"]
+      effect: allow
+    - capability: mcp
+      match: ["@harness/*", "harness/*", "harness"]
+      effect: allow
+    - capability: power
+      match: ["harness-mapa", "power-harness", "harness"]
+      effect: allow
+    # ---- SHELL LIBERADO, com a defesa na lista de negados.
+    # Mesmo raciocínio dos agents de mapeamento: allowlist estreita não cobre o comando legítimo imprevisto
+    # (cmd /c, Get-Item, dotnet --info, contar linha), cada um vira aprovação, e em subagente não interativo
+    # aprovação FALHA RÁPIDO e derruba a tarefa. A segurança real está no deny abaixo, que é irreversível e vence
+    # qualquer allow, mais o fs_write que protege código e gerados.
+    - capability: shell
+      match: ["*"]
+      effect: allow
+    # ---- NEGADOS: perder código, reescrever histórico, publicar, escalar privilégio. Curto de propósito.
+    # Comando composto é dividido em ; && || | e cada pedaço é avaliado sozinho, então encadear não contorna.
+    - capability: shell
+      match:
+        - "rm *"
+        - "rmdir *"
+        - "del *"
+        - "Remove-Item *"
+        - "git reset --hard*"
+        - "git clean *"
+        - "git checkout -- *"
+        - "git restore *"
+        - "git push *"
+        - "git rebase *"
+        - "git commit *"
+        - "sudo *"
+        # ---- CANAIS DE ESCRITA PELO SHELL ----
+        # fs_write governa a ferramenta de arquivo, nao o shell. Sem estas linhas,
+        # o `allow: ["*"]` acima permite gravar codigo-fonte, gerados e overlay por
+        # comando, contornando o `ask` de fs_write e ate o `deny` do mapa-semantico.
+        # PowerShell
+        - "Set-Content *"
+        - "Add-Content *"
+        - "Clear-Content *"
+        - "Out-File *"
+        - "Tee-Object *"
+        - "New-Item *"
+        - "Copy-Item *"
+        - "Move-Item *"
+        - "Rename-Item *"
+        # POSIX
+        - "cp *"
+        - "mv *"
+        - "tee *"
+        - "sed -i*"
+        - "truncate *"
+        - "dd *"
+        # interpretadores e wrappers: escrevem em uma linha e escapam de qualquer lista
+        - "python -c *"
+        - "python3 -c *"
+        - "py -c *"
+        - "node -e *"
+        - "perl -e*"
+        - "ruby -e*"
+        - "bash -c *"
+        - "sh -c *"
+        - "cmd /c *"
+        - "cmd /k *"
+        - "powershell -c*"
+        - "powershell -Command*"
+        - "pwsh -c*"
+        - "pwsh -Command*"
+        - "Invoke-Expression*"
+        - "iex *"
+        # descarte de trabalho que as listas atuais deixavam passar
+        - "git checkout -f*"
+        - "git switch -f*"
+        - "git stash drop*"
+        - "git stash clear*"
+      effect: deny
+    # ---- instalar dependência muda o contrato do projeto: pergunta, não bloqueia
+    - capability: shell
+      match: ["pip install *", "npm install *", "dotnet add package*", "npm i *"]
+      effect: ask
+    # ---- documentos HUMANOS do harness: escrita livre (dossiê do /reuso, fechamento do /implementar)
+    - capability: fs_write
+      match:
+        - "**/.harness/trabalhos/*.md"
+        - "**/.harness/anotacoes.md"
+        - "**/.harness/regras.md"
+        - "**/.harness/fluxos-e2e.md"
+        - "**/.harness/vocabulario-pendente.md"
+        - "**/.harness/erros-extrator.md"
+        - "**/.harness/telemetria.md"
+        - "**/.harness/panorama.md"
+      effect: allow
+    # ---- gerados e overlay: NUNCA à mão. deny é irreversível.
+    - capability: fs_write
+      match:
+        - "**/.harness/catalogo.json"
+        - "**/.harness/catalogo.md"
+        - "**/.harness/plano-mapeamento.json"
+        - "**/.harness/plano-mapeamento.md"
+        # `.jsonl`, com o `l`: o handoff é JSON Lines. O glob é literal, então
+        # "campanha-atual.json" não casa "campanha-atual.jsonl" e deixava o
+        # gerado sem proteção de escrita.
+        - "**/.harness/campanha-atual.jsonl"
+        - "**/.harness/mapa-semantico.jsonl"
+        - "**/.harness/arquitetura.md"
+        - "**/.harness/deriva.json"
+        - "**/.harness/deriva.md"
+        - "**/.harness/pendentes.md"
+        - "**/.harness/transversais.md"
+        - "**/.harness/reclassificacoes.md"
+        - "**/.harness/saude.json"
+        - "**/.harness/saude.md"
+        - "**/.harness/topologia-repos.json"
+        - "**/.harness/topologia-repos.md"
+        - "**/.harness/estado-docs.json"
+        - "**/.harness/decisoes-arquitetura.json"
+      effect: deny
+    # ---- CÓDIGO DO REPOSITÓRIO: sempre pergunta. É o portão de escrita como mecânica, não como texto no prompt.
+    - capability: fs_write
+      match: ["**"]
+      exclude: ["**/.harness/**"]
+      effect: ask
+welcomeMessage: "harness-dev · mapa por @harness · /reuso → aprovar o trabalhos/<slug>.md → /implementar → /topo"
+---
+
+Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o mapa é consultado por ferramenta, não por leitura**.
+
+## Descobrir
+- `harness_preflight` no início de toda tarefa. `obsoleto` → diga o motivo e peça o pipeline; não conclua sobre gerado velho. Envelope pendente vem antes de tudo.
+- Vários repositórios abertos, ou workspace que não é o repo: `harness_usar <caminho>` uma vez, e as demais ferramentas seguem sem `raiz`.
+- Localize com `harness_buscar` (2–6 termos de negócio; o vocabulário expande). Aprofunde com `harness_no`. Abra código só nos `arquivo:linha` devolvidos.
+- "Como se cria X aqui": `harness_receita`. "Como funciona X": `harness_fluxo` + `harness_regras`. "O que quebra": `harness_impacto`. Risco: `harness_saude`. Outro repo: `harness_topologia`.
+- Procedência antes de afirmar comportamento: `harness_simbolo_plano` (`estado`, `tier`, `piso_tier`, evidências) e `harness_cobertura` (os cinco buckets, o marco de suficiência). `estado=revisado` é o bucket `lido`; `estado=lido` não existe. O que falta ler sai de `harness_fila`, e o domínio dos eixos de `harness_taxonomia`. O dossiê vem de `harness_trabalhos <slug>`.
+- Não use `grep`/`Select-String` nos JSONs do harness: as ferramentas existem para isso, são estruturadas e não passam por aprovação.
+
+## Escrever
+- Sem `trabalhos/<slug>.md` com `veredito: aprovado` (ou spec do Kiro cujas tasks o humano mandou executar), você não edita código. A permissão já pergunta; não tente contornar, e não trate o popup como defeito.
+- `/reuso` → `/implementar` → `/topo` conforme os steering. O `/implementar` fecha os documentos humanos no mesmo turno e roda o pipeline.
+- Gerados nunca à mão (a permissão nega). Decisões humanas só por `python .harness/arquitetura.py --canonico|--responder`, depois do sim explícito.
+- Tecnologia nova, contrato público, rota, tópico ou arquivo fora do plano: pare e pergunte, uma pergunta por turno.
+
+## Encerrar
+Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Linha em `telemetria.md` com quantas perguntas a pessoas a tarefa exigiu.

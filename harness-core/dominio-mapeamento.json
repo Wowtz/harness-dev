@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "descricao": "Normalização determinística de envelopes do /mapear. Só vale para campos de domínio fechado, onde a correção não é ambígua: o valor canônico é o da taxonomia, e cada sinônimo aqui aponta para exatamente um deles. Chave e valor são comparados em minúsculas e sem acento. Texto livre (resumo, evidências) nunca é reescrito; só recebe aviso.",
+  "campos_sinonimos": {
+    "origen": "origem",
+    "clase": "classe",
+    "class": "classe",
+    "riesgo": "risco",
+    "risk": "risco",
+    "ambiguedad": "ambiguidade",
+    "ambiguity": "ambiguidade",
+    "impact": "impacto",
+    "confianza": "confianca",
+    "confidence": "confianca",
+    "nivel": "tier",
+    "evidencia": "evidencias",
+    "evidences": "evidencias",
+    "evidence": "evidencias",
+    "resumen": "resumo",
+    "summary": "resumo",
+    "revisada": "revisado",
+    "reviewed": "revisado",
+    "simbol": "simbolo",
+    "symbol": "simbolo",
+    "unidad_id": "unidade_id",
+    "unit_id": "unidade_id"
+  },
+  "valores_sinonimos": {
+    "niveis": {
+      "bajo": "baixo",
+      "baja": "baixo",
+      "baixa": "baixo",
+      "low": "baixo",
+      "media": "medio",
+      "mediano": "medio",
+      "medium": "medio",
+      "alta": "alto",
+      "high": "alto"
+    },
+    "classe": {
+      "regla": "regra",
+      "rule": "regra",
+      "orquestacion": "orquestracao",
+      "orchestration": "orquestracao",
+      "integracion": "integracao",
+      "integration": "integracao",
+      "transformacion": "transformacao",
+      "transformation": "transformacao",
+      "estructura": "estrutura",
+      "structure": "estrutura",
+      "state": "estado",
+      "auxiliary": "auxiliar",
+      "noise": "ruido",
+      "desconocido": "desconhecido",
+      "unknown": "desconhecido"
+    },
+    "tier": {
+      "fuerte": "forte",
+      "strong": "forte",
+      "media": "medio",
+      "medium": "medio",
+      "economica": "economico",
+      "economy": "economico",
+      "determinista": "deterministico",
+      "deterministic": "deterministico"
+    },
+    "confianca": {
+      "leido": "lido",
+      "read": "lido",
+      "determinista": "deterministico",
+      "deterministic": "deterministico",
+      "human": "humano"
+    }
+  },
+  "palavras_espanhol_criterio": "Comparadas sem acento contra as palavras do resumo, e só geram aviso. Não inclua palavra que, sem acento, também é português válido (usuario, envio, fecha, buscador, valida, consulta, guarda): viraria alarme falso em todo evento.",
+  "palavras_espanhol": [
+    "archivo", "carpeta", "busqueda", "mensaje",
+    "nombre", "direccion", "cuenta", "cantidad", "precio",
+    "cambio", "desarrollo", "segun", "entonces", "sin", "con", "los", "las",
+    "del", "hacer", "tiene", "mapeamiento", "bajo", "origen", "clase",
+    "riesgo", "confianza", "resumen", "llamada", "devuelve", "crea",
+    "actualiza", "obtiene", "pero", "tambien", "cuando", "donde"
+  ]
+}

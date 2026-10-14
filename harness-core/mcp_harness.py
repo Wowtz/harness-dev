@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""
+mcp_harness.py — servidor MCP (stdio, local, só leitura) que expõe o mapa do harness como FERRAMENTAS.
+
+Por que existe: sem isto, o agente lê catalogo.md/arquitetura.md/saude.json com grep e reasoning — gasta contexto
+para achar um símbolo e refaz o preflight a cada turno. Com isto, cada pergunta vira UMA chamada determinística que
+devolve só a resposta (símbolo, arquivo:linha, anotação, saúde, receita), e o preflight vira uma função.
+
+Nunca escreve no repositório. No .harness/ escreve UMA coisa só: `harness_gravar_eventos` acrescenta eventos já
+validados ao envelope da partição (.harness/eventos-*.jsonl), e recusa qualquer outro caminho. `harness_validar_envelope`
+roda a validação do planner em modo só-leitura e sem lock. Não chama modelo. Não sai para a rede.
+
+Onde mora: `harness-core/mcp_harness.py` é o ÚNICO original, e nao existe copia por cliente. O instalador
+copia o template inteiro para `<repo>/.harness/`, então cada repositório roda a SUA cópia — a mesma geração dos scripts
+que produziram os artefatos. Não existe versão global concorrente, e portanto não existe skew de schema.
+O `.mcp.json` aponta para o caminho relativo `.harness/mcp_harness.py`, resolvido a partir da raiz do workspace.
+
+Como acha o repositório, em ordem: parâmetro `raiz` → raiz fixada por `harness_usar` → HARNESS_ROOT (env) →
+pasta atual subindo até achar `.harness/catalogo.json` → único repo registrado em <HARNESS_HOME>/harness/repos.txt.
+"""
+import json, os, re, subprocess, sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Optional
+
+try:
+    from mcp.server.mcpserver import MCPServer
+except ImportError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore
+
+srv = MCPServer("harness", instructions=(
+    "Mapa local do repositório (harness). Use ANTES de abrir arquivos: harness_preflight → harness_buscar → harness_no / "
+    "harness_fluxo / harness_impacto / harness_receita / harness_saude. Tudo é leitura; o mapa afirma presença, nunca ausência: "
+    "resultado vazio significa 'não está no mapa', não 'não existe'."))
+
+MAX = 7000
+
+
+def casa_harness() -> Path:
+    """Registro fora do repositório: onde vivem repos.txt e a topologia federada.
+
+    Neutra de propósito. O núcleo é consumido por mais de um cliente — hoje o
+    Claude Code e o Kiro, amanhã outro — e nenhum deles deve emprestar o nome
+    para a camada compartilhada: instalar só um não pode obrigar o usuário a ter
+    a pasta do outro.
+
+    Ordem: HARNESS_HOME → KIRO_HOME (legado, ainda honrado) → `~/.harness`. A
+    exceção existe para não quebrar quem já tem: se `~/.kiro` existe e
+    `~/.harness` não, continua valendo o antigo até alguém migrar.
+    """
+    env = os.environ.get("HARNESS_HOME") or os.environ.get("KIRO_HOME")
+    if env:
+        return Path(env).expanduser()
+    nova, antiga = Path.home() / ".harness", Path.home() / ".kiro"
+    return antiga if (antiga.exists() and not nova.exists()) else nova
+
+
+CASA = casa_harness()
+REGISTRO = CASA / "harness" / "repos.txt"
+_SESSAO = {"raiz": None}   # fixada por harness_usar; vale enquanto o servidor viver
+
+# ---------------------------------------------------------------- localizar repo / carregar
+def raiz_de(raiz: Optional[str]) -> Path:
+    if raiz:
+        p = Path(raiz).expanduser().resolve()
+        if (p / ".harness" / "catalogo.json").exists(): return p
+        raise ValueError(f"{p} não tem .harness/catalogo.json — rode extrair.py lá, ou use harness_repos para ver os instalados")
+    if _SESSAO["raiz"]: return Path(_SESSAO["raiz"])
+    env = os.environ.get("HARNESS_ROOT")
+    if env and (Path(env) / ".harness" / "catalogo.json").exists(): return Path(env).resolve()
+    p = Path.cwd().resolve()
+    for cand in [p, *p.parents]:
+        if (cand / ".harness" / "catalogo.json").exists(): return cand
+    # fallback: um único repo registrado → usa-o (o cliente pode subir o servidor fora do workspace)
+    regs = [l.strip() for l in txt(REGISTRO).splitlines() if l.strip() and (Path(l.strip()) / ".harness" / "catalogo.json").exists()]
+    if len(regs) == 1: return Path(regs[0]).resolve()
+    raise ValueError("não sei qual repositório usar"
+                     + (f" ({len(regs)} registrados)" if regs else "")
+                     + ". Faça agora: chame harness_preflight sem argumentos (descobre pela pasta aberta no editor); "
+                       "se não resolver, harness_usar(raiz=<pasta raiz do workspace>) uma vez e repita esta chamada. "
+                       "Não volte a ler catalogo.md/json à mão por causa deste erro.")
+
+def H(raiz: Optional[str]) -> Path: return raiz_de(raiz) / ".harness"
+
+_CACHE: dict = {}     # caminho -> ((mtime_ns, tamanho), objeto já parseado)
+_OVERLAY: dict = {}   # caminho -> ((mtime_ns, tamanho), {simbolo: último evento})
+
+def js(p: Path):
+    """JSON com cache por arquivo, invalidado por mtime+tamanho.
+
+    Sem isto cada ferramenta reparseia catalogo.json (dezenas de MB) e plano-mapeamento.json
+    (mais ainda): o servidor é um processo vivo, então pagar o parse a cada chamada é
+    desperdício puro. Guardar custa RAM local, que é barata; o que se economiza é token e
+    espera do agente. A chave inclui mtime e tamanho, então rodar o pipeline invalida
+    sozinho — não existe servir geração velha por cache preso."""
+    if not p.exists(): return None
+    try: st = p.stat()
+    except OSError as e: return {"_erro": f"{p.name}: {e}"}
+    assinatura = (st.st_mtime_ns, st.st_size)
+    guardado = _CACHE.get(str(p))
+    if guardado and guardado[0] == assinatura: return guardado[1]
+    try: obj = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e: return {"_erro": f"{p.name}: {e}"}
+    _CACHE[str(p)] = (assinatura, obj)   # uma entrada por caminho: a versão velha sai
+    return obj
+
+def overlay(h: Path) -> dict:
+    """`simbolo` → último evento do overlay semântico, com o mesmo cache de `js`.
+
+    `mapa-semantico.jsonl` é append-only: o símbolo reaparece a cada campanha e vale o
+    último evento. Sem ler isto o servidor não enxerga NADA do que o /mapear produziu —
+    resumo, tier e procedência ficam invisíveis, e `harness_no` responde "sem anotação"
+    para símbolo cujo corpo um modelo leu inteiro."""
+    p = h / "mapa-semantico.jsonl"
+    if not p.exists(): return {}
+    try: st = p.stat()
+    except OSError: return {}
+    assinatura = (st.st_mtime_ns, st.st_size)
+    guardado = _OVERLAY.get(str(p))
+    if guardado and guardado[0] == assinatura: return guardado[1]
+    por_simbolo: dict = {}
+    for linha in txt(p).splitlines():
+        linha = linha.strip()
+        if not linha: continue
+        try: ev = json.loads(linha)
+        except Exception: continue   # linha corrompida não derruba a consulta inteira
+        s = ev.get("simbolo")
+        if isinstance(s, str) and s: por_simbolo[s] = ev
+    _OVERLAY[str(p)] = (assinatura, por_simbolo)
+    return por_simbolo
+
+def linhas_overlay(ev: Optional[dict], hash_atual: Optional[str]) -> list:
+    """Procedência de um símbolo em linhas legíveis, com aviso quando o corpo mudou.
+
+    O hash do evento é o do corpo no momento da leitura. Se o corpo mudou depois, o que
+    está escrito ali descreve outra versão — e é mais barato o agente descobrir isso aqui
+    do que abrir o arquivo e comparar na mão."""
+    if not ev: return []
+    eixos = " · ".join(f"{k}={ev[k]}" for k in ("classe", "tier", "risco", "ambiguidade", "impacto", "confianca") if ev.get(k))
+    proc = "lido" if ev.get("revisado") else "classificado sem leitura concluída (revisado=false)"
+    L = [f"mapeamento [{proc}]: {eixos}"]
+    if ev.get("resumo"): L.append(f"resumo: {ev['resumo']}")
+    for e in (ev.get("evidencias") or [])[:5]: L.append(f"  evidência: {e}")
+    if ev.get("herdado_de"): L.append(f"herdado de: {ev['herdado_de']} (mesmo corpo, contexto próprio não afirmado)")
+    hv = ev.get("hash")
+    if hv and hash_atual and hv != hash_atual:
+        L.append(f"ATENÇÃO: mapeado no corpo {hv}, hoje o corpo é {hash_atual} — mudou depois da leitura; confira antes de usar")
+    elif hv:
+        L.append(f"mapeado no corpo {hv} (igual ao atual)")
+    return L
+
+def txt(p: Path) -> str:
+    # lstrip do BOM: PowerShell 5.1 grava UTF-8 COM BOM em Add-Content/Out-File,
+    # e sem isto o BOM entra na primeira linha. Em repos.txt isso virava um caminho
+    # "\ufeffC:\Repos\..." que nunca existe, quebrando o fallback multi-repo.
+    try: return p.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff") if p.exists() else ""
+    except Exception: return ""
+
+def cortar(s: str, n: int = MAX) -> str:
+    return s if len(s) <= n else s[:n] + f"\n… [cortado: {len(s) - n} caracteres a mais; refine a consulta]"
+
+def blocos(texto: str) -> dict:
+    """'## cabeçalho' → corpo. Chave = último símbolo em crase do cabeçalho, senão o cabeçalho."""
+    out, partes = {}, re.split(r"^##\s+(.*)$", texto, flags=re.M)
+    for i in range(1, len(partes), 2):
+        hdr, corpo = partes[i].strip(), (partes[i + 1] if i + 1 < len(partes) else "").strip()
+        m = re.findall(r"`([^`]+)`", hdr)
+        out[(m[-1] if m else hdr)] = (hdr, corpo)
+    return out
+
+def anotacoes(h: Path) -> dict:
+    out = {}
+    for ln in txt(h / "anotacoes.md").splitlines():
+        m = re.match(r"^\s*-\s*`([^`]+)`\s*[—-]+\s*(.*)$", ln)
+        if m: out[m.group(1).strip()] = m.group(2).strip()
+    return out
+
+def vocab(h: Path) -> dict:
+    """canônico → sinônimos, e sinônimo → canônico"""
+    canon, rev = {}, {}
+    for ln in txt(h / "vocabulario.md").splitlines():
+        m = re.match(r"^\s*-\s*([\wçãõáéíóúâêô-]+)\s*(?:—|-)\s*sin[oô]nimos?:\s*(.*)$", ln, re.I)
+        if m:
+            c = m.group(1).lower(); sins = [s.strip().lower() for s in m.group(2).split(",") if s.strip()]
+            canon[c] = sins
+            for s in sins: rev[s] = c
+    return {"canonicos": canon, "reverso": rev}
+
+def expandir(h: Path, termos: list) -> list:
+    v = vocab(h); out = []
+    for t in termos:
+        t = t.lower().strip()
+        if not t: continue
+        c = v["reverso"].get(t, t)
+        out += [c] + v["canonicos"].get(c, [])
+    return list(dict.fromkeys(out))
+
+def rodar(raiz: Path, *args, timeout=120) -> str:
+    py = sys.executable or "python"
+    try:
+        r = subprocess.run([py, str(raiz / ".harness" / args[0]), *args[1:]], cwd=raiz, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return (r.stdout or "") + (("\n[stderr] " + r.stderr[-800:]) if r.returncode != 0 else "")
+    except Exception as e:
+        return f"falha ao rodar {args[0]}: {e}"
+
+def git(raiz: Path, *args) -> str:
+    try: return subprocess.run(["git", *args], cwd=raiz, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout.strip()
+    except Exception: return ""
+
+# ---------------------------------------------------------------- ferramentas
+import functools
+def guard(fn):
+    @functools.wraps(fn)
+    def w(*a, **k):
+        try: return fn(*a, **k)
+        except Exception as e: return f"erro ({type(e).__name__}): {e}"
+    return w
+
+@srv.tool()
+@guard
+def harness_repos() -> str:
+    """Lista os repositórios com harness instalado nesta máquina (para passar como `raiz` quando o workspace não é o repo)."""
+    p = REGISTRO
+    linhas = [l.strip() for l in txt(p).splitlines() if l.strip()]
+    out = []
+    for l in linhas:
+        ok = (Path(l) / ".harness" / "catalogo.json").exists()
+        out.append(f"- {l} {'(ok)' if ok else '(sem catálogo — rode extrair.py)'}")
+    try: out.append(f"- (pasta atual) {raiz_de(None)}")
+    except Exception: pass
+    return "\n".join(out) or "nenhum repo registrado em {REGISTRO} — passe raiz=<caminho>"
+
+@srv.tool()
+@guard
+def harness_usar(raiz: str) -> str:
+    """Fixa o repositório padrão desta sessão. Chame UMA vez quando trabalhar com vários repos (ou quando o workspace
+    aberto não é o repo): depois disso, todas as outras ferramentas funcionam sem passar `raiz`. Use harness_repos para ver os caminhos."""
+    p = Path(raiz).expanduser().resolve()
+    if not (p / ".harness" / "catalogo.json").exists():
+        return f"{p} não tem .harness/catalogo.json — não fixei nada. Veja harness_repos."
+    _SESSAO["raiz"] = str(p)
+    g = (js(p / ".harness" / "catalogo.json") or {}).get("geracao") or {}
+    return f"raiz da sessão: {p} · geração {str(g.get('id','?'))[:12]} · rode harness_preflight em seguida"
+
+async def _descobrir_raiz(ctx) -> str:
+    """Sem `raiz` e sem raiz fixada: pergunta ao cliente quais pastas estão abertas (MCP roots).
+
+    É o caso do power do Kiro: o servidor roda na pasta do power, fora do repo, e com
+    vários repos registrados não há como adivinhar. Se exatamente uma pasta aberta tem
+    .harness/, ela vira a raiz da sessão — sem o agente precisar saber de nada disso."""
+    try:
+        raiz_de(None)
+        return ""                       # cwd, HARNESS_ROOT ou repo único já resolvem
+    except Exception:
+        pass
+    if ctx is None:
+        return ""
+    try:
+        # roots foi descontinuado na especificação MCP (SEP-2577, 2026-07); enquanto o
+        # cliente ainda responder, vale. Sem ele, a mensagem de raiz_de ensina harness_usar.
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            resposta = await ctx.session.list_roots()
+    except Exception:
+        return ""                       # cliente sem suporte a roots: segue o fluxo normal
+    candidatas = []
+    for root in getattr(resposta, "roots", []) or []:
+        uri = str(getattr(root, "uri", ""))
+        if not uri.startswith("file:"):
+            continue
+        from urllib.parse import unquote, urlparse
+        caminho = unquote(urlparse(uri).path)
+        if re.match(r"^/[A-Za-z]:", caminho):
+            caminho = caminho[1:]       # file:///C:/Repo/x → C:/Repo/x
+        p = Path(caminho)
+        for cand in [p, *p.parents]:
+            if (cand / ".harness" / "catalogo.json").exists():
+                candidatas.append(cand.resolve())
+                break
+    candidatas = sorted(set(candidatas))
+    if len(candidatas) == 1:
+        _SESSAO["raiz"] = str(candidatas[0])
+        return f"raiz da sessão descoberta pelo workspace aberto: {candidatas[0]}\n"
+    if len(candidatas) > 1:
+        return ("várias pastas abertas têm harness: " + ", ".join(map(str, candidatas))
+                + " — chame harness_usar(raiz=<a do trabalho>)\n")
+    return ""
+
+
+try:
+    from mcp.server.mcpserver import Context
+except ImportError:
+    try:  # mcp 1.x
+        from mcp.server.fastmcp import Context  # type: ignore
+    except ImportError:  # servidor carregado com stub (testes): sem injeção de contexto
+        Context = None  # type: ignore
+
+
+@srv.tool()
+async def harness_preflight(raiz: Optional[str] = None, ctx: Context = None) -> str:
+    """PRIMEIRA chamada de toda tarefa. Estado dos artefatos gerados: existem? de que geração? o catálogo bate com o
+    HEAD/dirty do git? há envelope pendente ou falha de pipeline? Sem `raiz`, descobre o repo pela pasta aberta no
+    editor e o fixa para a sessão. Use em vez de abrir os JSONs. Retorna ok | obsoleto | ausente com os motivos."""
+    try:
+        aviso = await _descobrir_raiz(ctx) if not raiz and not _SESSAO["raiz"] else ""
+        return aviso + _preflight(raiz)
+    except Exception as e:
+        return f"erro ({type(e).__name__}): {e}"
+
+
+def _preflight(raiz: Optional[str] = None) -> str:
+    r = raiz_de(raiz); h = r / ".harness"; prob = []; info = []
+    cat, plano, der = js(h / "catalogo.json"), js(h / "plano-mapeamento.json"), js(h / "deriva.json")
+    if not cat: return f"ausente: catalogo.json não existe em {h} — rode `python .harness/extrair.py`"
+    g = cat.get("geracao") or {}
+    info.append(f"catálogo: geração {str(g.get('id', '?'))[:12]} · {g.get('gerado_em') or cat.get('quando')} · {len(cat.get('nos', []))} nós · schema {cat.get('schema_version')}")
+    # Cada gerado guarda a geração num lugar DIFERENTE. Ler a chave errada não é
+    # detalhe: em `deriva` dá falso "obsoleto" para sempre, e em `plano` a
+    # comparação nunca roda — `plano["geracao"]` é None, o `and` curto-circuita e
+    # a checagem mais importante do preflight passa calada.
+    #   catalogo.json         -> geracao
+    #   plano-mapeamento.json -> geracao_catalogo
+    #   deriva.json           -> geracao.atual   (geracao.anterior = a de antes)
+    def geracao_de(nome: str, obj: dict) -> dict:
+        if nome == "plano": return obj.get("geracao_catalogo") or {}
+        if nome == "deriva": return (obj.get("geracao") or {}).get("atual") or {}
+        return obj.get("geracao") or {}
+    for nome, obj in (("plano", plano), ("deriva", der)):
+        if obj is None:
+            info.append(f"{nome}: ausente"); continue
+        if isinstance(obj, dict) and obj.get("_erro"):
+            prob.append(obj["_erro"]); continue
+        gg = geracao_de(nome, obj)
+        if not gg:
+            prob.append(f"{nome}: sem objeto de geração — gerado por pipeline antigo, não é evidência atual"); continue
+        if g and gg.get("id") != g.get("id"):
+            prob.append(f"{nome}.geracao ≠ catálogo.geracao (rode o pipeline: extrair → planejar_mapeamento → arquitetura)")
+        else:
+            # O contrato exige igualdade da geração COMPLETA, não só do id.
+            for campo in ("origem", "head", "dirty", "catalogo_hash"):
+                if g.get(campo) != gg.get(campo):
+                    prob.append(f"{nome}.geracao.{campo} ≠ catálogo ({gg.get(campo)!r} vs {g.get(campo)!r})")
+    head = git(r, "rev-parse", "HEAD"); dirty = bool(git(r, "status", "--porcelain"))
+    if g.get("head") and head and g["head"] != head: prob.append(f"catálogo gerado no HEAD {g['head'][:10]}, repo está em {head[:10]} — obsoleto")
+    if g.get("dirty") is not None and g.get("dirty") != dirty: info.append(f"dirty: catálogo={g.get('dirty')} agora={dirty}")
+    if (h / "falha-pipeline.md").exists(): prob.append("falha-pipeline.md presente: última execução do pipeline não terminou; gerados podem estar mistos")
+    # Vazio é rastro de partição abortada antes do primeiro byte: não é leitura pendente.
+    env = sorted(p.name for p in h.glob("eventos-*.jsonl") if txt(p).strip())
+    if env: prob.append(f"envelope pendente: {', '.join(env)} — aplique com planejar_mapeamento.py --aplicar-eventos ANTES de regenerar")
+    if (h / "eventos-orfaos.md").exists(): prob.append("eventos-orfaos.md presente (hook recusou pipeline por envelope pendente)")
+    for f in ("arquitetura.md", "saude.json", "transversais.md", "pendentes.md", "topologia-repos.md", "fluxos-e2e.md", "anotacoes.md", "regras.md"):
+        info.append(f"{f}: {'ok' if (h / f).exists() else 'ausente'}")
+    estado = "obsoleto" if prob else "ok"
+    return f"{estado}\n" + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
+
+@srv.tool()
+@guard
+def harness_buscar(termos: str, raiz: Optional[str] = None, limite: int = 20, kinds: str = "") -> str:
+    """Busca símbolos no mapa por termos (expandidos pelo vocabulário): casa em id, nome, rota, tópico/fila, anotação e regras.
+    `termos`: palavras separadas por espaço ou vírgula. `kinds`: filtro opcional (endpoint,servico,mensageria,repositorio,controller,metodo,component).
+    Devolve id · kind · arquivo:linha · rota/tópico · anotação · saúde. Use antes de abrir qualquer arquivo."""
+    r = raiz_de(raiz); h = r / ".harness"; cat = js(h / "catalogo.json")
+    if not cat: return "sem catálogo"
+    ts = expandir(h, re.split(r"[,\s]+", termos))
+    anot = anotacoes(h); regras = blocos(txt(h / "regras.md")); saude = js(h / "saude.json") or {}
+    ovl = overlay(h)   # o resumo do /mapear é texto de busca: descreve responsabilidade, não nome
+    filt = {k.strip() for k in kinds.split(",") if k.strip()}
+    hits = []
+    for n in cat["nos"]:
+        if filt and n.get("kind") not in filt: continue
+        alvo = " ".join([n["id"], n.get("rota_completa") or n.get("rota") or "", " ".join(n.get("literais", []) or []),
+                         anot.get(n["id"], ""), regras.get(n["id"], ("", ""))[1][:400],
+                         (ovl.get(n["id"], {}) or {}).get("resumo", "")]).lower()
+        score = sum(2 if t in n["id"].lower() else 1 for t in ts if t in alvo)
+        if score: hits.append((score, n))
+    hits.sort(key=lambda x: (-x[0], x[1]["id"]))
+    if not hits: return f"nada no mapa para {ts} — não significa que não existe: grep no código e proponha investigar. Termos expandidos: {ts}"
+    out = []
+    for sc, n in hits[:limite]:
+        rota = (n.get("http") or "") + " " + (n.get("rota_completa") or n.get("rota") or "") if n.get("kind") == "endpoint" else ", ".join(n.get("literais", []) or [])
+        sd = (saude.get("portas", {}).get(n["id"]) or saude.get("simbolos", {}).get(n["id"]) or {})
+        st = f" · saude {sd.get('saude')}" if sd.get("saude") else (f" · bugfixes {sd.get('bugfixes')}" if sd.get("bugfixes") else "")
+        tr = f" · TRANSVERSAL {n['transversal']}" if n.get("transversal") else ""
+        ev = ovl.get(n["id"]) or {}
+        an = f"\n    {anot[n['id']]}" if n["id"] in anot else (f"\n    [{ev.get('tier', '?')}] {ev['resumo']}" if ev.get("resumo") else "")
+        out.append(f"- `{n['id']}` [{n.get('kind')}] {n.get('arquivo')}:{n.get('linha')} {rota.strip()}{st}{tr}{an}")
+    return cortar(f"{len(hits)} acertos (mostrando {min(limite, len(hits))}) · termos: {ts}\n" + "\n".join(out))
+
+@srv.tool()
+@guard
+def harness_no(simbolo: str, raiz: Optional[str] = None, formato: str = "detalhado") -> str:
+    """Tudo que o mapa sabe de UM símbolo (id completo ou sufixo): arquivo:linha, hash, bases, contrato, anotação, regras, transversal, registros,
+    saúde, arestas de entrada/saída, clones e fluxos em que aparece. Use no lugar de abrir o arquivo quando só precisa saber o que ele é.
+    formato="conciso" devolve só identidade, anotação e o aviso de transversal — use em triagem, quando a pergunta é "é este?".
+    formato="detalhado" (padrão) devolve tudo — use quando vai decidir ou implementar em cima do símbolo."""
+    r = raiz_de(raiz); h = r / ".harness"; cat = js(h / "catalogo.json")
+    nos = cat["nos"]; ids = {n["id"]: n for n in nos}
+    n = ids.get(simbolo) or next((x for x in nos if x["id"].endswith("." + simbolo) or x["id"].split("__sig_")[0].endswith("." + simbolo) or x["id"].split("__sig_")[0] == simbolo), None)
+    if not n:
+        cands = [x["id"] for x in nos if simbolo.lower() in x["id"].lower()][:8]
+        return "não está no mapa" + (f"; parecidos: {', '.join(cands)}" if cands else "")
+    anot = anotacoes(h); regras = blocos(txt(h / "regras.md")); saude = js(h / "saude.json") or {}
+    L = [f"`{n['id']}` [{n.get('kind')}] — {n.get('arquivo')}:{n.get('linha')} · hash {n.get('hash')} · tam {n.get('tam', '?')}"]
+    if n.get("bases"): L.append(f"bases: {', '.join(map(str, n['bases']))}")
+    if n.get("kind") == "endpoint": L.append(f"contrato: {n.get('http')} {n.get('rota_completa') or n.get('rota')}")
+    if n.get("literais"): L.append(f"literais (tópico/fila): {', '.join(n['literais'])}")
+    if n.get("transversal"): L.append(f"TRANSVERSAL: {n['transversal']} (grau {n.get('grau_entrada', 0)}) — não abrir ao trabalhar em quem o atravessa")
+    for rg in n.get("registros", []) or []: L.append(f"registrado em {rg.get('arquivo')}:{rg.get('linha')} · {rg.get('escopo')}")
+    if n.get("nao_registrado"): L.append("NÃO REGISTRADO (implementa interface de transversal mas ninguém liga)")
+    ov = overlay(h).get(n["id"])
+    if n["id"] in anot: L.append(f"anotação: {anot[n['id']]}")
+    elif not ov: L.append("anotação: (nenhuma — sem anotação e sem mapeamento, não afirme o que faz sem ler)")
+    L += linhas_overlay(ov, n.get("hash"))
+    if n["id"] in regras: L.append("regras:\n" + regras[n["id"]][1][:1500])
+    sd = saude.get("portas", {}).get(n["id"]) or saude.get("simbolos", {}).get(n["id"])
+    if sd: L.append(f"saúde: {json.dumps(sd, ensure_ascii=False)}")
+    ent = [a for a in cat["arestas"] if a["para"] == n["id"] or n["id"].endswith("." + a["para"]) or a["para"] == n["id"].split(".")[-1]]
+    sai = [a for a in cat["arestas"] if a["de"] == n["id"]]
+    if sai: L.append("sai para: " + "; ".join(f"{a['tipo']}→{a['para']}" for a in sai[:15]))
+    if ent: L.append("quem chega: " + "; ".join(f"{a['de'].split('.')[-2] if '.' in a['de'] else ''}.{a['de'].split('.')[-1]} ({a['tipo']})" for a in ent[:15]))
+    for g in cat.get("clones", []) or []:
+        if n["id"] in g.get("membros", []): L.append(f"gêmeos: exemplar `{g['exemplar']}` · {len(g['membros'])} membros")
+    fl = [hdr for k, (hdr, corpo) in blocos(txt(h / "fluxos-e2e.md")).items() if n["id"] in corpo or n["id"] == k]
+    if fl: L.append("aparece nos fluxos: " + " | ".join(fl[:6]))
+    if formato.strip().lower().startswith("conc"):
+        guardar = [l for l in L if l.startswith(("`", "anotação:", "TRANSVERSAL:", "contrato:"))]
+        omitidas = len(L) - len(guardar)
+        if omitidas:
+            guardar.append(f"[conciso: {omitidas} linhas omitidas; formato=\"detalhado\" traz o resto]")
+        return cortar("\n".join(guardar))
+    return cortar("\n".join(L))
+
+# ---------------------------------------------------------------- plano de mapeamento
+# O plano é o artefato mais rico do harness e o mais caro de abrir. Servi-lo daqui é o
+# ponto inteiro do servidor: o processo paga o parse uma vez por geração e o agente
+# recebe só o recorte, em vez de carregar dezenas de MB de Markdown para achar um campo.
+ESTADOS_RESOLVIDOS = ("revisado", "herdado", "estrutural")
+
+def _plano(h: Path):
+    p = js(h / "plano-mapeamento.json")
+    if not p: return None, "plano-mapeamento.json ausente — rode `python .harness/planejar_mapeamento.py`"
+    if isinstance(p, dict) and p.get("_erro"): return None, p["_erro"]
+    return p, ""
+
+def _pendente(item: dict) -> bool:
+    """Mesma regra do planner: `revisado`, `herdado` e `estrutural` não voltam para a fila."""
+    if item.get("tier") == "deterministico": return item.get("estado") == "reclassificado-pendente"
+    return item.get("estado") not in ESTADOS_RESOLVIDOS
+
+@srv.tool()
+@guard
+def harness_simbolo_plano(simbolo: str, raiz: Optional[str] = None) -> str:
+    """O que o plano de mapeamento sabe de UM símbolo: tier e o piso técnico que o governa, estado/procedência,
+    eixos (classe, risco, ambiguidade, impacto), resumo, evidências com arquivo:linha, domínio, saúde de parse,
+    métricas AST e vizinhos com direção e peso. Use para decidir leitura, entender por que caiu num tier, ou conferir
+    uma afirmação sem abrir o arquivo."""
+    h = H(raiz); plano, erro = _plano(h)
+    if erro: return erro
+    itens = plano.get("itens") or []
+    it = next((i for i in itens if i.get("simbolo") == simbolo), None) \
+        or next((i for i in itens if str(i.get("simbolo", "")).endswith("." + simbolo)), None)
+    if not it:
+        cands = [i["simbolo"] for i in itens if simbolo.lower() in str(i.get("simbolo", "")).lower()][:8]
+        return "não está no plano" + (f"; parecidos: {', '.join(cands)}" if cands else "")
+    L = [f"`{it['simbolo']}` · {it.get('arquivo')}:{it.get('linha')} · hash {it.get('hash')}",
+         f"tier {it.get('tier')} (piso técnico {it.get('piso_tier')}) — {it.get('motivo_piso_tecnico')}",
+         f"estado {it.get('estado')} · classe {it.get('classe')} · risco {it.get('risco')} · ambiguidade {it.get('ambiguidade')} · impacto {it.get('impacto')} · confiança {it.get('confianca')}",
+         f"pendente na fila: {'sim' if _pendente(it) else 'não'} · pontuação {it.get('pontuacao')} · domínio {it.get('dominio')}"]
+    if it.get("herdado_de"): L.append(f"herdado de: {it['herdado_de']}")
+    if it.get("resumo"): L.append(f"resumo: {it['resumo']}")
+    for e in (it.get("evidencias") or [])[:6]: L.append(f"  evidência: {e}")
+    sp = it.get("saude_parse")
+    if sp: L.append(f"saúde de parse: {json.dumps(sp, ensure_ascii=False)}")
+    for campo, rotulo in (("metricas_ast_local", "métricas AST (local)"), ("metricas_ast_filhos", "métricas AST (filhos)")):
+        if it.get(campo): L.append(f"{rotulo}: {json.dumps(it[campo], ensure_ascii=False)}")
+    ctx = it.get("contexto_relacionado") or []
+    if ctx:
+        L.append(f"vizinhos ({len(ctx)}):")
+        for c in ctx[:10]:
+            L.append(f"  {c.get('direcao')} {c.get('tipo_aresta')} peso {c.get('peso')} → `{c.get('simbolo')}`"
+                     + (f" — {c['resumo_vizinho']}" if c.get("resumo_vizinho") else ""))
+    return cortar("\n".join(L))
+
+@srv.tool()
+@guard
+def harness_fila(tier: str = "", dominio: str = "", limite: int = 20, raiz: Optional[str] = None) -> str:
+    """O que ainda falta mapear, por tier e domínio, do mais relevante para o menos (pontuação do plano).
+    `tier`: forte|medio|economico|deterministico (vazio = todos). `dominio`: filtro parcial, sem distinguir maiúsculas.
+    Use para decidir por onde começar, em vez de abrir plano-mapeamento.md."""
+    h = H(raiz); plano, erro = _plano(h)
+    if erro: return erro
+    filas = plano.get("filas") or {}
+    resumo = " · ".join(f"{t}={filas[t].get('total')}" for t in filas if isinstance(filas.get(t), dict))
+    itens = [i for i in (plano.get("itens") or []) if _pendente(i)]
+    if tier.strip(): itens = [i for i in itens if i.get("tier") == tier.strip()]
+    if dominio.strip(): itens = [i for i in itens if dominio.strip().lower() in str(i.get("dominio", "")).lower()]
+    if not itens: return f"fila vazia para esse filtro · pendentes por tier: {resumo}"
+    itens.sort(key=lambda i: (-(i.get("pontuacao") or 0), str(i.get("simbolo"))))
+    L = [f"{len(itens)} pendente(s) no filtro (mostrando {min(limite, len(itens))}) · pendentes por tier: {resumo}"]
+    for i in itens[:limite]:
+        L.append(f"- `{i['simbolo']}` [{i.get('tier')}/{i.get('classe')}] {i.get('arquivo')}:{i.get('linha')} · hash {i.get('hash')}"
+                 f" · risco {i.get('risco')} · impacto {i.get('impacto')} · domínio {i.get('dominio')}")
+    return cortar("\n".join(L))
+
+@srv.tool()
+@guard
+def harness_cobertura(raiz: Optional[str] = None) -> str:
+    """Quanto do mapa afirma o quê, por procedência, e se o marco de suficiência foi atingido.
+    Buckets exaustivos e exclusivos: só `lido` é leitura de corpo; `herdado` afirma comportamento sem contexto;
+    `estrutural` afirma forma, não comportamento. Use antes de prometer varredura completa."""
+    h = H(raiz); plano, erro = _plano(h)
+    if erro: return erro
+    c = plano.get("cobertura_semantica") or {}
+    if not c: return "plano sem cobertura_semantica — gerado por pipeline antigo"
+    total = c.get("total") or 0
+    L = [f"total {total} · resolvido {c.get('resolvido')} ({c.get('percentual_resolvido')}%) · lido {c.get('percentual_lido')}%"]
+    for nome, qtd in (c.get("buckets") or {}).items():
+        L.append(f"- {nome}: {qtd} ({100 * qtd // total if total else 0}%)")
+    s = c.get("suficiencia") or {}
+    if s:
+        L.append(f"marco de suficiência: {'ATINGIDO' if s.get('atingido') else 'não atingido'}"
+                 f" — {s.get('resolvidas')}/{s.get('total')} ({s.get('percentual')}%) · pendentes {s.get('pendentes')}")
+        L.append(f"critério: {s.get('criterio')}")
+    for tier, d in (c.get("por_tier") or {}).items():
+        L.append(f"- {tier}: {d.get('resolvido')}/{d.get('total')} resolvidos ({d.get('percentual_resolvido')}%) · pendente {d.get('pendente')}")
+    return cortar("\n".join(L))
+
+@srv.tool()
+@guard
+def harness_taxonomia(raiz: Optional[str] = None) -> str:
+    """Valores válidos dos eixos de classificação, lidos do plano vigente: classe, tier, nível e confiança.
+    Use antes de emitir evento de mapeamento: valor fora destas listas faz o planner rejeitar o envelope inteiro."""
+    h = H(raiz); plano, erro = _plano(h)
+    if erro: return erro
+    t = plano.get("taxonomia") or {}
+    if not t: return "plano sem taxonomia — gerado por pipeline antigo"
+    L = [f"taxonomia `{t.get('id')}` (do plano vigente; não copie estas listas para prompt, consulte aqui)"]
+    for campo, rotulo in (("classes", "classe"), ("tiers", "tier"), ("niveis", "risco/ambiguidade/impacto"), ("confiancas", "confianca")):
+        if t.get(campo): L.append(f"- {rotulo}: {', '.join(t[campo])}")
+    return cortar("\n".join(L))
+
+_PLANNERS: dict = {}
+
+
+def _planner(pasta: Path):
+    """O `planejar_mapeamento.py` que vive NESTA `.harness/`, carregado por caminho.
+
+    Por caminho, e não por `import planejar_mapeamento`, por duas razões. A
+    primeira é robustez: o import por nome depende de `sys.path` conter a pasta
+    do script, o que vale quando o servidor sobe como `python .harness/...` e
+    deixa de valer sob qualquer outro loader. A segunda é a que importa mais —
+    com `raiz` apontando para outro repositório, o import por nome renderizaria
+    o handoff DELE com o planner DAQUI, que é precisamente o skew de schema que
+    a cópia por repositório existe para impedir. Cada handoff é renderizado pelo
+    planner da mesma geração que o publicou.
+
+    Carregamento tardio e com cache: são centenas de KB que só interessam
+    durante `/mapear`, então quem só pergunta sobre o mapa não paga o parse."""
+    import importlib.util
+    alvo = pasta / "planejar_mapeamento.py"
+    if not alvo.exists():
+        raise ValueError(f"{alvo} não existe — o pipeline não foi instalado neste repo")
+    chave = str(alvo)
+    guardado = _PLANNERS.get(chave)
+    assinatura = alvo.stat().st_mtime_ns
+    if guardado and guardado[0] == assinatura:
+        return guardado[1]
+    spec = importlib.util.spec_from_file_location(f"_planner_{abs(hash(chave))}", alvo)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    _PLANNERS[chave] = (assinatura, modulo)
+    return modulo
+
+
+def _render_campanha(raiz: Optional[str]):
+    """Handoff da onda corrente, pelas funções do próprio planner.
+
+    Reusar `render_*` em vez de reimplementar não é economia de linha: o recorte
+    é contrato — provenance verbatim, cabeçalho exato do envelope, domínio dos
+    eixos. Duas implementações divergem, e divergir aqui derruba envelope."""
+    pasta = H(raiz)
+    pm = _planner(pasta)
+    cabecalho, unidades = pm.carregar_handoff_campanha(pasta)
+    return pm, pasta, cabecalho, unidades
+
+@srv.tool()
+@guard
+def harness_onda(raiz: Optional[str] = None) -> str:
+    """Resumo da onda corrente de /mapear: tier, modelo, paralelismo, partições com custo e envelope, orçamentos e checkpoint.
+    É a primeira chamada de cada onda e substitui abrir `campanha-atual.jsonl`, cuja leitura é negada — a linha 1 embute
+    os ids de unidade de cada partição e o índice de linhas, então nunca foi cabeçalho enxuto. Depois use harness_particao."""
+    pm, _pasta, cabecalho, _unidades = _render_campanha(raiz)
+    return pm.render_cabecalho_onda(cabecalho)
+
+@srv.tool()
+@guard
+def harness_particao(indice: int, raiz: Optional[str] = None) -> str:
+    """O recorte de UMA partição, pronto para colar no prompt do analista: unidades, símbolos com hash, arquivo:linha,
+    piso técnico, domínio dos eixos, orçamentos, caminho do envelope e o cabeçalho exato que ele deve gravar.
+    Índices vêm de harness_onda e começam em 1. Cole a saída sem reescrever: o planner compara provenance por igualdade exata."""
+    pm, pasta, cabecalho, unidades = _render_campanha(raiz)
+    # Sem `cortar`: truncar aqui removeria símbolos do fim da partição em
+    # silêncio, e o analista devolveria um envelope incompleto que o planner
+    # aceita — os símbolos cortados ficariam para sempre como lidos-e-ausentes.
+    # Partição grande é cara de transportar; partição truncada é dado errado.
+    return pm.render_prompt_particao(cabecalho, unidades, indice, pasta)
+
+@srv.tool()
+@guard
+def harness_validar_envelope(envelope: str, raiz: Optional[str] = None) -> str:
+    """Valida o envelope de uma partição de /mapear SEM aplicar e SEM escrever: lista TODOS os erros de uma vez, com a
+    linha de cada um, e as normalizações que o planner fará sozinho (sinônimo, acento, campo constante). É a mesma
+    validação do `--aplicar-eventos`. O analista chama antes de entregar, corrige todas as linhas listadas e chama de
+    novo até `0 erro(s)`. `envelope` é o caminho publicado no recorte (.harness/eventos-...jsonl)."""
+    base = raiz_de(raiz)
+    pasta = base / ".harness"
+    caminho = Path(envelope).expanduser()
+    caminho = (caminho if caminho.is_absolute() else base / caminho).resolve()
+    if caminho.parent != pasta.resolve() or not caminho.name.startswith("eventos-"):
+        return f"recusado: {caminho} não é um envelope de partição em {pasta} (eventos-*.jsonl)"
+    if not caminho.exists():
+        return f"envelope ainda não existe: {caminho}"
+    pm = _planner(pasta)
+    resumo = pm.aplicar_eventos_transacional(pasta, caminho, base, somente_validar=True)
+    return cortar(pm.render_resultado_envelope(resumo, somente_validar=True), 20000)
+
+
+# ---------------------------------------------------------------- gravação estruturada de eventos
+# Os valores permitidos vão no SCHEMA da ferramenta: o modelo vê as opções ao
+# montar a chamada, e valor fora delas é recusado antes de chegar aqui. Isto
+# duplica as tuplas CLASSES/NIVEIS/CONFIANCAS/TIERS do planner de propósito —
+# o schema precisa existir quando o servidor sobe, antes de saber qual repo —,
+# e testar_envelope.py falha se as duas listas divergirem.
+from typing import List, Literal
+from pydantic import BaseModel, Field
+
+NivelMapa = Literal["alto", "medio", "baixo"]
+
+
+class EventoMapa(BaseModel):
+    """Um evento de classificação, só com o que o analista julga ou copia do recorte."""
+    unidade_id: str = Field(description="copiado do recorte, caractere por caractere")
+    simbolo: str = Field(description="copiado do recorte, caractere por caractere")
+    hash: str = Field(description="copiado do recorte, caractere por caractere")
+    classe: Literal["regra", "orquestracao", "integracao", "transformacao", "estado",
+                    "estrutura", "auxiliar", "ruido", "desconhecido"]
+    risco: NivelMapa
+    ambiguidade: NivelMapa
+    impacto: NivelMapa
+    confianca: Literal["deterministico", "lido", "humano"]
+    tier: Literal["forte", "medio", "economico", "deterministico"]
+    evidencias: List[str] = Field(min_length=1, max_length=5,
+                                  description="3 a 5 itens; revisado=true exige ao menos um arquivo:linha (ex.: Pedido.cs:42)")
+    resumo: str = Field(max_length=240, description="português do Brasil; responsabilidade local do símbolo")
+    revisado: bool = Field(description="true só para corpo lido e concluído")
+    escalonado_por_modelo: Optional[str] = Field(default=None, description="só no excepcional: claude-sonnet-5")
+    motivo_escalonamento: Optional[str] = Field(default=None, description="só no excepcional, copiado do recorte")
+
+
+def _gravar_atomico(caminho: Path, conteudo: str) -> None:
+    temporario = caminho.with_name(f".{caminho.name}.{os.getpid()}.tmp")
+    temporario.write_text(conteudo, encoding="utf-8", newline="\n")
+    os.replace(temporario, caminho)
+
+
+@srv.tool()
+@guard
+def harness_gravar_eventos(envelope: str, agente: str, modelo: str, eventos: List[EventoMapa],
+                           raiz: Optional[str] = None) -> str:
+    """Grava eventos de /mapear no envelope da partição, validando CADA um na hora (mesma validação do --aplicar-eventos).
+    Só entram os válidos; os recusados voltam com o motivo, para você corrigir e mandar de novo só eles. Use em vez de
+    escrever o JSONL à mão: não existe JSON quebrado, campo com nome errado nem valor fora do domínio.
+    `envelope` é o caminho publicado no recorte; `agente`/`modelo` são os seus (vão para o cabeçalho, criado na primeira
+    chamada). Mande em lotes de até ~25 eventos. Esta é a ÚNICA ferramenta do servidor que escreve, e só em
+    .harness/eventos-*.jsonl."""
+    base = raiz_de(raiz)
+    pasta = (base / ".harness").resolve()
+    caminho = Path(envelope).expanduser()
+    caminho = (caminho if caminho.is_absolute() else base / caminho).resolve()
+    if caminho.parent != pasta or not caminho.name.startswith("eventos-") or caminho.suffix != ".jsonl":
+        return f"recusado: {caminho} não é um envelope de partição em {pasta} (eventos-*.jsonl)"
+    pm = _planner(pasta)
+    campanha, _ = pm.carregar_handoff_campanha(pasta)
+    cabecalho_esperado = {
+        "schema_version": pm.SCHEMA,
+        "geracao_catalogo": (campanha.get("geracao_catalogo") or {}).get("id"),
+        "campanha_id": campanha.get("campanha_id"),
+        "agente": agente, "modelo": modelo,
+    }
+    vistos: set = set()
+    if caminho.exists():
+        cabecalho, linha_cabecalho, entradas = pm.ler_envelope_linhas(caminho)
+        for chave in ("geracao_catalogo", "campanha_id"):
+            if cabecalho.get(chave) != cabecalho_esperado[chave]:
+                return (f"recusado: o envelope existente é de outra {chave} ({cabecalho.get(chave)!r}; a campanha atual é "
+                        f"{cabecalho_esperado[chave]!r}). Não misture: devolva `replanejar` ao orquestrador.")
+        conteudo = "\n".join([linha_cabecalho] + [e["texto"] for e in entradas]) + "\n"
+        for e in entradas:
+            if isinstance(e["objeto"], dict):
+                vistos.add((e["objeto"].get("simbolo"), e["objeto"].get("hash")))
+    else:
+        cabecalho = pm.validar_cabecalho_envelope(cabecalho_esperado)
+        conteudo = json.dumps(cabecalho, ensure_ascii=False, separators=(",", ":")) + "\n"
+    ctx = pm._contexto_aplicacao(pasta, base, cabecalho)
+    dominio = pm.carregar_dominio(pasta)
+    aceitos, recusados, avisos = [], [], []
+    for indice, modelo_evento in enumerate(eventos, 1):
+        bruto = modelo_evento.model_dump(exclude_none=True) if hasattr(modelo_evento, "model_dump") else dict(modelo_evento)
+        try:
+            # Rótulo "lote": a mensagem sai "lote linha 3: ...", o item 3 desta chamada.
+            evento, avisos_evento = pm._validar_evento_envelope(bruto, indice, ctx, cabecalho, dominio, "lote")
+            chave = (evento["simbolo"], evento["hash"])
+            if chave in vistos:
+                raise pm.ErroPlanejamento(f"lote linha {indice}: {chave[0]}@{chave[1]} já está no envelope")
+            vistos.add(chave)
+        except pm.ErroPlanejamento as exc:
+            recusados.append(str(exc))
+            continue
+        avisos.extend(f"lote linha {indice}: {a}" for a in avisos_evento)
+        # O que o cabeçalho já diz não se repete por evento.
+        aceitos.append({k: v for k, v in evento.items() if k not in ("campanha_id", "geracao_catalogo")})
+    if aceitos:
+        conteudo += "".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n" for e in aceitos)
+        _gravar_atomico(caminho, conteudo)
+    L = [f"gravados: {len(aceitos)} · recusados: {len(recusados)} · envelope {caminho.name}"]
+    return _render_gravacao(L, recusados, avisos)
+
+
+def _render_gravacao(L: list, recusados: list, avisos: list) -> str:
+    if recusados:
+        L.append("recusados — corrija e mande de novo SÓ estes:")
+        L.extend(f"  - {r}" for r in recusados)
+    if avisos:
+        L.append("normalizações (já aplicadas):")
+        L.extend(f"  - {a}" for a in avisos[:30])
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- curadoria de fluxo
+def _curadoria(raiz: Optional[str]):
+    """O `curar_fluxo.py` DESTE repo, carregado por caminho, como o planner."""
+    import importlib.util
+    base = raiz_de(raiz)
+    alvo = base / ".harness" / "curar_fluxo.py"
+    if not alvo.exists():
+        raise ValueError(f"{alvo} não existe — reinstale o harness neste repo")
+    spec = importlib.util.spec_from_file_location(f"_curar_{abs(hash(str(alvo)))}", alvo)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    return modulo, base / ".harness"
+
+
+@srv.tool()
+@guard
+def harness_curar_aresta(de: str, para: str, tipo: str, evidencia: str, autor: str, raiz: Optional[str] = None) -> str:
+    """Fecha uma lacuna de fluxo que você ACHOU e PROVOU lendo o código: liga `de` → `para` (ids exatos do catálogo).
+    `tipo`: chama | trata-casada | injeta | http-casada | publica-em | consome-de. `evidencia` cita arquivo:linha.
+    `autor`: 'agente:<quem>' (lacuna mecânica, evidência inequívoca) ou 'humano:<nome>' (resposta a uma pergunta).
+    Dúvida de intenção (dois destinos possíveis, reflexão sem prova) NÃO se cura aqui: pergunte ao humano antes.
+    Vale na hora para harness_fluxo/harness_impacto; se o código de uma ponta mudar, a ligação volta como suspeita."""
+    cf, pasta = _curadoria(raiz)
+    try:
+        item = cf.curar(pasta, de, para, tipo, evidencia, autor)
+    except cf.Recusa as exc:
+        return f"recusado: {exc}"
+    return f"ligação curada: {item['de']} --{item['tipo']}--> {item['para']} · já vale para harness_fluxo e harness_impacto"
+
+
+@srv.tool()
+@guard
+def harness_sugerir_padroes(raiz: Optional[str] = None) -> str:
+    """Lacuna que se REPETE: mensagens despachadas sem handler ligado cujos handlers herdam da mesma base genérica.
+    Cada candidato é um padrão que corrigiria todas de uma vez. Só leitura. Aprovar é decisão HUMANA:
+    mostre os candidatos, pergunte, e só depois do sim explícito chame harness_aprovar_padrao."""
+    cf, pasta = _curadoria(raiz)
+    candidatos = cf.sugerir_padroes(pasta)
+    if not candidatos:
+        return "nenhum padrão candidato: não há lacuna de handler que se repita"
+    return "\n".join(f"- base {c['base']} · argumento {c['trata_argumento']} · {c['handlers']} handler(s) · ex.: "
+                     f"{', '.join(c['exemplos'])}" for c in candidatos)
+
+
+@srv.tool()
+@guard
+def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, raiz: Optional[str] = None) -> str:
+    """Grava um padrão de fluxo ('classes que herdam de <base> tratam o argumento genérico N') — muda TODOS os fluxos.
+    Só chame depois de o humano responder SIM explicitamente; `aprovado_por` é o nome dele, nunca um agente.
+    Vale a partir da próxima extração (`python .harness/extrair.py`)."""
+    cf, pasta = _curadoria(raiz)
+    try:
+        p = cf.aprovar_padrao(pasta, base, int(trata_argumento), aprovado_por)
+    except cf.Recusa as exc:
+        return f"recusado: {exc}"
+    return f"padrão gravado: base {p['base']} trata o argumento {p['trata_argumento']} · rode a extração para aplicar"
+
+@srv.tool()
+@guard
+def harness_fluxo(porta: str, raiz: Optional[str] = None, profundidade: int = 4) -> str:
+    """Fluxo forward de uma porta de entrada ('POST /api/x', só a rota, ou o símbolo): o roteiro de leitura com arquivo:linha de cada passo,
+    mais o bloco curado de fluxos-e2e.md (com confianca: gerado|lido|humano, hipoteses, fora-do-mapa) se existir. Use para 'como funciona X'."""
+    r = raiz_de(raiz); h = r / ".harness"
+    gerado = rodar(r, "extrair.py", "--fluxo", porta, "--profundidade", str(profundidade))
+    cur = [(hdr, corpo) for k, (hdr, corpo) in blocos(txt(h / "fluxos-e2e.md")).items()
+           if porta.lower() in hdr.lower() or porta.lower() in k.lower() or re.sub(r"^\w+\s+", "", porta).strip("/").lower() in hdr.lower()]
+    out = "## roteiro (gerado agora)\n" + gerado.strip()
+    if cur: out += "\n\n## fluxos-e2e.md (curado)\n" + "\n\n".join(f"## {hdr}\n{corpo}" for hdr, corpo in cur[:2])
+    else: out += "\n\n(sem bloco curado em fluxos-e2e.md para esta porta — confiança é a do roteiro gerado)"
+    return cortar(out)
+
+@srv.tool()
+@guard
+def harness_impacto(simbolo: str, raiz: Optional[str] = None, profundidade: int = 2) -> str:
+    """Quem depende de um símbolo, por peso (1.0 contrato casado, 0.9 injeção/herança, 0.4 nome de método, 0.3 http não casado), profundidade limitada.
+    Leia como 'o que EU SEI que quebra'; termina declarando o que o grafo não vê. Use antes de mudar assinatura, rota, tópico ou transversal.
+    A saída vem separada por salto: o salto 1 é o contexto para editar; o salto 2+ dimensiona risco e não deve ser aberto como contexto
+    (no RepoGraph, 2 saltos colados como contexto pioraram o resultado). Para montar contexto de edição, profundidade=1 basta."""
+    r = raiz_de(raiz)
+    return cortar(rodar(r, "extrair.py", "--impacto", simbolo, "--profundidade", str(profundidade)))
+
+@srv.tool()
+@guard
+def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnologia: str = "") -> str:
+    """'Como se cria um X aqui?': devolve a receita de arquitetura.md para um papel (endpoint, handler-comando, handler-query, consumer, job,
+    repositorio, cliente-http, servico, angular-service, angular-component) ou uma intenção (criar, consultar, mensagem, background, persistir, externo, tela).
+    Inclui exemplar real (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/registro, checklist, variantes por tecnologia e a decisão humana (canônico/preferida) se houver."""
+    r = raiz_de(raiz); h = r / ".harness"; arq = txt(h / "arquitetura.md")
+    if not arq: return "arquitetura.md ausente — rode `python .harness/arquitetura.py`"
+    mapa_int = {"criar": "handler-comando", "alterar": "handler-comando", "remover": "handler-comando", "consultar": "handler-query", "listar": "handler-query",
+                "mensagem": "consumer", "fila": "consumer", "topico": "consumer", "tópico": "consumer", "background": "job", "agendado": "job",
+                "persistir": "repositorio", "banco": "repositorio", "externo": "cliente-http", "terceiro": "cliente-http", "tela": "angular-component", "front": "angular-service"}
+    chave = papel_ou_intencao.strip().lower()
+    papel = mapa_int.get(chave, chave)
+    sec5 = arq.split("## 5.")[1].split("\n## 6.")[0] if "## 5." in arq else ""
+    partes = re.split(r"^### ", sec5, flags=re.M)
+    bloco = next((p for p in partes if p.lower().startswith(papel)), None)
+    dec = js(h / "decisoes-arquitetura.json") or {}
+    extra = []
+    can = (dec.get("canonicos") or {}).get(papel)
+    if can: extra.append(f"canônico (decisão humana): `{can['id']}` fixado em {can.get('quando')} por {can.get('quem', '?')}")
+    pref = (dec.get("respostas") or {}).get(f"tec-{papel}")
+    if pref: extra.append(f"tecnologia preferida (decisão humana): {pref['valor']} ({pref.get('quando')})")
+    if not bloco:
+        sec6 = arq.split("## 6.")[1].split("\n## 7.")[0] if "## 6." in arq else ""
+        return cortar(f"sem receita para '{papel}' neste repo. Papéis disponíveis: " + ", ".join(p.split(" ")[0] for p in partes[1:]) +
+                      "\n\nSeção 6 (intenção → receita):\n" + sec6.strip() + "\n\nPapel sem receita: pergunte ao time / veja outros repos (topologia); não invente o padrão.")
+    if tecnologia:
+        extra.append(f"(filtro tecnologia={tecnologia}: veja a linha '**{tecnologia}**' dentro da receita; se não existir, o repo não usa essa tecnologia neste papel — introduzir exige confirmação humana)")
+    return cortar("### " + bloco.strip() + ("\n\n" + "\n".join(extra) if extra else ""))
+
+@srv.tool()
+@guard
+def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7") -> str:
+    """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas.
+    Padrão 0,1,3,4,7 (~30 linhas). Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
+    r = raiz_de(raiz); arq = txt(r / ".harness" / "arquitetura.md")
+    if not arq: return "arquitetura.md ausente — rode `python .harness/arquitetura.py`"
+    quer = {s.strip() for s in secoes.split(",")}
+    out = []
+    for m in re.finditer(r"^## (\d+)\.(.*?)(?=^## |\Z)", arq, flags=re.M | re.S):
+        if m.group(1) in quer: out.append(("## " + m.group(1) + "." + m.group(2)).strip())
+    if "dec" in quer or "8" in quer:
+        m = re.search(r"^## Decisões humanas.*?(?=^## |\Z)", arq, flags=re.M | re.S)
+        if m: out.append(m.group(0).strip())
+    return cortar("\n\n".join(out) or "seções não encontradas")
+
+@srv.tool()
+@guard
+def harness_saude(simbolo: str = "", raiz: Optional[str] = None, top: int = 10) -> str:
+    """Tags de risco de saude.json: por símbolo (porta ou método) ou o top N de portas por score, mais hosts externos que mais falham.
+    alto = teste antes + /impacto obrigatório; host alto = timeout/retry/fallback no plano. Se saude.json não existe, diz como gerar."""
+    r = raiz_de(raiz); h = r / ".harness"; s = js(h / "saude.json")
+    if not s: return "saude.json ausente — rode `python .harness/extrair.py --saude --dias 90` (git; sem modelo)"
+    if simbolo:
+        for grupo in ("portas", "simbolos", "hosts"):
+            for k, v in (s.get(grupo) or {}).items():
+                if k == simbolo or k.endswith("." + simbolo) or simbolo in k: return f"{grupo} `{k}`: {json.dumps(v, ensure_ascii=False)}"
+        return f"`{simbolo}` sem dado de saúde (baixo ou não coberto) · janela {s.get('janela_dias')}d · gerado {s.get('quando')}"
+    portas = sorted((s.get("portas") or {}).items(), key=lambda x: -x[1].get("score", 0))[:top]
+    hosts = sorted((s.get("hosts") or {}).items(), key=lambda x: -x[1].get("erros_saida", 0))[:top]
+    L = [f"janela {s.get('janela_dias')} dias · gerado {s.get('quando')}", "portas por risco:"]
+    L += [f"- `{k}` {v.get('saude')} score {v.get('score')} · bugfixes {v.get('bugfixes', v.get('correcoes'))} · erros prod {v.get('erros_prod')}" for k, v in portas]
+    if hosts: L += ["hosts externos:"] + [f"- `{k}` {v.get('saude')} · erros de saída {v.get('erros_saida')} · clientes {', '.join(v.get('clientes', []))}" for k, v in hosts]
+    return cortar("\n".join(L))
+
+@srv.tool()
+@guard
+def harness_pendentes(raiz: Optional[str] = None, secao: str = "") -> str:
+    """Cobertura e o que falta (pendentes.md): só o cabeçalho de cobertura e a contagem por seção; passe `secao` (ex.: 'Regras suspeitas', 'Sem anotação', 'Transversais') para listar uma."""
+    r = raiz_de(raiz); p = txt(r / ".harness" / "pendentes.md")
+    if not p: return "pendentes.md ausente — rode extrair.py"
+    b = blocos(p); L = [p.split("\n## ")[0].strip()]
+    for k, (hdr, corpo) in b.items():
+        n = sum(1 for l in corpo.splitlines() if l.startswith("- ") and not l.startswith("- nenhum"))
+        L.append(f"- {hdr.split(' (')[0]}: {n}")
+        if secao and secao.lower() in hdr.lower(): L.append(corpo[:3000])
+    return cortar("\n".join(L))
+
+@srv.tool()
+@guard
+def harness_transversais(raiz: Optional[str] = None) -> str:
+    """transversais.md: middleware, filtros, behaviors, handlers de exceção, jobs, hubs — com registro, escopo, ordem e anotação. Anotar uma vez; nunca abrir ao trabalhar em quem os atravessa."""
+    r = raiz_de(raiz); return cortar(txt(r / ".harness" / "transversais.md") or "transversais.md ausente — rode extrair.py")
+
+@srv.tool()
+@guard
+def harness_topologia(chave: str = "", raiz: Optional[str] = None) -> str:
+    """Quem fala com quem entre os repositórios (topologia-repos.md do --federar). Passe um tópico/fila ou rota para achar o OUTRO lado; vazio devolve o resumo."""
+    r = raiz_de(raiz); t = txt(r / ".harness" / "topologia-repos.md")
+    if not t: return "topologia-repos.md ausente neste repo — rode `python .harness/extrair.py --federar <repo1> <repo2> ...`"
+    if not chave: return cortar(t[:4000])
+    linhas = [l for l in t.splitlines() if chave.lower() in l.lower()]
+    return cortar("\n".join(linhas) or f"`{chave}` não aparece na topologia: o outro lado está fora dos repos mapeados — pergunta para o time")
+
+def _repos_registrados() -> list:
+    """Caminhos de repos com harness nesta máquina (repos.txt), sem duplicar."""
+    vistos, saida = set(), []
+    for linha in txt(REGISTRO).splitlines():
+        alvo = linha.strip()
+        if not alvo or alvo in vistos:
+            continue
+        vistos.add(alvo)
+        caminho = Path(alvo).expanduser()
+        if (caminho / ".harness" / "catalogo.json").exists():
+            saida.append(caminho)
+    return saida
+
+
+def _geracao_de(repo: Path) -> str:
+    cat = js(repo / ".harness" / "catalogo.json") or {}
+    return str((cat.get("geracao") or {}).get("id", "?"))[:12]
+
+
+def _frescura_federacao(local: Path, remotos: list) -> list:
+    """A topologia é um par (JSON+MD) congelado no momento do --federar. Se qualquer
+    catálogo envolvido é mais novo que ela, a relação entre repos não pode ser afirmada."""
+    topo = local / ".harness" / "topologia-repos.md"
+    if not topo.exists():
+        return ["topologia ausente"]
+    quando = topo.stat().st_mtime
+    velhos = [r.name for r in [local] + remotos
+              if (r / ".harness" / "catalogo.json").exists()
+              and (r / ".harness" / "catalogo.json").stat().st_mtime > quando]
+    return velhos
+
+
+@srv.tool()
+@guard
+def harness_impacto_federado(chave: str, simbolo: str = "", profundidade: int = 2, raiz: Optional[str] = None) -> str:
+    """Travessia entre repositórios numa chamada: dado um tópico, fila ou rota (`chave`), diz quem está do outro lado
+    E calcula o impacto lá, em vez de obrigar a encadear harness_topologia → harness_usar → harness_impacto trocando a raiz da sessão.
+    Passe `simbolo` para calcular o impacto também no repo local. O cabeçalho declara a geração de cada repo e avisa quando o par
+    topológico está velho — nesse caso nenhuma relação entre repos deve ser afirmada até refederar."""
+    local = raiz_de(raiz)
+    t = txt(local / ".harness" / "topologia-repos.md")
+    if not t:
+        return "topologia-repos.md ausente neste repo — rode `python .harness/extrair.py --federar <repo1> <repo2> ...`"
+    linhas = [l for l in t.splitlines() if chave.lower() in l.lower()]
+    if not linhas:
+        return (f"`{chave}` não aparece na topologia: o outro lado está fora dos repos mapeados — pergunta para o time. "
+                "O mapa afirma presença, nunca ausência.")
+    remotos = [r for r in _repos_registrados()
+               if r.resolve() != local.resolve() and any(r.name.lower() in l.lower() for l in linhas)]
+    velhos = _frescura_federacao(local, remotos)
+    cab = [f"chave `{chave}` · local {local.name} (geração {_geracao_de(local)})"]
+    cab += [f"outro lado: {r.name} (geração {_geracao_de(r)})" for r in remotos]
+    if velhos:
+        cab.append("PAR TOPOLÓGICO VELHO — catálogo mais novo que a topologia em: " + ", ".join(velhos)
+                   + ". Não afirme relação entre repos até rodar --federar de novo.")
+    if not remotos:
+        cab.append("nenhum repo registrado casa com as linhas abaixo — veja harness_repos e registre o outro lado")
+    partes = ["\n".join(cab), "## topologia\n" + "\n".join(linhas[:40])]
+    if simbolo:
+        partes.append(f"## impacto local ({local.name})\n"
+                      + rodar(local, "extrair.py", "--impacto", simbolo, "--profundidade", str(profundidade)).strip())
+        for r in remotos:
+            partes.append(f"## impacto em {r.name}\n"
+                          + rodar(r, "extrair.py", "--impacto", simbolo, "--profundidade", str(profundidade)).strip())
+    else:
+        partes.append("(sem `simbolo`: só a topologia. Passe o símbolo para calcular o impacto dos dois lados.)")
+    return cortar("\n\n".join(partes))
+
+
+@srv.tool()
+@guard
+def harness_regras(termo: str, raiz: Optional[str] = None) -> str:
+    """Regras de negócio (regras.md) cujo símbolo ou texto casa com o termo — validação, cálculo, decisão, invariante, com a condição literal. `[inferido]` = hipótese, não confirmada."""
+    r = raiz_de(raiz); b = blocos(txt(r / ".harness" / "regras.md"))
+    ts = expandir(r / ".harness", re.split(r"[,\s]+", termo))
+    hits = [(k, corpo) for k, (hdr, corpo) in b.items() if any(t in (k + corpo).lower() for t in ts)]
+    if not hits: return f"nenhuma regra mapeada para {ts} — pode ser encanamento, ou regra ainda não mapeada (/mapear). Não é ausência de regra no código."
+    return cortar("\n\n".join(f"## {k}\n{corpo[:1200]}" for k, corpo in hits[:8]))
+
+@srv.tool()
+@guard
+def harness_trabalhos(slug: str = "", raiz: Optional[str] = None) -> str:
+    """Tarefas do harness (trabalhos/*.md): lista com veredito, ou o conteúdo de uma (bastão entre sessões). Passe o slug para ler."""
+    r = raiz_de(raiz); d = r / ".harness" / "trabalhos"
+    if slug:
+        p = d / (slug if slug.endswith(".md") else slug + ".md"); return cortar(txt(p) or f"{p.name} não existe")
+    out = []
+    for p in sorted(d.glob("*.md")):
+        if p.name == "README.md": continue
+        t = txt(p); v = re.search(r"^veredito:\s*(.*)$", t, re.M)
+        out.append(f"- {p.stem} · veredito: {v.group(1).strip() if v else '?'}")
+    return "\n".join(out) or "nenhum trabalho"
+
+@srv.tool()
+@guard
+def harness_vocabulario(termo: str = "", raiz: Optional[str] = None) -> str:
+    """Expande um termo de negócio pelos sinônimos do vocabulário (ou lista os eixos). Use antes de buscar por texto no código."""
+    r = raiz_de(raiz); h = r / ".harness"
+    if termo: return f"{termo} → {expandir(h, [termo])}"
+    return cortar(txt(h / "vocabulario.md")[:3000] or "vocabulario.md ausente")
+
+if __name__ == "__main__":
+    srv.run(transport="stdio")

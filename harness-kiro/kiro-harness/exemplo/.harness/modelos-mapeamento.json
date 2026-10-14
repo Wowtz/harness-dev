@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "taxonomia": "mapeamento-semantico-v2",
+  "ordem": [
+    "forte",
+    "medio",
+    "economico",
+    "deterministico"
+  ],
+  "tiers": {
+    "forte": {
+      "modelo": "claude-opus-5",
+      "lote": 5,
+      "finalidade": "regras, alto impacto, alta ambiguidade e ancoras capazes de reclassificar o restante"
+    },
+    "medio": {
+      "modelo": "claude-sonnet-5",
+      "lote": 10,
+      "finalidade": "orquestracao, integracoes, contratos executaveis e transformacoes"
+    },
+    "economico": {
+      "modelo": "claude-haiku-4.5",
+      "lote": 20,
+      "finalidade": "auxiliares, ruido preservado e leitura sem sinais de alto risco"
+    },
+    "deterministico": {
+      "modelo": null,
+      "lote": 0,
+      "finalidade": "estruturas e casos triviais comprovados pelo catalogo tecnico"
+    }
+  }
+}

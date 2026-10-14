@@ -1,0 +1,35 @@
+{
+ "schema_version": 2,
+ "quando": "2026-09-09 05:28Z",
+ "geracao": {
+  "anterior": {
+   "id": null,
+   "head": null
+  },
+  "atual": {
+   "id": "142d462de9b7237a7c9cb6b0153a62747b1a3180a38599b7e60c251acb1d1339",
+   "head": null
+  },
+  "git_disponivel": false
+ },
+ "arquivos": {
+  "origem": "catalogo",
+  "tocados": [],
+  "novos": [],
+  "sumidos": [],
+  "corpo_alterado": [],
+  "renames_provaveis": []
+ },
+ "simbolos": {
+  "tocados": [],
+  "novos": [],
+  "sumidos": [],
+  "corpo_alterado": [],
+  "renames_provaveis": []
+ },
+ "documentacao": {
+  "anotacoes_orfas": [],
+  "anotacoes_suspeitas": []
+ },
+ "erros_extracao": []
+}

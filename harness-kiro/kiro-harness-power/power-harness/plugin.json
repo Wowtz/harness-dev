@@ -1,0 +1,16 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "harness-mapa",
+  "version": "1.0.0",
+  "description": "Mapa local do repositório (harness): busca de símbolos, fluxo por endpoint/consumer, impacto, receitas de arquitetura, saúde por bugfix e topologia entre repos — como ferramentas MCP, sem reler o código.",
+  "author": { "name": "Walter Grangeiro" },
+  "keywords": [
+    "harness", "mapa", "catalogo", "catálogo", "endpoint", "rota", "controller", "handler", "consumer", "consumidor",
+    "tópico", "topico", "fila", "mensageria", "job", "worker", "repositório", "repositorio", "serviço", "servico",
+    "fluxo", "como funciona", "onde fica", "quem chama", "impacto", "o que quebra", "reuso", "receita", "exemplar",
+    "arquitetura", "padrão", "pattern", "convenção", "saúde", "saude", "bug", "bugfix", "hotspot", "transversal",
+    "middleware", "pipeline", "MediatR", "MassTransit", "Kafka", "regra de negócio", "regra", "pendentes", "topologia",
+    "reusar", "implementar", "explicar", "mapear"
+  ],
+  "license": "Proprietary"
+}

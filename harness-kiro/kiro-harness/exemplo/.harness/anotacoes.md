@@ -1,0 +1,2 @@
+- `Laqus.Api.Handlers.CriarOrdemHandler` — valida quantidade e insere a ordem [termos: dominio:ordem, acao:criar] (alta)
+- `Laqus.Api.Repositorios.OrdemRepositorio.Buscar__sig_99e7e2d32b68` — busca uma ordem pelo identificador [termos: dominio:ordem, acao:consultar] (lido)

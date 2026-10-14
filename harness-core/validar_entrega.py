@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Build, testes e cobertura numa cascata só, com saída enxuta — para o /implementar.
+
+O laço caro era granular: compilar depois de cada fatia, ler o console inteiro
+do `dotnet`/`ng`, corrigir um erro, compilar de novo. Aqui é uma rodada:
+
+  build ──falhou──► relatório com TODOS os erros de compilação e para
+    │ ok
+  testes ──falhou──► relatório com TODOS os testes que falharam e para
+    │ ok
+  cobertura ──abaixo──► só os arquivos AUTORIZADOS do trabalho abaixo da meta
+
+Cada erro sai como `arquivo:linha` seguido do trecho de código em volta, para o
+agente corrigir sem reabrir o arquivo inteiro. O console bruto nunca é impresso
+quando o formato é reconhecido; só quando não é, e aí só a cauda.
+
+Rodadas: com `--trabalho`, conta quantas vezes a unidade já foi validada. Passou
+do teto (3 por padrão), recusa rodar e manda perguntar ao humano. `--nova-unidade`
+zera o contador — só no início de uma unidade nova, nunca para fugir do teto.
+
+Uso:
+  python .harness/validar_entrega.py --trabalho <slug> --unidade <arquivo ou símbolo> --nova-unidade
+  python .harness/validar_entrega.py --trabalho <slug> --unidade <mesma>
+  python .harness/validar_entrega.py --sem-cobertura            # só build + testes
+
+Pilhas reconhecidas: .NET (`dotnet build`/`dotnet test` com coverlet.collector),
+Jest e Nx/Jest. Comandos podem ser fixados em `.harness/validacao.json` (dono humano):
+  {"solucao": "src/App.sln", "projeto_nx": "portal", "tsconfig": "tsconfig.json",
+   "meta_cobertura": 90, "teto_rodadas": 3}
+
+Cascata: build → estrutura (SRP/clean code medidos pelo estrutura_codigo.py) → testes → cobertura.
+
+Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
+meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
+6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from pathlib import Path
+
+SAIDA_OK, SAIDA_BUILD, SAIDA_TESTE, SAIDA_COBERTURA, SAIDA_TETO, SAIDA_AMBIENTE, SAIDA_ESTRUTURA = 0, 1, 2, 3, 4, 5, 6
+MAX_ERROS = 30
+CONTEXTO = 3
+TIMEOUT = 1800
+# Arquivo de teste: pasta de teste, projeto .NET *.Tests/, *.spec.ts/*.test.ts ou *Tests.cs.
+# Comparado com o caminho já com barras normais.
+RE_TESTE = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|\.(spec|test)\.[jt]sx?$|Tests?\.cs$",
+                      re.IGNORECASE)
+
+
+class Ambiente(Exception):
+    """Não dá para validar: ferramenta ausente, configuração ambígua, formato desconhecido."""
+
+
+# ---------------------------------------------------------------- trabalho e configuração
+SECAO_ARQUIVOS = re.compile(
+    r"^[#\s>*-]*\**\s*Arquivos\s+autorizados\b.*?$(.*?)(?=^\s*#|^\s*-\s*\*\*|\Z)",
+    re.MULTILINE | re.DOTALL | re.IGNORECASE,
+)
+RE_CAMINHO = re.compile(r"`([^`\s]+\.[A-Za-z0-9]{1,8})`|(?:^|\s)((?:[\w.\-]+[\\/])+[\w.\-]+\.[A-Za-z0-9]{1,8})")
+
+
+def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
+    """Lista fechada do dossiê, a mesma seção que o portão de escrita usa."""
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    if not caminho.exists():
+        raise Ambiente(f"trabalho não encontrado: {caminho}")
+    texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+    achado = SECAO_ARQUIVOS.search(texto)
+    if not achado:
+        raise Ambiente(f"{caminho.name} não tem a seção 'Arquivos autorizados'")
+    vistos = []
+    for m in RE_CAMINHO.finditer(achado.group(1)):
+        valor = (m.group(1) or m.group(2)).strip()
+        if valor not in vistos:
+            vistos.append(valor)
+    return vistos
+
+
+def carregar_config(pasta: Path) -> dict:
+    caminho = pasta / "validacao.json"
+    if not caminho.exists():
+        return {}
+    try:
+        return json.loads(caminho.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise Ambiente(f"validacao.json inválido: {exc}")
+
+
+# ---------------------------------------------------------------- rodadas
+def registrar_rodada(pasta: Path, slug: str, unidade: str, nova: bool, teto: int) -> int:
+    arquivo = pasta / "trabalhos" / f"{slug}.rodadas.json"
+    estado = {}
+    if arquivo.exists():
+        try:
+            estado = json.loads(arquivo.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            estado = {}
+    atual = 0 if nova else int(estado.get(unidade, 0))
+    if atual >= teto:
+        return atual + 1
+    estado[unidade] = atual + 1
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    arquivo.write_text(json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return atual + 1
+
+
+# ---------------------------------------------------------------- execução
+def rodar(comando: list[str], cwd: Path) -> tuple[int, str]:
+    executavel = shutil.which(comando[0])
+    if not executavel:
+        raise Ambiente(f"comando não encontrado no PATH: {comando[0]}")
+    try:
+        r = subprocess.run([executavel, *comando[1:]], cwd=cwd, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=TIMEOUT,
+                           env={**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+                                "CI": "true", "FORCE_COLOR": "0", "NO_COLOR": "1"})
+    except subprocess.TimeoutExpired:
+        raise Ambiente(f"tempo esgotado ({TIMEOUT}s): {' '.join(comando)}")
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def cauda(texto: str, n: int = 25) -> str:
+    linhas = [l for l in texto.splitlines() if l.strip()]
+    return "\n".join(linhas[-n:])
+
+
+# ---------------------------------------------------------------- parsers
+RE_ERRO_MSBUILD = re.compile(
+    r"^\s*(?P<arq>[^\s(][^(]*?)\((?P<lin>\d+),(?P<col>\d+)(?:,\d+,\d+)?\):\s*error\s+(?P<cod>[A-Z]+\d+)\s*:\s*(?P<msg>.*?)(?:\s+\[[^\]]+\])?\s*$",
+    re.MULTILINE)
+RE_ERRO_TSC = re.compile(
+    r"^(?P<arq>[^\s(][^(]*?)\((?P<lin>\d+),(?P<col>\d+)\):\s*error\s+(?P<cod>TS\d+):\s*(?P<msg>.*)$", re.MULTILINE)
+RE_ERRO_TSC_PRETTY = re.compile(
+    r"^(?P<arq>[^\s:][^:]*?):(?P<lin>\d+):(?P<col>\d+)\s+-\s+error\s+(?P<cod>TS\d+):\s*(?P<msg>.*)$", re.MULTILINE)
+
+
+def erros_de_build(saida: str, base: Path) -> list[dict]:
+    erros, vistos = [], set()
+    for regex in (RE_ERRO_MSBUILD, RE_ERRO_TSC, RE_ERRO_TSC_PRETTY):
+        for m in regex.finditer(saida):
+            chave = (m["arq"].strip(), m["lin"], m["cod"], m["msg"].strip())
+            if chave in vistos:  # MSBuild repete o erro por alvo e no resumo
+                continue
+            vistos.add(chave)
+            erros.append({"arquivo": resolver(m["arq"].strip(), base), "linha": int(m["lin"]),
+                          "titulo": f"{m['cod']}: {m['msg'].strip()}"})
+    return erros
+
+
+RE_FRAME_DOTNET = re.compile(r"\bin (?P<arq>.+?):(?:line|linha) (?P<lin>\d+)")
+RE_FRAME_JS = re.compile(r"\((?P<arq>[^()]+?\.[jt]sx?):(?P<lin>\d+):\d+\)|at (?P<arq2>[^\s()]+?\.[jt]sx?):(?P<lin2>\d+):\d+")
+
+
+def falhas_trx(pasta_resultados: Path, base: Path) -> tuple[list[dict], int]:
+    falhas, total = [], 0
+    for trx in pasta_resultados.rglob("*.trx"):
+        raiz = ET.parse(trx).getroot()
+        ns = {"t": raiz.tag.split("}")[0].strip("{")} if raiz.tag.startswith("{") else {}
+        prefixo = "t:" if ns else ""
+        for resultado in raiz.iter(f"{{{ns['t']}}}UnitTestResult" if ns else "UnitTestResult"):
+            total += 1
+            if resultado.get("outcome") != "Failed":
+                continue
+            mensagem = resultado.find(f".//{prefixo}ErrorInfo/{prefixo}Message", ns)
+            pilha = resultado.find(f".//{prefixo}ErrorInfo/{prefixo}StackTrace", ns)
+            texto_pilha = pilha.text if pilha is not None and pilha.text else ""
+            frame = _frame_do_repo(((m["arq"], m["lin"]) for m in RE_FRAME_DOTNET.finditer(texto_pilha)), base)
+            falhas.append({
+                "titulo": f"{resultado.get('testName')}: {primeira_linha(mensagem.text if mensagem is not None else '')}",
+                **(frame or {}),
+            })
+    return falhas, total
+
+
+def falhas_jest(json_saida: Path, base: Path) -> tuple[list[dict], int]:
+    dados = json.loads(json_saida.read_text(encoding="utf-8"))
+    falhas = []
+    for suite in dados.get("testResults", []):
+        for caso in suite.get("assertionResults", []):
+            if caso.get("status") != "failed":
+                continue
+            mensagem = limpar_ansi("\n".join(caso.get("failureMessages") or []))
+            frame = _frame_do_repo(((m["arq"] or m["arq2"], m["lin"] or m["lin2"])
+                                    for m in RE_FRAME_JS.finditer(mensagem)), base)
+            falhas.append({"titulo": f"{caso.get('fullName')}: {primeira_linha(limpar_ansi(mensagem))}", **(frame or {})})
+        if suite.get("status") == "failed" and not suite.get("assertionResults"):
+            falhas.append({"titulo": f"{suite.get('name')}: {primeira_linha(limpar_ansi(suite.get('message') or ''))}"})
+    return falhas, int(dados.get("numTotalTests", 0))
+
+
+def _frame_do_repo(pares, base: Path) -> dict | None:
+    """Primeiro frame (arquivo, linha) da pilha que é código do repositório, não framework nem node_modules."""
+    for arq, lin in pares:
+        if not arq or "node_modules" in arq:
+            continue
+        caminho = resolver(arq.strip(), base)
+        if caminho.exists():
+            return {"arquivo": caminho, "linha": int(lin)}
+    return None
+
+
+def cobertura_por_arquivo(xmls: list[Path], base: Path) -> dict[Path, dict]:
+    """Cobertura (formato cobertura) agregada por arquivo, de todos os relatórios."""
+    linhas: dict[Path, dict[int, int]] = defaultdict(dict)
+    ramos: dict[Path, dict[int, tuple[int, int]]] = defaultdict(dict)
+    for xml in xmls:
+        raiz = ET.parse(xml).getroot()
+        fontes = [Path(s.text.strip()) for s in raiz.iter("source") if s.text and s.text.strip()]
+        for classe in raiz.iter("class"):
+            nome = classe.get("filename") or ""
+            caminho = Path(nome)
+            if not caminho.is_absolute():
+                candidatos = [f / nome for f in fontes] + [base / nome]
+                caminho = next((c for c in candidatos if c.exists()), base / nome)
+            caminho = caminho.resolve()
+            for linha in classe.iter("line"):
+                numero, hits = int(linha.get("number")), int(linha.get("hits", "0"))
+                linhas[caminho][numero] = max(linhas[caminho].get(numero, 0), hits)
+                cond = linha.get("condition-coverage")
+                if cond:
+                    m = re.search(r"\((\d+)/(\d+)\)", cond)
+                    if m:
+                        coberto, total = int(m.group(1)), int(m.group(2))
+                        antigo = ramos[caminho].get(numero, (0, total))
+                        ramos[caminho][numero] = (max(antigo[0], coberto), total)
+    resultado = {}
+    for caminho, mapa in linhas.items():
+        cobertas = sum(1 for h in mapa.values() if h > 0)
+        r_cob = sum(c for c, _ in ramos[caminho].values())
+        r_tot = sum(t for _, t in ramos[caminho].values())
+        resultado[caminho] = {
+            "linhas": 100.0 * cobertas / len(mapa) if mapa else 100.0,
+            "ramos": (100.0 * r_cob / r_tot) if r_tot else None,
+            "descobertas": sorted(n for n, h in mapa.items() if h == 0),
+        }
+    return resultado
+
+
+# ---------------------------------------------------------------- utilitários de texto
+def resolver(caminho: str, base: Path) -> Path:
+    p = Path(caminho.replace("\\", "/"))
+    return (p if p.is_absolute() else base / p).resolve()
+
+
+def primeira_linha(texto: str) -> str:
+    for linha in (texto or "").splitlines():
+        if linha.strip():
+            return linha.strip()[:300]
+    return ""
+
+
+def limpar_ansi(texto: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", texto or "")
+
+
+def trecho(caminho: Path, linha: int, contexto: int = CONTEXTO) -> str:
+    try:
+        todas = caminho.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return ""
+    ini, fim = max(1, linha - contexto), min(len(todas), linha + contexto)
+    return "\n".join(f"  {'>' if n == linha else ' '} {n:>5} | {todas[n - 1]}" for n in range(ini, fim + 1))
+
+
+def faixas(numeros: list[int]) -> str:
+    if not numeros:
+        return ""
+    partes, ini, ant = [], numeros[0], numeros[0]
+    for n in numeros[1:] + [None]:
+        if n is not None and n == ant + 1:
+            ant = n
+            continue
+        partes.append(f"{ini}" if ini == ant else f"{ini}-{ant}")
+        if n is not None:
+            ini = ant = n
+    return ", ".join(partes[:12]) + (" …" if len(partes) > 12 else "")
+
+
+def rel(caminho: Path, base: Path) -> str:
+    try:
+        return caminho.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return caminho.as_posix()
+
+
+def relatorio_erros(titulo: str, erros: list[dict], base: Path) -> list[str]:
+    L = [f"## {titulo} ({len(erros)}) — corrija TODOS nesta rodada; o trecho já está aqui, não reabra o arquivo inteiro"]
+    for e in erros[:MAX_ERROS]:
+        if e.get("arquivo"):
+            L.append(f"- {rel(e['arquivo'], base)}:{e['linha']}: {e['titulo']}")
+            bloco = trecho(e["arquivo"], e["linha"])
+            if bloco:
+                L.append(bloco)
+        else:
+            L.append(f"- {e['titulo']}")
+    if len(erros) > MAX_ERROS:
+        L.append(f"… e mais {len(erros) - MAX_ERROS} erro(s) do mesmo tipo")
+    return L
+
+
+# ---------------------------------------------------------------- pilhas
+def detectar_pilha(raiz: Path, autorizados: list[str], config: dict) -> str:
+    if config.get("pilha"):
+        return config["pilha"]
+    extensoes = {Path(a).suffix.lower() for a in autorizados}
+    if extensoes & {".cs", ".csproj"} or (not extensoes and (list(raiz.glob("*.sln")) or list(raiz.glob("*.slnx")))):
+        return "dotnet"
+    if extensoes & {".ts", ".tsx", ".js", ".jsx", ".html"} or (raiz / "package.json").exists():
+        return "nx" if (raiz / "nx.json").exists() else "jest"
+    raise Ambiente("não reconheci a pilha (nem .NET nem Jest/Nx); fixe 'pilha' em .harness/validacao.json")
+
+
+def alvo_dotnet(raiz: Path, config: dict) -> str:
+    if config.get("solucao"):
+        return config["solucao"]
+    solucoes = sorted(raiz.glob("*.sln")) + sorted(raiz.glob("*.slnx"))
+    if len(solucoes) == 1:
+        return solucoes[0].name
+    raise Ambiente(f"{len(solucoes)} soluções na raiz; fixe 'solucao' em .harness/validacao.json")
+
+
+def projeto_nx(autorizados: list[str], config: dict) -> str:
+    if config.get("projeto_nx"):
+        return config["projeto_nx"]
+    projetos = {m.group(2) for a in autorizados if (m := re.match(r"^(apps|libs)/([^/]+)/", a.replace("\\", "/")))}
+    if len(projetos) == 1:
+        return projetos.pop()
+    raise Ambiente("não deu para deduzir o projeto Nx pelos arquivos autorizados; fixe 'projeto_nx' em .harness/validacao.json")
+
+
+def build_dotnet(raiz: Path, config: dict) -> list[dict]:
+    """Erros de compilação; lista vazia = build ok."""
+    codigo, saida = rodar(["dotnet", "build", alvo_dotnet(raiz, config), "-nologo", "-v", "q", "-clp:ErrorsOnly;NoSummary"], raiz)
+    if codigo == 0:
+        return []
+    return erros_de_build(saida, raiz) or [{"titulo": "build falhou sem erro reconhecível — cauda do console:\n" + cauda(saida)}]
+
+
+def testes_dotnet(raiz: Path, config: dict, tmp: Path, cobertura: bool):
+    """(falhas, total de testes, relatórios de cobertura)."""
+    comando = ["dotnet", "test", alvo_dotnet(raiz, config), "--no-build", "-nologo", "-v", "q",
+               "--logger", "trx;LogFileName=resultado.trx", "--results-directory", str(tmp)]
+    if cobertura:
+        comando += ["--collect", "XPlat Code Coverage"]
+    codigo, saida = rodar(comando, raiz)
+    falhas, total = falhas_trx(tmp, raiz)
+    if codigo != 0 and not falhas:
+        falhas = [{"titulo": "dotnet test falhou sem teste reprovado reconhecível — cauda do console:\n" + cauda(saida)}]
+    return falhas, total, (sorted(tmp.rglob("coverage.cobertura.xml")) if cobertura and not falhas else None)
+
+
+def _tsconfig_e_projeto(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> tuple[str | None, str | None]:
+    tsconfig, projeto = config.get("tsconfig"), None
+    if pilha == "nx":
+        projeto = projeto_nx(autorizados, config)
+        if not tsconfig:
+            for candidato in (f"apps/{projeto}/tsconfig.app.json", f"libs/{projeto}/tsconfig.lib.json",
+                              f"apps/{projeto}/tsconfig.json", f"libs/{projeto}/tsconfig.json"):
+                if (raiz / candidato).exists():
+                    tsconfig = candidato
+                    break
+    return tsconfig or ("tsconfig.json" if (raiz / "tsconfig.json").exists() else None), projeto
+
+
+def build_js(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> list[dict]:
+    tsconfig, _ = _tsconfig_e_projeto(raiz, pilha, autorizados, config)
+    if not tsconfig:
+        return []
+    codigo, saida = rodar(["npx", "tsc", "--noEmit", "--pretty", "false", "-p", tsconfig], raiz)
+    if codigo == 0:
+        return []
+    return erros_de_build(saida, raiz) or [{"titulo": "tsc falhou sem erro reconhecível — cauda:\n" + cauda(saida)}]
+
+
+def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp: Path, cobertura: bool):
+    _, projeto = _tsconfig_e_projeto(raiz, pilha, autorizados, config)
+    saida_json = tmp / "jest.json"
+    opcoes = ["--json", f"--outputFile={saida_json}", "--ci"]
+    if cobertura:
+        opcoes += ["--coverage", "--coverageReporters=cobertura", f"--coverageDirectory={tmp / 'cobertura'}"]
+    comando = ["npx", "nx", "test", projeto, "--skip-nx-cache", *opcoes] if pilha == "nx" else ["npx", "jest", *opcoes]
+    codigo, saida = rodar(comando, raiz)
+    if not saida_json.exists():
+        return [{"titulo": "o runner não gerou o relatório JSON — cauda do console:\n" + cauda(saida)}], 0, None
+    falhas, total = falhas_jest(saida_json, raiz)
+    if not falhas and codigo != 0:
+        falhas = [{"titulo": "o runner saiu com erro sem teste reprovado — cauda:\n" + cauda(saida)}]
+    xmls = (sorted(tmp.rglob("cobertura-coverage.xml")) + sorted(tmp.rglob("coverage.cobertura.xml"))
+            if cobertura and not falhas else None)
+    return falhas, total, xmls
+
+
+# ---------------------------------------------------------------- estrutura (SRP / clean code medido)
+def versao_no_head(raiz: Path, rel: str) -> str | None:
+    """Conteúdo do arquivo no HEAD; None = arquivo novo."""
+    r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=raiz, capture_output=True,
+                       text=True, encoding="utf-8", errors="replace")
+    return r.stdout if r.returncode == 0 else None
+
+
+def etapa_estrutura(raiz: Path, producao: list[str], config: dict) -> tuple[list[dict], str]:
+    """Violações de estrutura nos arquivos de produção autorizados, e uma nota quando a etapa não roda."""
+    if config.get("estrutura") is False:
+        return [], "estrutura: desligada em validacao.json"
+    try:
+        import estrutura_codigo
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import estrutura_codigo
+    if subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=raiz, capture_output=True).returncode != 0:
+        return [], "estrutura: não avaliada (sem git não dá para separar código novo de legado)"
+    limites = config.get("estrutura") if isinstance(config.get("estrutura"), dict) else {}
+    violacoes = []
+    for rel in producao:
+        alvo = resolver(rel, raiz)
+        if not alvo.exists() or not estrutura_codigo.linguagem_de(rel):
+            continue
+        try:
+            achadas = estrutura_codigo.avaliar(rel, alvo.read_text(encoding="utf-8-sig", errors="replace"),
+                                               versao_no_head(raiz, rel), limites)
+        except estrutura_codigo.SemParser as exc:
+            return [], f"estrutura: não avaliada ({exc})"
+        violacoes += [{"arquivo": alvo, "linha": v["linha"], "titulo": v["titulo"]} for v in achadas]
+    return violacoes, ""
+
+
+# ---------------------------------------------------------------- principal
+def executar(args) -> int:
+    raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
+    pasta = raiz / ".harness"
+    config = carregar_config(pasta)
+    meta = float(args.meta if args.meta is not None else config.get("meta_cobertura", 90))
+    teto = int(config.get("teto_rodadas", 3))
+    autorizados = arquivos_autorizados(pasta, args.trabalho) if args.trabalho else []
+    cobertura = not args.sem_cobertura
+
+    L: list[str] = []
+    if args.trabalho:
+        rodada = registrar_rodada(pasta, args.trabalho, args.unidade or "unidade", args.nova_unidade, teto)
+        if rodada > teto:
+            print(f"TETO DE RODADAS ATINGIDO: a unidade '{args.unidade or 'unidade'}' já teve {teto} rodada(s) de "
+                  "validação. Pare: mostre ao humano os erros da última rodada, o que tentou e a hipótese, e "
+                  "faça UMA pergunta (protocolo de decisão humana). Não rode de novo nem zere o contador.")
+            return SAIDA_TETO
+        L.append(f"# validação · rodada {rodada} de {teto} · trabalho {args.trabalho} · unidade {args.unidade or 'unidade'}")
+    else:
+        L.append("# validação (sem trabalho: sem contador de rodadas e sem filtro de arquivos autorizados)")
+
+    pilha = detectar_pilha(raiz, autorizados, config)
+    producao = [a for a in autorizados if not RE_TESTE.search(a.replace("\\", "/"))
+                and Path(a).suffix.lower() in (".cs", ".ts", ".tsx", ".js", ".jsx")]
+    tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
+    try:
+        # 1. build
+        erros = build_dotnet(raiz, config) if pilha == "dotnet" else build_js(raiz, pilha, autorizados, config)
+        if erros:
+            L += relatorio_erros("build quebrado", erros, raiz)
+            L.append("\nEstrutura, testes e cobertura não rodaram: o build vem primeiro.")
+            print("\n".join(L))
+            return SAIDA_BUILD
+        L.append("build ok")
+        # 2. estrutura: SRP e clean code medidos no que foi tocado
+        violacoes, nota = etapa_estrutura(raiz, producao, config)
+        if nota:
+            L.append(nota)
+        if violacoes:
+            L += relatorio_erros("estrutura fora do padrão", violacoes, raiz)
+            L.append("\nDivida por responsabilidade seguindo a receita do papel (harness_receita): extraia classe ou "
+                     "método nomeado pelo que faz, na pasta do exemplar. Legado acima do limite não é cobrado, mas "
+                     "não pode crescer. Limite inadequado é decisão humana (validacao.json → estrutura).")
+            print("\n".join(L))
+            return SAIDA_ESTRUTURA
+        if not nota:
+            L.append("estrutura ok")
+        # 3. testes
+        if pilha == "dotnet":
+            falhas, total, xmls = testes_dotnet(raiz, config, tmp, cobertura)
+        else:
+            falhas, total, xmls = testes_js(raiz, pilha, autorizados, config, tmp, cobertura)
+        if falhas:
+            L.append(f"{total} teste(s) executado(s)")
+            L += relatorio_erros("testes falhando", falhas, raiz)
+            L.append("\nCobertura não foi medida: só depois de todos os testes passarem.")
+            print("\n".join(L))
+            return SAIDA_TESTE
+        L.append(f"{total} teste(s), todos passando")
+        # 4. cobertura
+        if not cobertura:
+            print("\n".join(L))
+            return SAIDA_OK
+        if not xmls:
+            L.append("cobertura: nenhum relatório gerado — o projeto de teste tem coverlet.collector (ou o Jest tem "
+                     "cobertura)? Ferramenta ausente é tecnologia nova: decisão humana.")
+            print("\n".join(L))
+            return SAIDA_AMBIENTE
+        mapa = cobertura_por_arquivo(xmls, raiz)
+        if not producao:
+            L.append("cobertura: sem arquivos de produção autorizados para medir"
+                     + (" (rode com --trabalho para filtrar pelo dossiê)" if not args.trabalho else ""))
+            print("\n".join(L))
+            return SAIDA_OK
+        abaixo = []
+        L.append(f"\n## cobertura dos arquivos autorizados (meta {meta:.0f}% de linhas)")
+        for arquivo in producao:
+            alvo = resolver(arquivo, raiz)
+            dados = mapa.get(alvo) or next((v for k, v in mapa.items() if k.as_posix().endswith(arquivo.replace("\\", "/"))), None)
+            if not dados:
+                L.append(f"- {arquivo}: SEM DADOS — nenhum teste executou este arquivo")
+                abaixo.append(arquivo)
+                continue
+            ramos = f" · ramos {dados['ramos']:.0f}%" if dados["ramos"] is not None else ""
+            ok = dados["linhas"] >= meta
+            L.append(f"- {arquivo}: linhas {dados['linhas']:.0f}%{ramos} · {'ok' if ok else 'ABAIXO'}")
+            if not ok:
+                abaixo.append(arquivo)
+                L.append(f"    linhas sem teste: {faixas(dados['descobertas'])}")
+        if abaixo:
+            L.append(f"\n{len(abaixo)} arquivo(s) abaixo da meta: escreva os testes que faltam para as linhas listadas, "
+                     "todos nesta rodada, nos arquivos de teste autorizados.")
+            print("\n".join(L))
+            return SAIDA_COBERTURA
+        L.append("\ntudo verde: build, testes e cobertura.")
+        print("\n".join(L))
+        return SAIDA_OK
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main() -> int:
+    for fluxo in (sys.stdout, sys.stderr):
+        try:
+            fluxo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+    ap = argparse.ArgumentParser(description="Build, testes e cobertura numa cascata só, com saída enxuta.")
+    ap.add_argument("--raiz", default=None)
+    ap.add_argument("--trabalho", default=None, help="slug de .harness/trabalhos/<slug>.md")
+    ap.add_argument("--unidade", default=None, help="a unidade autorizada desta sessão (arquivo ou símbolo)")
+    ap.add_argument("--nova-unidade", action="store_true", help="zera o contador: só no início de uma unidade nova")
+    ap.add_argument("--meta", type=float, default=None, help="meta de cobertura de linhas por arquivo (padrão 90)")
+    ap.add_argument("--sem-cobertura", action="store_true", help="só build e testes")
+    args = ap.parse_args()
+    try:
+        return executar(args)
+    except Ambiente as exc:
+        print(f"não foi possível validar: {exc}")
+        return SAIDA_AMBIENTE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

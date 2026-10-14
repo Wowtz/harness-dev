@@ -1,0 +1,468 @@
+﻿repos encontrados: 4
+
+=============== cadastro.svc ===============
+-- kiro
+nucleo: C:\meusAgents\harness-core
+[instalar +00:00] alvo C:\Repo\cadastro.svc; preparando staging
+[instalar +00:00] copiando o contrato atual do template
+[instalar +00:00] preservando conhecimento humano da instalação ativa
+conhecimento humano copiado para staging; arquivos gerados serão reconstruídos
+[instalar +00:00] normalizando documentos preservados para UTF-8
+[instalar +00:01] instalando dependências Python pinadas (silencioso; pode demorar na primeira vez)
+[instalar +00:03] compilando extrator, planner, arquitetura e adaptadores
+[instalar +00:05] extraindo catálogo AST-first com tree-sitter (uma linha só ao concluir)
+powershell.exe : [extrair +00:00:00] extraindo simbolos por arquivo | 0/1620 (0.0%) | inventario=1750
+No linha:1 caractere:347
++ ... rness.log"; & powershell -NoProfile -ExecutionPolicy Bypass -File "C: ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([extrair +00:00...inventario=1750:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[extrair +00:00:05] extraindo simbolos por arquivo | 1567/1620 (96.7%) | nos=13133 arestas=19328 
+atual=source/Cadastro.Svc.Tests/UnitTests/DataSourceManager/UplexisIntegrationTests.cs
+[extrair +00:00:05] consolidando declaracoes | 1620/1620 (100.0%) | nos=13974 arestas=20521
+[extrair +00:00:06] montando catalogo e grafo | nos=13966 arestas=20521
+[extrair +00:00:06] casando chamadas HTTP com endpoints
+[extrair +00:00:06] calculando grau de entrada e transversais | arestas=20521
+[extrair +00:00:06] ligando registros de DI | registros=5
+[extrair +00:00:06] agregando metricas AST por ownership
+[extrair +00:00:06] ordenando e deduplicando catalogo
+[extrair +00:00:07] migrando identidade de documentos preservados | nos_anteriores=13966
+[extrair +00:00:08] migrando overlay semantico e decisoes
+[extrair +00:00:08] arquivando overlay orfao | arquivados=0 restaurados=0
+[extrair +00:00:08] calculando deriva
+[extrair +00:00:08] semeando fluxos e estado documental
+[extrair +00:00:17] montando pendentes e clones
+[extrair +00:00:17] pendentes: nos de negocio selecionados | negocio=1565
+[extrair +00:00:17] clones: agrupando por forma | formas=2538 candidatos=3338
+[extrair +00:00:17] clones: referencias contadas | chaves_ref=4042
+[extrair +00:00:17] pendentes: grupos de clones prontos | grupos=314
+[extrair +00:00:20] calculando dependentes de primeiro nivel | 0/0 (100.0%) | arestas=17074
+[extrair +00:00:21] serializando e publicando artefatos | arquivos=12
+[extrair +00:00:21] extracao concluida
+1750 arquivos (1618 fontes mapeadas, 2 suspeitas) · 13966 nós · 17074 arestas · 0 casadas · deriva: 0 sumidos, 0 novos, 0 alterados, 0 renames, 0 anotações órfãs, 0 suspeitas · pendentes: 1565 sem anotação, suspeitos r0/a0/f0, fluxos semeados 0 (ver pendentes.md)
+[instalar +01:21] planejando mapeamento (o planner publica progresso por fase)
+[planner +00:00:00] inicio do planejamento | raiz=C:\Repo\cadastro.svc 
+harness=C:\Repo\cadastro.svc\.harness-staging-20260922-143309-8096
+[planner +00:00:02] entradas validadas | nos=13966 arestas=17074 eventos=1787
+[planner +00:00:02] classificando simbolos | 0/13966 (0.0%) | arestas=17074
+[planner +00:00:04] classificacao concluida | 13966/13966 (100.0%) | itens=13966
+[planner +00:00:04] aplicando overlay e ordenando itens | eventos=1787
+[planner +00:00:04] montando unidades de leitura | itens=13966 inventario=1750
+[planner +00:00:04] dimensionando unidades de leitura | 0/1920 (0.0%) | grupos=1920
+[planner +00:00:04] unidades dimensionadas | 1920/1920 (100.0%) | unidades=1920
+[planner +00:00:04] resolvendo arestas entre unidades | 0/17074 (0.0%) | unidades=1920
+[planner +00:00:04] selecionando contexto das unidades | 0/1920 (0.0%) | arestas=17074
+[planner +00:00:04] contexto das unidades concluido | 1920/1920 (100.0%) | arestas=17074
+[planner +00:00:04] montando campanha | unidades=1920
+[planner +00:00:04] montando ondas adaptativas | 0/2 (0.0%) | paralelismo=3
+[planner +00:00:04] montando ondas adaptativas | 2/2 (100.0%) | onda=1 pronta particoes=2 adiadas=0
+[planner +00:00:04] campanha concluida | tier=forte ondas=1
+[planner +00:00:04] serializando plano | itens=13966 unidades=1920
+[planner +00:00:05] validando e publicando artefatos | arquivos=5
+[planner +00:00:06] planejamento concluido | arquivos=5
+plano schema 2: 13966 símbolos, 1750 arquivos · forte=5, medio=1839, economico=2768, deterministico=0
+[instalar +01:28] publicando arquitetura determinística
+arquitetura.md: 7 papéis, 24 registros DI, 23 projetos, 6 perguntas em aberto -> C:\Repo\cadastro.svc\.harness-staging-20260922-143309-8096\arquitetura.md
+[instalar +02:34] validando contratos do staging: schema 2, geração, inventário, contexto e topologia
+[instalar +02:38] trocando .harness atomicamente
+.harness atualizado atomicamente; conhecimento humano preservado
+[instalar +02:38] publicando steering e agents em C:\Users\WalterGrangeiro\.kiro
+steering: 0 novo(s), 0 atualizado(s), 14 inalterado(s)
+agent: 0 novo(s), 0 atualizado(s), 7 inalterado(s)
+  permissions.yaml já existe, preservado: C:\Users\WalterGrangeiro\.kiro\settings\permissions.yaml
+[instalar +02:39] configurando exclude local e hooks do clone
+  .kiroignore já existe, preservado
+agents: mapear (orquestrador, Sonnet 5 — roda o pipeline e aplica os envelopes)
+        mapear-forte/mapear-medio (Sonnet 5), mapear-economico (Haiku 4.5), mapear-excepcional (Opus 5 sob escalonamento) — analistas read-only
+[instalar +02:39] camada MCP (@harness)
+  servidor publicado no power (sincronizado do template)
+  power publicado em C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+  servidor @harness: 23 ferramentas
+
+camada MCP: agents 'harness-dev' e 'harness-consultor' já publicados pelo instalador principal.
+Falta UM passo manual no Kiro, uma vez por máquina (só para o agente PADRÃO usar o mapa):
+  Powers -> Add Custom Power -> Import power from a folder -> C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+Os dois agents funcionam sem esse passo. Abra conversa nova para recarregar.
+[instalar +02:47] instalação concluída
+ok. git status deve estar limpo:
+-- claude
+alvo: C:\Repo\cadastro.svc
+
+== pre-condicao: portao de escrita
+  portao e hooks de sessao: todos os casos passaram
+  servidor MCP: todos os casos passaram
+
+== publicando contrato (CLAUDE.md, commands, agents, skills, hooks)
+  CLAUDE.md: inalterado
+  .claude/hooks/portao_escrita.py: atualizado (versao divergente substituida)
+
+== configuracao do operador
+  .claude/settings.json: inalterado
+  .mcp.json: inalterado (servidor 'harness')
+
+== invisibilidade
+  .git/info/exclude: ja continha tudo
+
+== pipeline deterministico (.harness/)
+  harness-core: nucleo 2.1.0 (instalado: 2.1.0)
+  .harness/: 0 novo(s), 0 atualizado(s), 7 preservado(s) (conhecimento humano nunca e sobrescrito)
+  dependencias: tree-sitter e parsers ok
+  pipeline: 11 modulos compilam
+  C:\Users\WalterGrangeiro\.kiro\harness\repos.txt: ja registrado
+
+== pronto
+  1) na RAIZ do repo, nesta ordem (ou use --extrair aqui, que faz os tres):
+       python .harness/extrair.py
+       python .harness/planejar_mapeamento.py
+       python .harness/arquitetura.py
+     os tres, sempre: o preflight exige catalogo, plano e deriva na mesma geracao
+  2) abra o Claude Code na raiz do repo   (/mapear, /reuso, /implementar)
+
+=============== laqus.cadastro2.api ===============
+-- kiro
+nucleo: C:\meusAgents\harness-core
+[instalar +00:00] alvo C:\Repo\laqus.cadastro2.api; preparando staging
+[instalar +00:00] copiando o contrato atual do template
+[instalar +00:00] preservando conhecimento humano da instalação ativa
+conhecimento humano copiado para staging; arquivos gerados serão reconstruídos
+[instalar +00:00] normalizando documentos preservados para UTF-8
+[instalar +00:01] instalando dependências Python pinadas (silencioso; pode demorar na primeira vez)
+[instalar +00:02] compilando extrator, planner, arquitetura e adaptadores
+[instalar +00:03] extraindo catálogo AST-first com tree-sitter (uma linha só ao concluir)
+[extrair +00:00:00] extraindo simbolos por arquivo | 0/370 (0.0%) | inventario=430
+[extrair +00:00:01] consolidando declaracoes | 370/370 (100.0%) | nos=2980 arestas=5868
+[extrair +00:00:01] montando catalogo e grafo | nos=2980 arestas=5868
+[extrair +00:00:01] casando chamadas HTTP com endpoints
+[extrair +00:00:01] calculando grau de entrada e transversais | arestas=5868
+[extrair +00:00:01] ligando registros de DI | registros=2
+[extrair +00:00:01] agregando metricas AST por ownership
+[extrair +00:00:01] ordenando e deduplicando catalogo
+[extrair +00:00:01] migrando identidade de documentos preservados | nos_anteriores=2981
+[extrair +00:00:01] migrando overlay semantico e decisoes
+[extrair +00:00:01] arquivando overlay orfao | arquivados=0 restaurados=0
+[extrair +00:00:01] calculando deriva
+[extrair +00:00:01] semeando fluxos e estado documental
+[extrair +00:00:02] montando pendentes e clones
+[extrair +00:00:02] pendentes: nos de negocio selecionados | negocio=480
+[extrair +00:00:02] clones: agrupando por forma | formas=814 candidatos=963
+[extrair +00:00:02] clones: referencias contadas | chaves_ref=1411
+[extrair +00:00:02] pendentes: grupos de clones prontos | grupos=90
+[extrair +00:00:03] calculando dependentes de primeiro nivel | 0/0 (100.0%) | arestas=5089
+[extrair +00:00:03] serializando e publicando artefatos | arquivos=11
+[extrair +00:00:03] extracao concluida
+430 arquivos (370 fontes mapeadas, 0 suspeitas) · 2981 nós · 5089 arestas · 0 casadas · deriva: 0 sumidos, 0 novos, 0 alterados, 0 renames, 0 anotações órfãs, 0 suspeitas · pendentes: 480 sem anotação, suspeitos r0/a0/f0, fluxos semeados 0 (ver pendentes.md)
+[instalar +00:20] planejando mapeamento (o planner publica progresso por fase)
+[planner +00:00:00] inicio do planejamento | raiz=C:\Repo\laqus.cadastro2.api 
+harness=C:\Repo\laqus.cadastro2.api\.harness-staging-20260922-143506-3948
+[planner +00:00:00] entradas validadas | nos=2981 arestas=5089 eventos=440
+[planner +00:00:00] classificando simbolos | 0/2981 (0.0%) | arestas=5089
+[planner +00:00:01] classificacao concluida | 2981/2981 (100.0%) | itens=2981
+[planner +00:00:01] aplicando overlay e ordenando itens | eventos=440
+[planner +00:00:01] montando unidades de leitura | itens=2981 inventario=430
+[planner +00:00:01] dimensionando unidades de leitura | 0/347 (0.0%) | grupos=347
+[planner +00:00:01] unidades dimensionadas | 347/347 (100.0%) | unidades=347
+[planner +00:00:01] resolvendo arestas entre unidades | 0/5089 (0.0%) | unidades=347
+[planner +00:00:01] selecionando contexto das unidades | 0/347 (0.0%) | arestas=5089
+[planner +00:00:01] contexto das unidades concluido | 347/347 (100.0%) | arestas=5089
+[planner +00:00:01] montando campanha | unidades=347
+[planner +00:00:01] montando ondas adaptativas | 0/4 (0.0%) | paralelismo=3
+[planner +00:00:01] montando ondas adaptativas | 4/4 (100.0%) | onda=1 pronta particoes=3 adiadas=0
+[planner +00:00:01] campanha concluida | tier=forte ondas=1
+[planner +00:00:01] serializando plano | itens=2981 unidades=347
+[planner +00:00:01] validando e publicando artefatos | arquivos=5
+[planner +00:00:01] planejamento concluido | arquivos=5
+plano schema 2: 2981 símbolos, 430 arquivos · forte=5, medio=510, economico=497, deterministico=0
+[instalar +00:22] publicando arquitetura determinística
+arquitetura.md: 6 papéis, 0 registros DI, 7 projetos, 6 perguntas em aberto -> C:\Repo\laqus.cadastro2.api\.harness-staging-20260922-143506-3948\arquitetura.md
+[instalar +00:24] validando contratos do staging: schema 2, geração, inventário, contexto e topologia
+[instalar +00:25] trocando .harness atomicamente
+.harness atualizado atomicamente; conhecimento humano preservado
+[instalar +00:25] publicando steering e agents em C:\Users\WalterGrangeiro\.kiro
+steering: 0 novo(s), 0 atualizado(s), 14 inalterado(s)
+agent: 0 novo(s), 0 atualizado(s), 7 inalterado(s)
+  permissions.yaml já existe, preservado: C:\Users\WalterGrangeiro\.kiro\settings\permissions.yaml
+[instalar +00:25] configurando exclude local e hooks do clone
+  .kiroignore já existe, preservado
+agents: mapear (orquestrador, Sonnet 5 — roda o pipeline e aplica os envelopes)
+        mapear-forte/mapear-medio (Sonnet 5), mapear-economico (Haiku 4.5), mapear-excepcional (Opus 5 sob escalonamento) — analistas read-only
+[instalar +00:25] camada MCP (@harness)
+  servidor publicado no power (sincronizado do template)
+  power publicado em C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+  servidor @harness: 23 ferramentas
+
+camada MCP: agents 'harness-dev' e 'harness-consultor' já publicados pelo instalador principal.
+Falta UM passo manual no Kiro, uma vez por máquina (só para o agente PADRÃO usar o mapa):
+  Powers -> Add Custom Power -> Import power from a folder -> C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+Os dois agents funcionam sem esse passo. Abra conversa nova para recarregar.
+[instalar +01:31] instalação concluída
+ok. git status deve estar limpo:
+-- claude
+alvo: C:\Repo\laqus.cadastro2.api
+
+== pre-condicao: portao de escrita
+  portao e hooks de sessao: todos os casos passaram
+  servidor MCP: todos os casos passaram
+
+== publicando contrato (CLAUDE.md, commands, agents, skills, hooks)
+  CLAUDE.md: inalterado
+  .claude/hooks/portao_escrita.py: atualizado (versao divergente substituida)
+
+== configuracao do operador
+  .claude/settings.json: inalterado
+  .mcp.json: inalterado (servidor 'harness')
+
+== invisibilidade
+  .git/info/exclude: ja continha tudo
+
+== pipeline deterministico (.harness/)
+  harness-core: nucleo 2.1.0 (instalado: 2.1.0)
+  .harness/: 0 novo(s), 0 atualizado(s), 7 preservado(s) (conhecimento humano nunca e sobrescrito)
+  dependencias: tree-sitter e parsers ok
+  pipeline: 11 modulos compilam
+  C:\Users\WalterGrangeiro\.kiro\harness\repos.txt: ja registrado
+
+== pronto
+  1) na RAIZ do repo, nesta ordem (ou use --extrair aqui, que faz os tres):
+       python .harness/extrair.py
+       python .harness/planejar_mapeamento.py
+       python .harness/arquitetura.py
+     os tres, sempre: o preflight exige catalogo, plano e deriva na mesma geracao
+  2) abra o Claude Code na raiz do repo   (/mapear, /reuso, /implementar)
+
+=============== laqus.platform.auth ===============
+-- kiro
+nucleo: C:\meusAgents\harness-core
+[instalar +00:00] alvo C:\Repo\laqus.platform.auth; preparando staging
+[instalar +00:00] copiando o contrato atual do template
+[instalar +00:00] preservando conhecimento humano da instalação ativa
+conhecimento humano copiado para staging; arquivos gerados serão reconstruídos
+[instalar +00:00] normalizando documentos preservados para UTF-8
+[instalar +00:00] instalando dependências Python pinadas (silencioso; pode demorar na primeira vez)
+[instalar +00:01] compilando extrator, planner, arquitetura e adaptadores
+[instalar +00:02] extraindo catálogo AST-first com tree-sitter (uma linha só ao concluir)
+[extrair +00:00:00] extraindo simbolos por arquivo | 0/123 (0.0%) | inventario=138
+[extrair +00:00:00] consolidando declaracoes | 123/123 (100.0%) | nos=1966 arestas=1303
+[extrair +00:00:00] montando catalogo e grafo | nos=1966 arestas=1303
+[extrair +00:00:00] casando chamadas HTTP com endpoints
+[extrair +00:00:00] calculando grau de entrada e transversais | arestas=1303
+[extrair +00:00:00] ligando registros de DI | registros=9
+[extrair +00:00:00] agregando metricas AST por ownership
+[extrair +00:00:00] ordenando e deduplicando catalogo
+[extrair +00:00:00] migrando identidade de documentos preservados | nos_anteriores=1966
+[extrair +00:00:00] migrando overlay semantico e decisoes
+[extrair +00:00:00] arquivando overlay orfao | arquivados=0 restaurados=0
+[extrair +00:00:00] calculando deriva
+[extrair +00:00:00] semeando fluxos e estado documental
+[extrair +00:00:00] montando pendentes e clones
+[extrair +00:00:00] pendentes: nos de negocio selecionados | negocio=67
+[extrair +00:00:00] clones: agrupando por forma | formas=163 candidatos=216
+[extrair +00:00:00] clones: referencias contadas | chaves_ref=403
+[extrair +00:00:00] pendentes: grupos de clones prontos | grupos=33
+[extrair +00:00:01] calculando dependentes de primeiro nivel | 0/0 (100.0%) | arestas=1247
+[extrair +00:00:01] serializando e publicando artefatos | arquivos=11
+[extrair +00:00:01] extracao concluida
+138 arquivos (123 fontes mapeadas, 0 suspeitas) · 1966 nós · 1247 arestas · 0 casadas · deriva: 0 sumidos, 0 novos, 0 alterados, 0 renames, 0 anotações órfãs, 0 suspeitas · pendentes: 67 sem anotação, suspeitos r0/a0/f0, fluxos semeados 0 (ver pendentes.md)
+[instalar +00:08] planejando mapeamento (o planner publica progresso por fase)
+[planner +00:00:00] inicio do planejamento | raiz=C:\Repo\laqus.platform.auth 
+harness=C:\Repo\laqus.platform.auth\.harness-staging-20260922-143545-21972
+[planner +00:00:00] entradas validadas | nos=1966 arestas=1247 eventos=92
+[planner +00:00:00] classificando simbolos | 0/1966 (0.0%) | arestas=1247
+[planner +00:00:00] classificacao concluida | 1966/1966 (100.0%) | itens=1966
+[planner +00:00:00] aplicando overlay e ordenando itens | eventos=92
+[planner +00:00:00] montando unidades de leitura | itens=1966 inventario=138
+[planner +00:00:00] dimensionando unidades de leitura | 0/115 (0.0%) | grupos=115
+[planner +00:00:00] unidades dimensionadas | 115/115 (100.0%) | unidades=120
+[planner +00:00:00] resolvendo arestas entre unidades | 0/1247 (0.0%) | unidades=120
+[planner +00:00:01] selecionando contexto das unidades | 0/120 (0.0%) | arestas=1247
+[planner +00:00:01] contexto das unidades concluido | 120/120 (100.0%) | arestas=1247
+[planner +00:00:01] montando campanha | unidades=120
+[planner +00:00:01] montando ondas adaptativas | 0/36 (0.0%) | paralelismo=3
+[planner +00:00:01] montando ondas adaptativas | 36/36 (100.0%) | onda=1 pronta particoes=3 adiadas=0
+[planner +00:00:01] campanha concluida | tier=medio ondas=1
+[planner +00:00:01] serializando plano | itens=1966 unidades=120
+[planner +00:00:01] validando e publicando artefatos | arquivos=5
+[planner +00:00:01] planejamento concluido | arquivos=5
+plano schema 2: 1966 símbolos, 138 arquivos · forte=0, medio=138, economico=1038, deterministico=0
+[instalar +00:10] publicando arquitetura determinística
+arquitetura.md: 6 papéis, 16 registros DI, 2 projetos, 2 perguntas em aberto -> C:\Repo\laqus.platform.auth\.harness-staging-20260922-143545-21972\arquitetura.md
+[instalar +00:13] validando contratos do staging: schema 2, geração, inventário, contexto e topologia
+[instalar +00:14] trocando .harness atomicamente
+.harness atualizado atomicamente; conhecimento humano preservado
+[instalar +00:14] publicando steering e agents em C:\Users\WalterGrangeiro\.kiro
+steering: 0 novo(s), 0 atualizado(s), 14 inalterado(s)
+agent: 0 novo(s), 0 atualizado(s), 7 inalterado(s)
+  permissions.yaml já existe, preservado: C:\Users\WalterGrangeiro\.kiro\settings\permissions.yaml
+[instalar +00:14] configurando exclude local e hooks do clone
+  .kiroignore já existe, preservado
+agents: mapear (orquestrador, Sonnet 5 — roda o pipeline e aplica os envelopes)
+        mapear-forte/mapear-medio (Sonnet 5), mapear-economico (Haiku 4.5), mapear-excepcional (Opus 5 sob escalonamento) — analistas read-only
+[instalar +00:14] camada MCP (@harness)
+  servidor publicado no power (sincronizado do template)
+  power publicado em C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+  servidor @harness: 23 ferramentas
+
+camada MCP: agents 'harness-dev' e 'harness-consultor' já publicados pelo instalador principal.
+Falta UM passo manual no Kiro, uma vez por máquina (só para o agente PADRÃO usar o mapa):
+  Powers -> Add Custom Power -> Import power from a folder -> C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+Os dois agents funcionam sem esse passo. Abra conversa nova para recarregar.
+[instalar +00:24] instalação concluída
+ok. git status deve estar limpo:
+-- claude
+alvo: C:\Repo\laqus.platform.auth
+
+== pre-condicao: portao de escrita
+  portao e hooks de sessao: todos os casos passaram
+  servidor MCP: todos os casos passaram
+
+== publicando contrato (CLAUDE.md, commands, agents, skills, hooks)
+  CLAUDE.md: inalterado
+
+== configuracao do operador
+  .claude/settings.json: inalterado
+  .mcp.json: inalterado (servidor 'harness')
+
+== invisibilidade
+  .git/info/exclude: ja continha tudo
+
+== pipeline deterministico (.harness/)
+  harness-core: nucleo 2.1.0 (instalado: 2.1.0)
+  .harness/: 0 novo(s), 0 atualizado(s), 7 preservado(s) (conhecimento humano nunca e sobrescrito)
+  dependencias: tree-sitter e parsers ok
+  pipeline: 11 modulos compilam
+  C:\Users\WalterGrangeiro\.kiro\harness\repos.txt: ja registrado
+
+== pronto
+  1) na RAIZ do repo, nesta ordem (ou use --extrair aqui, que faz os tres):
+       python .harness/extrair.py
+       python .harness/planejar_mapeamento.py
+       python .harness/arquitetura.py
+     os tres, sempre: o preflight exige catalogo, plano e deriva na mesma geracao
+  2) abra o Claude Code na raiz do repo   (/mapear, /reuso, /implementar)
+
+=============== portal-monorepo ===============
+-- kiro
+nucleo: C:\meusAgents\harness-core
+[instalar +00:00] alvo C:\Repo\portal-monorepo; preparando staging
+[instalar +00:00] copiando o contrato atual do template
+[instalar +00:00] preservando conhecimento humano da instalação ativa
+conhecimento humano copiado para staging; arquivos gerados serão reconstruídos
+[instalar +00:00] normalizando documentos preservados para UTF-8
+[instalar +00:00] instalando dependências Python pinadas (silencioso; pode demorar na primeira vez)
+[instalar +00:01] compilando extrator, planner, arquitetura e adaptadores
+[instalar +00:02] extraindo catálogo AST-first com tree-sitter (uma linha só ao concluir)
+[extrair +00:00:00] extraindo simbolos por arquivo | 0/1242 (0.0%) | inventario=1943
+[extrair +00:00:05] extraindo simbolos por arquivo | 295/1242 (23.8%) | nos=5948 arestas=9103 atual=apps/portal/src/app
+/modules/cadastro-liza/features/tickets/components/info-editors/negativacoes-bureau-editor.component.ts
+[extrair +00:00:10] extraindo simbolos por arquivo | 518/1242 (41.7%) | nos=11921 arestas=18341 
+atual=apps/portal/src/app/modules/escrituracao/details/tabs/onus-gravames/onus-gravames-tab.component.ts
+[extrair +00:00:15] extraindo simbolos por arquivo | 851/1242 (68.5%) | nos=17891 arestas=26488 
+atual=apps/portal/src/app/types/solicitacao-historico.ts
+[extrair +00:00:18] consolidando declaracoes | 1242/1242 (100.0%) | nos=20625 arestas=29983
+[extrair +00:00:18] montando catalogo e grafo | nos=20595 arestas=29983
+[extrair +00:00:18] casando chamadas HTTP com endpoints
+[extrair +00:00:18] calculando grau de entrada e transversais | arestas=29983
+[extrair +00:00:19] ligando registros de DI | registros=0
+[extrair +00:00:19] agregando metricas AST por ownership
+[extrair +00:00:19] ordenando e deduplicando catalogo
+[extrair +00:00:22] migrando identidade de documentos preservados | nos_anteriores=20595
+[extrair +00:00:22] migrando overlay semantico e decisoes
+[extrair +00:00:22] arquivando overlay orfao | arquivados=0 restaurados=0
+[extrair +00:00:22] calculando deriva
+[extrair +00:00:22] semeando fluxos e estado documental
+[extrair +00:00:22] montando pendentes e clones
+[extrair +00:00:22] pendentes: nos de negocio selecionados | negocio=1180
+[extrair +00:00:22] clones: agrupando por forma | formas=3048 candidatos=3719
+[extrair +00:00:22] clones: referencias contadas | chaves_ref=11967
+[extrair +00:00:22] pendentes: grupos de clones prontos | grupos=358
+[extrair +00:00:26] calculando dependentes de primeiro nivel | 0/0 (100.0%) | arestas=29889
+[extrair +00:00:26] serializando e publicando artefatos | arquivos=11
+[extrair +00:00:27] extracao concluida
+1943 arquivos (1242 fontes mapeadas, 0 suspeitas) · 20595 nós · 29889 arestas · 0 casadas · deriva: 0 sumidos, 0 novos, 0 alterados, 0 renames, 0 anotações órfãs, 0 suspeitas · pendentes: 1180 sem anotação, suspeitos r0/a0/f0, fluxos semeados 0 (ver pendentes.md)
+[instalar +01:27] planejando mapeamento (o planner publica progresso por fase)
+[planner +00:00:00] inicio do planejamento | raiz=C:\Repo\portal-monorepo 
+harness=C:\Repo\portal-monorepo\.harness-staging-20260922-143620-33092
+[planner +00:00:03] entradas validadas | nos=20595 arestas=29889 eventos=0
+[planner +00:00:04] classificando simbolos | 0/20595 (0.0%) | arestas=29889
+[planner +00:00:05] classificacao concluida | 20595/20595 (100.0%) | itens=20595
+[planner +00:00:05] aplicando overlay e ordenando itens | eventos=0
+[planner +00:00:07] montando unidades de leitura | itens=20595 inventario=1943
+[planner +00:00:07] dimensionando unidades de leitura | 0/2769 (0.0%) | grupos=2769
+[planner +00:00:07] unidades dimensionadas | 2769/2769 (100.0%) | unidades=2769
+[planner +00:00:07] resolvendo arestas entre unidades | 0/29889 (0.0%) | unidades=2769
+[planner +00:00:08] selecionando contexto das unidades | 0/2769 (0.0%) | arestas=29889
+[planner +00:00:08] contexto das unidades concluido | 2769/2769 (100.0%) | arestas=29889
+[planner +00:00:08] montando campanha | unidades=2769
+[planner +00:00:08] montando ondas adaptativas | 0/761 (0.0%) | paralelismo=3
+[planner +00:00:09] montando ondas adaptativas | 761/761 (100.0%) | onda=7 pronta particoes=3 adiadas=0
+[planner +00:00:09] campanha concluida | tier=forte ondas=7
+[planner +00:00:09] serializando plano | itens=20595 unidades=2769
+[planner +00:00:10] validando e publicando artefatos | arquivos=5
+[planner +00:00:12] planejamento concluido | arquivos=5
+plano schema 2: 20595 símbolos, 1943 arquivos · forte=2312, medio=5030, economico=587, deterministico=0
+[instalar +02:40] publicando arquitetura determinística
+arquitetura.md: 2 papéis, 0 registros DI, 0 projetos, 2 perguntas em aberto -> C:\Repo\portal-monorepo\.harness-staging-20260922-143620-33092\arquitetura.md
+[instalar +02:57] validando contratos do staging: schema 2, geração, inventário, contexto e topologia
+[instalar +02:04] trocando .harness atomicamente
+.harness atualizado atomicamente; conhecimento humano preservado
+[instalar +02:04] publicando steering e agents em C:\Users\WalterGrangeiro\.kiro
+steering: 0 novo(s), 0 atualizado(s), 14 inalterado(s)
+agent: 0 novo(s), 0 atualizado(s), 7 inalterado(s)
+  permissions.yaml já existe, preservado: C:\Users\WalterGrangeiro\.kiro\settings\permissions.yaml
+[instalar +02:04] configurando exclude local e hooks do clone
+  .kiroignore já existe, preservado
+agents: mapear (orquestrador, Sonnet 5 — roda o pipeline e aplica os envelopes)
+        mapear-forte/mapear-medio (Sonnet 5), mapear-economico (Haiku 4.5), mapear-excepcional (Opus 5 sob escalonamento) — analistas read-only
+[instalar +02:04] camada MCP (@harness)
+  servidor publicado no power (sincronizado do template)
+  power publicado em C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+  servidor @harness: 23 ferramentas
+
+camada MCP: agents 'harness-dev' e 'harness-consultor' já publicados pelo instalador principal.
+Falta UM passo manual no Kiro, uma vez por máquina (só para o agente PADRÃO usar o mapa):
+  Powers -> Add Custom Power -> Import power from a folder -> C:\Users\WalterGrangeiro\.kiro\harness\power-harness
+Os dois agents funcionam sem esse passo. Abra conversa nova para recarregar.
+[instalar +02:10] instalação concluída
+ok. git status deve estar limpo:
+-- claude
+alvo: C:\Repo\portal-monorepo
+
+== pre-condicao: portao de escrita
+  portao e hooks de sessao: todos os casos passaram
+  servidor MCP: todos os casos passaram
+
+== publicando contrato (CLAUDE.md, commands, agents, skills, hooks)
+  CLAUDE.md: inalterado
+
+== configuracao do operador
+  .claude/settings.json: inalterado
+  .mcp.json: inalterado (servidor 'harness')
+
+== invisibilidade
+  .git/info/exclude: ja continha tudo
+
+== pipeline deterministico (.harness/)
+  harness-core: nucleo 2.1.0 (instalado: 2.1.0)
+  .harness/: 0 novo(s), 0 atualizado(s), 7 preservado(s) (conhecimento humano nunca e sobrescrito)
+  dependencias: tree-sitter e parsers ok
+  pipeline: 11 modulos compilam
+  C:\Users\WalterGrangeiro\.kiro\harness\repos.txt: ja registrado
+
+== pronto
+  1) na RAIZ do repo, nesta ordem (ou use --extrair aqui, que faz os tres):
+       python .harness/extrair.py
+       python .harness/planejar_mapeamento.py
+       python .harness/arquitetura.py
+     os tres, sempre: o preflight exige catalogo, plano e deriva na mesma geracao
+  2) abra o Claude Code na raiz do repo   (/mapear, /reuso, /implementar)
+
+=============== RESUMO ===============
+
+repo                kiro claude extrair planejar arquitetura
+----                ---- ------ ------- -------- -----------
+cadastro.svc        ok   ok     kiro    kiro     kiro       
+laqus.cadastro2.api ok   ok     kiro    kiro     kiro       
+laqus.platform.auth ok   ok     kiro    kiro     kiro       
+portal-monorepo     ok   ok     kiro    kiro     kiro       
+
+

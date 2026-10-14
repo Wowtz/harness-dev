@@ -1,0 +1,66 @@
+---
+description: Executar um plano aprovado
+---
+
+# /implementar — executar um plano aprovado
+
+Pré-condição: existe exatamente um `trabalhos/<slug>.md` aplicável com `veredito: aprovado`. Se houver mais de um candidato, pergunte qual e encerre. Estados `elaboracao`, `pendente`, `cancelado` e `concluido` não autorizam escrita.
+
+Se o trabalho estiver `pendente`, não mande o humano editar Markdown: indique `/reuso --continuar <slug>` para abrir a revisão e aprovação guiada. Sem aprovado, pare.
+
+Obedeça ao **Protocolo obrigatório de decisão humana** e ao **Preflight comum dos gerados** de `CLAUDE.md`.
+
+## Via de consulta: MCP primeiro
+Antes de abrir código, o que você precisa saber vem das ferramentas MCP do harness: `harness_trabalhos <slug>` (o dossiê e o bastão), `harness_preflight` (geração, HEAD, dirty, envelope pendente), `harness_no` e `harness_simbolo_plano` (anotação, mapeamento, `estado` e hash atual — é assim que se revalida `símbolo@hash` da fotografia sem abrir arquivo), `harness_receita` (o exemplar canônico a reproduzir), `harness_impacto`, `harness_regras`, `harness_transversais` e `harness_saude`. Só depois se abre arquivo autorizado — e abrir arquivo aqui é para **escrever**, não para entender o entorno.
+
+Alternativa declarada: sem a MCP do harness na sessão, diga isso em uma linha e revalide pelos gerados e pelos scripts. A exigência de revalidar todos os `símbolo@hash` não muda.
+
+## Revalidação anterior ao código
+1. Leia o trabalho e sua seção **Fotografia técnica** antes de abrir qualquer código. Trabalho aprovado sem fotografia completa volta a `elaboracao` e deve passar por `/reuso --continuar <slug>`.
+2. Execute o preflight comum. Compare o objeto de geração completo atual `{id, origem, head, dirty, catalogo_hash}` com a fotografia; igualdade apenas de `geração.id` ou HEAD não basta.
+3. Se a geração completa for igual, valide ainda os estados de exemplar, contrato, impacto e saúde usados. Se a fotografia usou topologia, exija juntos `topologia-repos.json` + `topologia-repos.md`, JSON `schema_version=2` e gerações completas atuais; par parcial invalida a fotografia.
+4. Se qualquer campo da geração mudou, revalide deterministicamente **todos** os `símbolo@hash` da tabela — nós, exemplares, contratos e impactos —, todas as provas topológicas usadas e a lista completa de arquivos autorizados. Não use amostragem, nome simples ou equivalência presumida.
+5. Registre o resultado da comparação no trabalho. Mudança sem efeito no comportamento, contrato, rota/tópico, risco, validação, ownership ou arquivos pode prosseguir com evidência determinística.
+6. Qualquer divergência relevante de hash, símbolo, arquivo autorizado, exemplar, fluxo, contrato, impacto, topologia, saúde ou ownership invalida a aprovação: preserve-a no histórico, altere para `veredito: elaboracao`, registre evidência/ponto de retomada e encaminhe `/reuso --continuar <slug>`. Não abra código nem implemente antes da nova aprovação.
+
+## Procedimento
+1. Confirme que não há `decisão: aberta`, "confirmar depois", alternativa sem resposta, critério obrigatório tratado como opcional, critério sem validação ou arquivo não fechado. Inconsistência em aprovado invalida a aprovação conforme a revalidação acima. O plano é a lista fechada de arquivos autorizados. Trabalho sem `tipo` ou sem **Matriz de testes** também volta a `elaboracao` via `/reuso --continuar <slug>`.
+2. Não abra arquivo para entender o entorno: use dossiê/anotações e, quando a unidade estiver numa porta, o roteiro de `harness_fluxo` — leia só as linhas dele que caem nos arquivos autorizados. Abra somente arquivos autorizados e exemplar validados pela fotografia. Transversal apenas quando alvo explícito.
+3. Saúde alta só vale se o relatório atual coincidir com a geração completa da fotografia; faça caracterização antes da primeira fatia e após cada uma. Host externo: cliente canônico com timeout/retry/log.
+4. Se houver receita, consulte-a por `harness_receita` (alternativa: rode `arquitetura.py`). `STALE`/`REMOVIDO`/preferência necessária invalida aprovação e retorna a `/reuso --continuar <slug>`.
+5. Ao estender, reproduza canônico. Divergência de comportamento/escopo é decisão humana; divergência mecânica inevitável recebe justificativa.
+6. **Cascata, não fatias.** Escreva a unidade inteira — produção, os testes da **Matriz de testes** (todos os tipos listados para cada arquivo, não só unitário) e DI/rota — e só então valide **uma vez**:
+   `python .harness/validar_entrega.py --trabalho <slug> --unidade <unidade>` (na primeira validação da unidade, acrescente `--nova-unidade`).
+   O script roda build → testes → cobertura dos arquivos autorizados, para no primeiro estágio que falhar e imprime só os erros, cada um com `arquivo:linha` e o trecho de código em volta. **Não** rode `dotnet build`, `dotnet test`, `ng`, `jest` ou `tsc` soltos, nem leia o console bruto: compilar a cada trecho e ler a saída inteira é o laço que queima token. Saída: `0` verde · `1` build · `2` teste · `3` cobertura · `4` teto de rodadas · `5` ambiente.
+6.0. **Rodada de correção: só os errados.** Corrija **todos** os itens do relatório numa passada só e valide de novo. Leia apenas o trecho que o relatório já mostra; se faltar contexto, abra só aquele método (leitura com início e limite de linhas), nunca o arquivo inteiro nem teste que passou. Não mude assinatura, contrato nem o método raiz para o erro sumir: isso é mudança de escopo e volta a `elaboracao`.
+6.1. **Bugfix:** escreva primeiro o teste de regressão e valide com alidar_entrega.py --sem-cobertura: a saída 2 com esse teste reprovado pelo motivo do defeito é a prova, registrada no trabalho, e conta como rodada 1. Só então corrija, no próprio fluxo, e valide de novo. Não crie arquivo de produção novo nem caminho paralelo; se a correção no lugar se mostrar inviável, isso é descoberta: `aprovado → elaboracao`.
+7. **Teto de rodadas.** O script conta as validações da unidade e recusa a 4ª (saída `4`; o teto é `teto_rodadas` em `.harness/validacao.json`, padrão 3). Bateu no teto, ou o mesmo erro voltou em duas rodadas seguidas: pare, mostre os erros da última rodada, o que tentou, a hipótese e as alternativas; faça uma pergunta e encerre. `--nova-unidade` só no início de uma unidade nova, nunca para fugir do teto. Ampliação de escopo retorna a `elaboracao`.
+8. Ponto local relevante incerto: resolva tecnicamente ou registre decisão e pare; nunca implemente por cima de hipótese.
+
+## Descoberta durante implementação
+- Dentro do aprovado e coerente com a fotografia: valide e continue.
+- Nova regra, contrato, tecnologia, risco, arquivo ou divergência de fotografia: `aprovado → elaboracao`, preserve o histórico, registre evidência e encaminhe `/reuso --continuar <slug>` para nova cobertura e aprovação guiada.
+
+## Fechamento
+- atualize anotações, regras e fluxos dos símbolos tocados;
+- execute o pipeline completo, nesta ordem: `python .harness/extrair.py` → `python .harness/planejar_mapeamento.py` → `python .harness/arquitetura.py`;
+- repita o preflight comum e só prossiga após sucesso completo, remoção de `falha-pipeline.md` e confirmação da geração completa/pares atuais;
+- confira pendências e `dependentes_primeiro_nivel` relevantes sem transformar backlog não tocado em fila humana;
+- tecnologia nova/preferência/canônico: conduza uma pergunta por turno; nunca fixe sozinho;
+- execute cada validação ligada aos critérios do dossiê;
+- valide com `validar_entrega.py` até a saída `0` e copie para o trabalho a tabela de cobertura que ele imprime (`arquivo | linhas % | ramos % | status`). Ele cobre build e todos os testes da solução ou do projeto, inclusive integração; tipo da Matriz que ele não executa (e2e, por exemplo) roda à parte, uma vez, no fechamento. Arquivo alterado ou criado abaixo de 90% de linhas: escreva os testes que faltam para as linhas que o relatório lista, todos numa rodada, dentro dos arquivos de teste autorizados; se precisar de arquivo de teste fora da lista, volte a `elaboracao`. Não conclua abaixo da meta sem decisão humana respondida;
+- **resíduo:** confira que nada substituído ficou órfão — método, classe, rota, handler, arquivo ou teste antigo sem chamador (`harness_impacto` no símbolo antigo). Em bugfix, resíduo encontrado é defeito da entrega: remova dentro do autorizado ou volte a `elaboracao`.
+
+Quando tudo estiver completo, altere para `veredito: concluido` e registre:
+`bastão: o que ficou pronto | o que falta | o que foi explicitamente pulado`.
+
+Depois rode `/topo` e complete telemetria. Nunca conclua enquanto critério aprovado estiver sem comprovação.
+
+## Cadência de sessão
+
+A aderência a instrução decai ao longo da sessão: a chance de cumprir cai a cada função gerada, e a primeira omissão costuma aparecer por volta da quarta. Por isso a defesa aqui é mecânica, não retórica.
+
+1. Implemente UMA unidade autorizada por vez (um arquivo ou um símbolo da lista fechada).
+2. Ao fechar a unidade, rode `validar_entrega.py` (passo 6) e registre o resultado no próprio trabalho.
+3. Se ainda faltam unidades, encerre a sessão e abra outra. O hook de início reinjeta geração, HEAD, dirty, pendências e trabalho aprovado, então a sessão nova custa pouco e começa ancorada.
+4. Não emende a terceira unidade na mesma sessão para "aproveitar o contexto": é exatamente aí que a omissão aparece.

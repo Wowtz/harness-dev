@@ -1,0 +1,55 @@
+---
+description: Como se faz aqui, com decisao humana registrada
+---
+
+# /arquitetura — "como se faz aqui?" (consulta; escreve só decisões, nunca código)
+
+Fonte: `.harness/arquitetura.md`, GERADO por `python .harness/arquitetura.py` a partir do código real. Antes de usá-lo, execute o preflight comum de `CLAUDE.md`. Se faltar, estiver em outra geração completa ou o catálogo for mais novo, rode o script e repita o preflight.
+
+**Consulte pela MCP primeiro.** `harness_preflight` decide se o gerado vale; `harness_arquitetura` devolve as seções pedidas (`secoes=0,1,3,4,7`) e `harness_receita <papel>` devolve a receita com exemplar, esqueleto e checklist, já recortados no servidor. O arquivo tem 486 KB: lê-lo inteiro para responder uma pergunta de 12 linhas é transporte puro. Escrita continua exclusivamente por `arquitetura.py --responder`/`--canonico`, que é onde a decisão humana fica registrada. Alternativa declarada, para sessão sem a MCP do harness: diga isso em uma linha e leia o Markdown gerado.
+
+Topologia e saúde são opcionais. Topologia só vale como o par indivisível `topologia-repos.json` + `topologia-repos.md`, com JSON `schema_version=2` e geração local completa `{id, origem, head, dirty, catalogo_hash}` coincidente com a atual; o Markdown é resumo derivado da mesma publicação. Saúde só vale quando seu JSON traz a geração local completa atual; seu Markdown é resumo. Par topológico ausente/parcial/obsoleto não sustenta identidade multi-repo, ownership ou direção. Saúde ausente/obsoleta é `sem dados` e nunca escolhe pattern, tecnologia ou canônico.
+
+Obedeça integralmente ao **Protocolo obrigatório de decisão humana** de `CLAUDE.md`. Neste comando, perguntar significa sempre: uma pergunta, encerrar imediatamente o turno e só gravar a resposta na mensagem seguinte do humano.
+
+## Loop de perguntas — coração do comando
+Ao ser invocado sem argumento, depois do resumo, vá à seção 7 do arquivo e conduza o loop:
+1. Escolha a primeira pergunta ainda aberta — ou a primeira respondida cuja evidência mudou.
+2. Mostre a evidência, as opções e o efeito de cada escolha.
+3. Faça exatamente uma pergunta e encerre a resposta. Não rode `--responder` e não avance para a seguinte no mesmo turno.
+4. Na mensagem seguinte, aceite a resposta explícita, `não sei` ou `pula`. Só então grave uma resposta efetiva com `python .harness/arquitetura.py --responder <chave> "<valor>" --quem <nome>`; `não sei`/`pula` não gravam escolha e mantêm a pergunta aberta.
+5. Regenere o relatório, informe em uma linha o que foi registrado e prossiga até a próxima pergunta. Ao emitir a próxima, pare novamente.
+
+Nunca grave sem resposta explícita e nunca responda pelo humano. Resposta gravada não é perguntada de novo em `/reuso` nem em `/explicar`. Ela volta em dois casos: revisão explícita via `/arquitetura` — uma decisão por turno — ou evidência alterada, marcada pelo arquivo.
+
+## Três usos
+
+### 1. Situar-se
+`/arquitetura` sem argumento: resuma em até 12 linhas idioma dos identificadores e regra derivada; projetos e relações; DI e varredura; patterns com evidência; papéis com e sem receita. Só escreva direção de dependência quando a aresta estruturada a provar. HTTP dirigido exige uma chamada e um endpoint ligados por evidência estruturada, com rota e verbo comprovados nos dois lados. Mensageria dirigida exige `publica-em` + `consome-de` para o mesmo canal; literal isolado permanece `direcao=nao-comprovada`. Não abra código e não repita o arquivo. Depois, inicie o loop acima. Não agrupe perguntas.
+
+A seção 0 responde "esta aplicação é o quê": linguagens, unidades implantáveis neste repo, portas de entrada e empacotamento. Monolito × microserviço não se decide num repo só: use somente o par topológico schema 2 atual gerado por `extrair.py --federar`. Se essa classificação for necessária e o par estiver ausente, parcial ou obsoleto, pergunte se o humano quer federar, trabalhar somente com a identidade local ou pular; encerre o turno.
+
+### 2. "Como se cria um X aqui?"
+Devolva a receita daquele papel: exemplar (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/namespace, registro e checklist.
+- Se o humano pedir o corpo, abra somente o exemplar.
+- Mais de uma tecnologia e nenhuma preferência humana válida: aplique o portão, uma pergunta por turno. Não escolha pela heurística ou pela saúde.
+- Tecnologia pedida que o repo não possui: mostre exemplar próximo e diferenças (pacote, composition root, contrato, retry), recomende reuso da tecnologia existente e pergunte se é para introduzir mesmo. Encerre o turno.
+- Papel sem receita: diga "não há exemplar deste papel neste repo" e pergunte, com alternativas, se deve federar/procurar em outro repo, consultar o time ou pular. Encerre o turno.
+- Pattern com `sinais parciais`, canônico `STALE` ou `REMOVIDO`: nunca avance como se estivesse resolvido; faça a pergunta correspondente e pare.
+
+### 3. Fixar o canônico
+Quando o humano disser "usa Foo como exemplar":
+1. mostre papel, símbolo, evidência e o que muda;
+2. pergunte se confirma e encerre o turno;
+3. somente após `sim` explícito rode `python .harness/arquitetura.py --canonico <papel> <símbolo> --quem <nome>` e regenere.
+
+Se o corpo do exemplar mudou (`STALE`), pergunte se reconfirma o mesmo; se foi removido (`REMOVIDO`), pergunte qual ação tomar. Nunca troque sozinho.
+
+O argumento `<símbolo>` deve preferencialmente ser o ID exato assinado. `id_base` ou `nome` são atalhos aceitos somente quando identificam um único membro daquele papel. Se o comando reportar ambiguidade, mostre os IDs exatos candidatos, peça que o humano escolha um deles e encerre o turno; nunca selecione o primeiro.
+
+## Regras
+- Idioma `pt`: tudo novo em português; `misto`: siga a pasta/namespace de destino. Nunca renomeie existente.
+- Pattern parcial ou não encontrado não autoriza introdução; é decisão humana quando a tarefa depender dele.
+- Ownership, nome de repo, ordem de listagem ou adjacência não provam direção.
+- Este comando não toca código e só grava decisões explícitas em `decisoes-arquitetura.json`.
+- Telemetria: `data | arquitetura: <pergunta> | arquivos abertos: N | perguntas a pessoas: N`.

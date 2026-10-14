@@ -77,8 +77,20 @@ def mudancas(raiz: Path, dias: int):
     return uni, metodo
 
 
+def rotulo(ids, ident, com_dono=True):
+    """`Dono.Nome` legível. IDs assinados (`Metodo__sig_…`) e interface explícita têm pontos e
+    sufixo que um split por "." corta errado; o extrator já sabe separar dono e nome."""
+    no = ids.get(ident)
+    if not no: return ident.rsplit(".", 1)[-1]
+    nome = extrair.nome_no_catalogo(no)
+    dono = extrair.dono_no_catalogo(no) if com_dono else None
+    if not dono: return nome
+    return f"{extrair.nome_no_catalogo(ids[dono]) if dono in ids else dono.rsplit('.', 1)[-1]}.{nome}"
+
+
 def atribuir(cat, uni):
     """símbolo → {periodo → {"bugfix": n, "feature": n, "msgs": [...]}}"""
+    ids = {n["id"]: n for n in cat["nos"]}
     por_arq = defaultdict(list)
     for n in cat["nos"]: por_arq[n["arquivo"]].append((n["linha"], n["id"]))
     for a in por_arq: por_arq[a].sort()
@@ -91,8 +103,8 @@ def atribuir(cat, uni):
             i = bisect.bisect_right(lst, (linha, "\uffff")) - 1
             if i >= 0:
                 tocados.add(lst[i][1])
-                cls = lst[i][1].rsplit(".", 1)[0]
-                if any(x[1] == cls for x in lst): tocados.add(cls)
+                cls = extrair.dono_no_catalogo(ids[lst[i][1]])
+                if cls and any(x[1] == cls for x in lst): tocados.add(cls)
         for sym in tocados:
             c = out[sym][u["per"]]; c[u["tipo"]] = c.get(u["tipo"], 0) + 1
             if u["tipo"] == "bugfix" and len(c["msgs"]) < 4: c["msgs"].append(u["msg"][:60])
@@ -197,14 +209,14 @@ def main():
     for k, v in sorted(portas.items(), key=lambda x: -x[1]["total"])[:a.top]:
         if v["total"] == 0 and not v["erros"]: continue
         cel = " | ".join(str(v["serie"].get(p, 0)) + (f" (+{v['erros'][p]}p)" if v["erros"].get(p) else "") for p in periodos)
-        L.append(f"| `{k.split('.')[-2]}.{k.split('.')[-1]}` {v['rota']} | {v['total']}{tend(k, 'portas')} | {cel} |")
+        L.append(f"| `{rotulo(ids, k)}` {v['rota']} | {v['total']}{tend(k, 'portas')} | {cel} |")
     L.append("")
     L.append("`(+Np)` = erros de produção no período (só com --logs).")
     L.append("")
     L.append("### Onde os bugfixes caem dentro de cada fluxo")
     for k, v in sorted(portas.items(), key=lambda x: -x[1]["total"])[:a.top]:
         if v["onde"]:
-            L.append(f"- `{k.split('.')[-1]}` → " + ", ".join(f"`{s.split('.')[-2]}.{s.split('.')[-1]}`×{c}" for s, c in v["onde"]))
+            L.append(f"- `{rotulo(ids, k, False)}` → " + ", ".join(f"`{rotulo(ids, s)}`×{c}" for s, c in v["onde"]))
     L += ["", f"## Por regra de negócio — símbolos com bloco em regras.md ({len(por_regra)} regras mapeadas)", ""]
     if not por_regra:
         L.append("regras.md vazio ou sem símbolos casados — o /mapear preenche; volte aqui depois.")
@@ -212,23 +224,23 @@ def main():
         L += [f"| regra (símbolo) | tipos | total {cab}", f"|---|---|---{sep}"]
         for k, v in sorted(por_regra.items(), key=lambda x: -x[1]["total"]):
             if v["total"] == 0: continue
-            L.append(f"| `{k.split('.')[-2]}.{k.split('.')[-1]}` | {', '.join(v['tipos'])} | {v['total']}{tend(k, 'regras')} | " + " | ".join(str(v["serie"].get(p, 0)) for p in periodos) + " |")
+            L.append(f"| `{rotulo(ids, k)}` | {', '.join(v['tipos'])} | {v['total']}{tend(k, 'regras')} | " + " | ".join(str(v["serie"].get(p, 0)) for p in periodos) + " |")
         L.append("")
         tot_reg = sum(v["total"] for v in por_regra.values()); tot_all = sum(1 for u in uni if u["tipo"] == "bugfix")
         L.append(f"Bugfixes que tocaram regra mapeada: {tot_reg} de {tot_all}. " + ("Maioria FORA das regras: a dor é encanamento (integração, mapeamento, transversal), ou as regras ainda não cobrem onde dói." if tot_all and tot_reg < tot_all / 2 else "Maioria DENTRO das regras: a dor é de negócio — leve o regras.md para o PO."))
         for k, v in sorted(por_regra.items(), key=lambda x: -x[1]["total"])[:8]:
-            for m in v["msgs"][:2]: L.append(f"- `{k.split('.')[-1]}` · {m}")
+            for m in v["msgs"][:2]: L.append(f"- `{rotulo(ids, k, False)}` · {m}")
     L += ["", "## Migração — porta que sobe no período seguinte ao que outra desceu"]
     if migr:
         for p0, p1, d, s in migr[:20]:
-            L.append(f"- {p0}→{p1}: `{d.split('.')[-1]}` desceu, `{s.split('.')[-1]}` subiu — confira se compartilham símbolo (fluxo) ou arquivo (acoplamento temporal no saude.md)")
+            L.append(f"- {p0}→{p1}: `{rotulo(ids, d, False)}` desceu, `{rotulo(ids, s, False)}` subiu — confira se compartilham símbolo (fluxo) ou arquivo (acoplamento temporal no saude.md)")
     else:
         L.append("- nenhum padrão de migração na janela (precisa de ≥2 bugfixes num período para contar)")
     L += ["", "## Tendência geral vs execução anterior"]
     if anterior:
         L.append(f"- anterior: {anterior['quando']} (janela {anterior['dias']}d). Portas que pioraram: " +
-                 (", ".join(f"`{k.split('.')[-1]}`" for k, v in portas.items() if k in anterior["portas"] and v["total"] > anterior["portas"][k]["total"]) or "nenhuma") +
-                 ". Melhoraram: " + (", ".join(f"`{k.split('.')[-1]}`" for k, v in portas.items() if k in anterior["portas"] and v["total"] < anterior["portas"][k]["total"]) or "nenhuma"))
+                 (", ".join(f"`{rotulo(ids, k, False)}`" for k, v in portas.items() if k in anterior["portas"] and v["total"] > anterior["portas"][k]["total"]) or "nenhuma") +
+                 ". Melhoraram: " + (", ".join(f"`{rotulo(ids, k, False)}`" for k, v in portas.items() if k in anterior["portas"] and v["total"] < anterior["portas"][k]["total"]) or "nenhuma"))
     else:
         L.append("- primeira execução: sem base de comparação. Rode de novo daqui a 2 semanas.")
     (AQUI / "saude-historico.md").write_text("\n".join(L) + "\n", encoding="utf-8")

@@ -26,50 +26,51 @@ Cada decisão persistida cita evidências observáveis. Nome isolado é pista, n
 
 ## Política de modelos
 
-- `forte`: Sonnet; âncoras de regra, risco, impacto ou ambiguidade altos.
-- `medio`: Sonnet; integrações, orquestrações, transformações e contratos executáveis.
-- `economico`: Haiku; estruturas simples delegadas, auxiliares, scaffolding e ruído que ainda exigem leitura.
+Qual modelo atende cada tier, o orçamento de tokens e o paralelismo são **configuração**: `modelos-mapeamento.json` é a fonte única, e o plano os republica no cabeçalho da onda (`harness_onda` ou `--cabecalho-onda`). Esta taxonomia não repete número nem nome de modelo de tier: valor copiado em prosa envelhece na primeira afinação do JSON e o contrato passa a mentir sem ninguém ver.
+
+- `forte`: âncoras de regra, risco, impacto ou ambiguidade altos; recebe o modelo mais forte da configuração.
+- `medio`: integrações, orquestrações, transformações e contratos executáveis; escala ao forte por regra densa (`escalonar_para_forte`), em vez de encarecer o tier inteiro.
+- `economico`: estruturas simples delegadas, auxiliares, scaffolding e ruído que ainda exigem leitura.
 - `deterministico`: sem modelo; apenas fatos integralmente demonstrados pelo catálogo, sem anotação semântica pendente.
-- `mapear-excepcional`: Opus fora dos tiers, somente após Sonnet registrar ambiguidade irredutível, contrato contraditório ou regra transversal densa. Não é fallback de erro, timeout, tamanho ou impacto isolado e não participa das quatro partições.
+- `mapear-excepcional`: fora dos tiers (agente e modelo em `escalonamento_excepcional`), somente após o tier forte registrar ambiguidade irredutível, contrato contraditório ou regra transversal densa. Não é fallback de erro, timeout, tamanho ou impacto isolado e não ocupa partição concorrente.
 
 ## Capacidade e empacotamento
 
-- Forte e médio usam alvo de 800.000 tokens estimados por partição Sonnet, com reserva/tolerância até o máximo de 880.000.
-- Econômico usa alvo de 160.000 tokens estimados por partição Haiku, com reserva/tolerância até o máximo de 176.000.
-- Excepcional usa alvo de 800.000 tokens estimados Opus, com reserva/tolerância até o máximo de 880.000, sequencialmente e fora das até quatro partições concorrentes.
-- O custo local usa `ceil(caracteres / 3)`. É estimativa determinística de planejamento, não contagem exata de tokens do runtime nem promessa de payload real.
+- Alvo e máximo de tokens por partição: `tiers.<tier>.contexto_tokens_alvo` e `contexto_tokens_maximo`; do excepcional, `escalonamento_excepcional.contexto_tokens_alvo` e `contexto_tokens_maximo`. O excepcional roda sequencialmente, fora das partições da onda.
+- Partições concorrentes por onda: `tiers.<tier>.paralelismo` do tier ativo. A partição fecha também por saída (`execucao.saida_tokens_maximo_particao`).
+- O custo local usa `ceil(caracteres / execucao.chars_por_token_estimado)`. É estimativa determinística de planejamento, não contagem exata de tokens do runtime nem promessa de payload real.
 - Não existe limite fixo de símbolos por campanha, onda ou partição.
 - Classes/unidades permanecem inteiras. Se a próxima unidade não couber no máximo, ela é adiada.
 - Somente unidade que sozinha excede o máximo pode ser fragmentada. Símbolo individual oversized permanece isolado e sinalizado.
 
-## Delegação Sonnet → Haiku
+## Delegação ao econômico
 
-Sonnet pode concluir que DTO, model, entity, record, enum ou auxiliar não contém regra própria. Nesse caso não encerra o símbolo: emite evento `tier=economico` e `revisado=false`.
+O analista forte ou médio pode concluir que DTO, model, entity, record, enum ou auxiliar não contém regra própria. Se **leu o corpo**, rebaixa direto: `tier=economico` com `revisado=true` (contrato `/mapear`, bastão médio → econômico, passo 0). Se não leu, não encerra o símbolo: emite evento `tier=economico` e `revisado=false`.
 
 O bastão usa campos já existentes:
 
 - `resumo`: síntese da responsabilidade estrutural;
 - `evidencias`: entradas prefixadas por `responsabilidade-local:`, `dono-regra:`, `consumidor-produtor:` e `limite:`.
 
-O planner preserva esses dados no item reclassificado. O agente principal os entrega ao Haiku junto com o corpo. Haiku confere a estrutura e somente então emite `revisado=true`. Se corpo e bastão divergirem, o item retorna ao Sonnet. Reclassificação é por símbolo; arquivo misto não é rebaixado integralmente.
+O planner preserva esses dados no item reclassificado. O agente principal os entrega ao analista econômico junto com o corpo. Ele confere a estrutura e somente então emite `revisado=true`. Se corpo e bastão divergirem, o item retorna ao tier de origem. Reclassificação é por símbolo; arquivo misto não é rebaixado integralmente.
 
 Estrutura sem bastão pode ser descrita apenas localmente, com `uso não está no mapa`; ausência de aresta não prova ausência de consumidor.
 
 ## Estruturas e sinais contratuais
 
-Tamanho baixo não prova simplicidade. Método comportamental, controle, cálculo, efeito, exceção, conversão customizada, getter/setter com lógica, invariante, transversalidade e fronteira externa impedem rebaixamento automático. Atributos de validação/serialização, defaults, nullability, enum values persistidos, reflexão/source generation, eventos/mensagens públicas e configuração de persistência exigem decisão Sonnet antes da delegação.
+Tamanho baixo não prova simplicidade. Método comportamental, controle, cálculo, efeito, exceção, conversão customizada, getter/setter com lógica, invariante, transversalidade e fronteira externa impedem rebaixamento automático. Atributos de validação/serialização, defaults, nullability, enum values persistidos, reflexão/source generation, eventos/mensagens públicas e configuração de persistência exigem decisão do tier forte ou médio antes da delegação.
 
 ## Testes
 
-Teste com assert, exceção esperada, snapshot, verificação, ordenação ou caso parametrizado é contrato executável e usa Sonnet. Opus só entra quando teste e implementação expressam contratos conflitantes ou ambiguidade irredutível. Fixture, builder, mock/fake, massa, classe vazia ou gerada sem assert/invariante pode usar Haiku. Pasta/nome de teste ou corpo curto não bastam para rebaixar.
+Teste com assert, exceção esperada, snapshot, verificação, ordenação ou caso parametrizado é contrato executável: piso `medio`, nunca `economico`. O excepcional só entra quando teste e implementação expressam contratos conflitantes ou ambiguidade irredutível. Fixture, builder, mock/fake, massa, classe vazia ou gerada sem assert/invariante pode ser `economico`. Pasta/nome de teste ou corpo curto não bastam para rebaixar.
 
 ## Escalonamento strong-first
 
-A campanha usa o primeiro tier não vazio em `forte → medio → economico`; quando forte existir, suas âncoras são processadas antes dos itens baratos e maximizam diversidade de domínio e arquivo. Cada onda admite até quatro partições do mesmo tier.
+A campanha usa o primeiro tier não vazio em `forte → medio → economico`; quando forte existir, suas âncoras são processadas antes dos itens baratos e maximizam diversidade de domínio e arquivo. Cada onda admite até `paralelismo` partições do mesmo tier, conforme a configuração.
 
 Após cada onda, persistência, checkpoint e replanejamento são obrigatórios, inclusive após onda forte. Uma leitura pode promover, rebaixar ou delegar símbolos antes das ondas seguintes.
 
-O escalonamento excepcional acontece depois do retorno Sonnet apenas sobre símbolos explicitamente escalados. Ele é sequencial e não cria partição concorrente adicional. Erro ou indisponibilidade interrompe o fluxo e preserva checkpoint.
+O escalonamento excepcional acontece depois do retorno do tier forte apenas sobre símbolos explicitamente escalados. Ele é sequencial e não cria partição concorrente adicional. Erro ou indisponibilidade interrompe o fluxo e preserva checkpoint.
 
 ## Persistência e revisão
 
@@ -78,6 +79,6 @@ O escalonamento excepcional acontece depois do retorno Sonnet apenas sobre símb
 `revisado` é obrigatório:
 
 - `true`: o corpo atribuído foi lido e sua responsabilidade foi concluída pelo agent indicado;
-- `false`: promoção, rebaixamento, delegação ou reclassificação ainda pendente, inclusive quando Sonnet prepara o bastão para Haiku.
+- `false`: promoção, rebaixamento, delegação ou reclassificação ainda pendente, inclusive quando o analista prepara o bastão para o econômico.
 
 Ruído nunca é descartado. Arquivos sem nós continuam no inventário; símbolos classificados como ruído permanecem em filas, coberturas e comparações.

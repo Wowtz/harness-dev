@@ -49,8 +49,8 @@ Após `git pull`/merge: `harness_preflight`; se falhar, pipeline completo. Relei
 ### 6.1 `/mapear`
 O contrato inteiro vive no comando `/mapear`; fora dele, só isto: nunca replaneje com envelope pendente (o planner e o extrator recusam), nunca edite `mapa-semantico.jsonl` e nunca abra `campanha-atual.jsonl`. Resumo: referência §6.1.
 
-### 7. Reuso antes de criação
-Antes de criar controller, serviço, handler, consumer, DTO ou service Angular: `harness_receita` do papel e o exemplar canônico; siga o padrão dele.
+### 7. Reuso antes de criação (DRY)
+Antes de criar controller, serviço, handler, consumer, DTO ou service Angular: `harness_receita` do papel e o exemplar canônico — ele ensina **onde** e **como se registra**; a forma vem do §12. Antes de escrever lógica: `harness_buscar` pelo comportamento e, nos casados, os gêmeos (clones) que `harness_no` mostra; o que já existe se reusa ou se extrai para um lugar só. Duplicar conhecimento é erro, e o validador acusa.
 
 ### 8. Não invente contrato
 Rota, verbo, tópico, fila e forma de objeto vêm do mapa ou do código aberto, nunca de suposição.
@@ -64,8 +64,14 @@ Não mencione `.harness/` em commits, PRs ou mensagens para o time.
 ### 11. Português do Brasil, nunca espanhol
 Tudo que você escreve é **português do Brasil** ou **inglês**, conforme o repositório (`arquitetura.md` §1). Espanhol é erro, sempre — inclusive em identificador, comentário, log e `.harness/`. As trocas mais comuns: `archivo`→`arquivo`, `usuario`→`usuário`, `mensaje`→`mensagem`, `nombre`→`nome`, `fecha`→`data`, `cambio`→`mudança`, `según`→`conforme`, `sin`/`con`→`sem`/`com`. Tabela completa: referência §11. Nunca renomeie identificador existente para corrigir idioma (é contrato, §4).
 
-### 12. Código novo: Clean Architecture (Microsoft) + SRP granular
-- **Forma** vem da Microsoft (Clean Architecture/eShopOnWeb, CQRS/eShopOnContainers, template ardalis/CleanArchitecture), não do legado: dependências apontam para dentro (domínio ← aplicação ← apresentação/infra, infra só ligada no composition root); command/query/DTO são dado imutável sem comportamento; o handler é a unidade de SRP; o controller só despacha. A receita do repositório (`harness_receita`) diz só **onde** fica, **como** se chama e **como** se registra.
-- **Granularidade:** métodos públicos por papel — 0 em command/query/DTO; 1 em handler/consumer/job/helper/service; vários da mesma responsabilidade em repository/validator/extensions/controller/entidade. Todo privado serve a um ponto de entrada da própria classe. Um tipo por arquivo; arquivo com o nome do tipo; namespace terminando na pasta. Mais arquivos pequenos, nunca um que faz tudo.
-- Vale para código novo e tocado. Legado não se refatora de carona (é escopo, §4), mas **não piora**. Em bugfix, corrija no lugar sem adicionar responsabilidade; se a correção pedir uma, é decisão humana.
-- O `validar_entrega.py` mede tudo isso (saída `6`). Tabela completa e fontes: referência §12; ajuste só por decisão humana em `validacao.json`.
+### 12. Tocou, reformou: Clean Architecture (Microsoft), SOLID, Clean Code, YAGNI e DRY
+Régua, não sugestão. Vale para **todo arquivo de produção criado ou tocado**; o legado nunca é parâmetro, e "o resto do repo é assim" não é argumento.
+- **Tocar é reformar.** Arquivo existente que o plano altera sai no padrão inteiro, não só a linha mudada. A reforma é parte do plano (`/reuso`, seção **Reforma**, medida por `python .harness/estrutura_codigo.py <arquivos>`), com seus arquivos, chamadores e testes de caracterização na lista autorizada. Ordem: caracterização verde → reforma sem mudar comportamento nem contrato público → a mudança pedida.
+- **Clean Architecture (Microsoft):** dependências para dentro (domínio ← aplicação ← apresentação/infra); abstração no núcleo, implementação na infra, ligação só no composition root (`Program.cs` + um método de extensão de registro por camada, `Add<Camada>`/`*Module`; não existe projeto "IoC" à parte nesse modelo). Command/query/DTO são dado imutável sem comportamento; o handler é a unidade de SRP; o controller só despacha.
+- **SOLID:** S — métodos públicos por papel (0 em command/query/DTO; 1 em handler/consumer/job/helper/service; vários da mesma responsabilidade em repository/validator/extensions/controller/entidade), um tipo por arquivo, arquivo com o nome do tipo. O — comportamento novo entra por tipo novo, não por mais um `if`/`switch` no existente. L — subtipo honra o contrato da base (sem `NotImplementedException`, sem testar tipo concreto). I — interface pequena, uma por necessidade de quem usa, nunca espelho da classe. D — aplicação e apresentação recebem interface no construtor, nunca classe concreta da solução.
+- **Clean Code:** método até 40 linhas, 5 parâmetros e complexidade 10; nome diz o que faz, no idioma do repo (§11); extraia e renomeie em vez de comentar código confuso.
+- **YAGNI:** só o que um critério do trabalho ou a reforma pede — nada de parâmetro, flag, camada ou ponto de extensão "para o futuro"; privado sem uso é removido.
+- **DRY:** §7. Forma repetida por coincidência, sem conhecimento comum, não é duplicação — mas isso o humano decide.
+- **Exceção é só do humano.** Adiar a reforma de um arquivo (`reforma-adiada`) ou aceitar forma repetida (`dry-coincidente`) passa pelo portão 4.2 e fica em `trabalhos/<slug>.md` → `Exceções estruturais`, com quem e quando. Você recomenda reformar e nunca adia sozinho; sem resposta, reforma.
+- **Bugfix:** teste de regressão vermelho → correção no lugar → verde → reforma do arquivo tocado com os testes verdes. Responsabilidade nova vira colaborador injetado previsto no plano, nunca caminho paralelo.
+- O `validar_entrega.py` mede (saída `6`): tocado = régua inteira, igual a novo; namespace existente não muda (é contrato). Tabela e fontes: referência §12; limite só muda por decisão humana em `validacao.json`.

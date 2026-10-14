@@ -97,7 +97,7 @@ Envelope gravado e não aplicado é leitura de modelo já paga. Replanejar troca
 - a partição fecha também por **saída**, e é esse teto — não o de leitura — que costuma limitar a onda. O valor está em `execucao.saida_tokens_maximo_particao`; a quantidade de símbolos que ele permite sai de dividir por `chars_por_evento_estimado`;
 - `mapear-excepcional` usa Opus, com alvo de 120.000 tokens estimados e reserva/tolerância até o máximo de 150.000, somente após escalonamento explícito Sonnet que traga e preserve `escalonado_por_modelo=claude-sonnet-5` e `motivo_escalonamento`, por ambiguidade irredutível, contrato contraditório ou regra transversal densa;
 - impacto, tamanho, erro, timeout ou indisponibilidade não acionam Opus;
-- o excepcional é sequencial, não ocupa nem cria uma quinta partição concorrente;
+- o excepcional é sequencial, não ocupa nem cria uma partição concorrente a mais;
 - o custo local é estimado deterministicamente por `ceil(caracteres / 3)` para planejamento; não é contagem exata de tokens do runtime nem promessa de payload real.
 
 ## Campanha publicada

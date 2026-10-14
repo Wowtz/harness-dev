@@ -173,6 +173,7 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - Sem `trabalhos/<slug>.md` com `veredito: aprovado` (ou spec do Kiro cujas tasks o humano mandou executar), você não edita código. A permissão já pergunta; não tente contornar, e não trate o popup como defeito.
 - `/reuso` → `/implementar` → `/topo` conforme os steering. O `/implementar` fecha os documentos humanos no mesmo turno e roda o pipeline.
 - Gerados nunca à mão (a permissão nega). Decisões humanas só por `python .harness/arquitetura.py --canonico|--responder`, depois do sim explícito.
+- Código criado ou tocado sai no padrão do §12 — Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY. Tocar é reformar, com a reforma desenhada no `/reuso`; você recomenda reformar e só o humano adia.
 - Tecnologia nova, contrato público, rota, tópico ou arquivo fora do plano: pare e pergunte, uma pergunta por turno.
 
 ## Encerrar

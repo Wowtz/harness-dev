@@ -28,7 +28,15 @@ Jest e Nx/Jest. Comandos podem ser fixados em `.harness/validacao.json` (dono hu
   {"solucao": "src/App.sln", "projeto_nx": "portal", "tsconfig": "tsconfig.json",
    "meta_cobertura": 90, "teto_rodadas": 3}
 
-Cascata: build → estrutura (SRP/clean code medidos pelo estrutura_codigo.py) → testes → cobertura.
+Cascata: build → estrutura (Clean Architecture, SOLID, Clean Code, YAGNI e DRY medidos pelo
+estrutura_codigo.py) → testes → cobertura.
+
+Estrutura: arquivo novo e arquivo TOCADO (diferente do HEAD) cumprem a régua inteira — tocar é
+reformar. A única saída é decisão humana registrada no trabalho, na seção "Exceções estruturais",
+uma linha por arquivo com a palavra `decisão` (quem e quando):
+  - `src/X/Legado.cs` — reforma-adiada — <motivo> — decisão: <quem> <data>
+  - `src/X/Outro.cs` — dry-coincidente — <motivo> — decisão: <quem> <data>
+`reforma-adiada` volta o arquivo ao regime "não piora"; `dry-coincidente` dispensa o DRY dele.
 
 Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
@@ -68,6 +76,9 @@ SECAO_ARQUIVOS = re.compile(
     re.MULTILINE | re.DOTALL | re.IGNORECASE,
 )
 RE_CAMINHO = re.compile(r"`([^`\s]+\.[A-Za-z0-9]{1,8})`|(?:^|\s)((?:[\w.\-]+[\\/])+[\w.\-]+\.[A-Za-z0-9]{1,8})")
+SECAO_EXCECOES = re.compile(r"^[#\s>*-]*\**\s*Exce[cç][õo]es\s+estruturais\b.*?$(.*?)(?=^\s*#|\Z)",
+                            re.MULTILINE | re.DOTALL | re.IGNORECASE)
+EXCECOES = ("reforma-adiada", "dry-coincidente")
 
 
 def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
@@ -85,6 +96,28 @@ def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
         if valor not in vistos:
             vistos.append(valor)
     return vistos
+
+
+def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[str]], list[str]]:
+    """{exceção: {arquivo}} da seção "Exceções estruturais"; linha sem `decisão` não vale e volta como aviso."""
+    achadas: dict[str, set[str]] = {e: set() for e in EXCECOES}
+    if not slug:
+        return achadas, []
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/") if caminho.exists() else ""
+    secao = SECAO_EXCECOES.search(texto)
+    avisos = []
+    for linha in (secao.group(1).splitlines() if secao else []):
+        tipos = [e for e in EXCECOES if e in linha.lower()]
+        caminhos = [(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(linha)]
+        if not tipos or not caminhos:
+            continue
+        if "decis" not in linha.lower():
+            avisos.append(f"exceção ignorada, sem decisão humana registrada: {linha.strip()}")
+            continue
+        for tipo in tipos:
+            achadas[tipo].update(caminhos)
+    return achadas, avisos
 
 
 def carregar_config(pasta: Path) -> dict:
@@ -403,36 +436,83 @@ def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp:
 
 # ---------------------------------------------------------------- estrutura (SRP / clean code medido)
 def versao_no_head(raiz: Path, rel: str) -> str | None:
-    """Conteúdo do arquivo no HEAD; None = arquivo novo."""
+    """Conteúdo do arquivo no HEAD, sem BOM; None = arquivo novo."""
     r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=raiz, capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
-    return r.stdout if r.returncode == 0 else None
+    return r.stdout.removeprefix("\ufeff") if r.returncode == 0 else None
 
 
-def etapa_estrutura(raiz: Path, producao: list[str], config: dict) -> tuple[list[dict], str]:
-    """Violações de estrutura nos arquivos de produção autorizados, e uma nota quando a etapa não roda."""
+def nos_do_catalogo(pasta: Path) -> list[dict] | None:
+    """Métodos de produção do catálogo, para o DRY; None quando não há catálogo."""
+    caminho = pasta / "catalogo.json"
+    if not caminho.exists():
+        return None
+    try:
+        nos = json.loads(caminho.read_text(encoding="utf-8")).get("nos", [])
+    except (json.JSONDecodeError, OSError):
+        return None
+    return [n for n in nos if n.get("kind") == "metodo" and not RE_TESTE.search((n.get("arquivo") or "").replace("\\", "/"))]
+
+
+def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
+                    excecoes: dict[str, set[str]] | None = None) -> tuple[list[dict], list[str]]:
+    """Violações de estrutura nos arquivos de produção autorizados, e as notas do que foi avaliado como."""
     if config.get("estrutura") is False:
-        return [], "estrutura: desligada em validacao.json"
+        return [], ["estrutura: desligada em validacao.json"]
     try:
         import estrutura_codigo
     except ImportError:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import estrutura_codigo
     if subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=raiz, capture_output=True).returncode != 0:
-        return [], "estrutura: não avaliada (sem git não dá para separar código novo de legado)"
+        return [], ["estrutura: não avaliada (sem git não dá para separar arquivo novo, tocado e intocado)"]
     limites = config.get("estrutura") if isinstance(config.get("estrutura"), dict) else {}
-    violacoes = []
-    for rel in producao:
-        alvo = resolver(rel, raiz)
-        if not alvo.exists() or not estrutura_codigo.linguagem_de(rel):
-            continue
-        try:
-            achadas = estrutura_codigo.avaliar(rel, alvo.read_text(encoding="utf-8-sig", errors="replace"),
-                                               versao_no_head(raiz, rel), limites)
-        except estrutura_codigo.SemParser as exc:
-            return [], f"estrutura: não avaliada ({exc})"
-        violacoes += [{"arquivo": alvo, "linha": v["linha"], "titulo": v["titulo"]} for v in achadas]
-    return violacoes, ""
+    excecoes = excecoes or {}
+    normalizar = lambda c: c.replace("\\", "/")
+    adiadas = {normalizar(c) for c in excecoes.get("reforma-adiada", set())}
+    isentos_dry = {normalizar(c) for c in excecoes.get("dry-coincidente", set())}
+    reformar_repo = estrutura_codigo.reformar_por_padrao(limites)
+    violacoes, entregas, reforma, nao_piora = [], [], [], []
+    try:
+        for rel in producao:
+            alvo = resolver(rel, raiz)
+            linguagem = estrutura_codigo.linguagem_de(rel)
+            if not alvo.exists() or not linguagem:
+                continue
+            atual = alvo.read_text(encoding="utf-8-sig", errors="replace")
+            anterior = versao_no_head(raiz, rel)
+            if estrutura_codigo.intocado(atual, anterior):
+                continue
+            reformar = reformar_repo and normalizar(rel) not in adiadas
+            if anterior is not None:
+                (reforma if reformar else nao_piora).append(rel)
+            agora = estrutura_codigo.medir(atual, linguagem)
+            antes = estrutura_codigo.medir(anterior, linguagem) if anterior is not None else None
+            achadas = estrutura_codigo.avaliar(rel, atual, anterior, limites, reformar=reformar,
+                                               agora=agora, antes=antes)
+            entregas.append({"rel": rel, "agora": agora, "antes": antes, "reformar": reformar,
+                             "isento": normalizar(rel) in isentos_dry})
+            violacoes += [{"arquivo": alvo, "linha": v["linha"], "titulo": v["titulo"]} for v in achadas]
+    except estrutura_codigo.SemParser as exc:
+        return [], [f"estrutura: não avaliada ({exc})"]
+    notas = []
+    catalogo = nos_do_catalogo(raiz / ".harness") if entregas else []
+    try:
+        duplicadas = estrutura_codigo.duplicacoes(entregas, catalogo or [], limites)
+    except estrutura_codigo.SemForma as exc:
+        duplicadas = []
+        notas.append(f"DRY: não avaliado ({exc})")
+    violacoes += [{"arquivo": resolver(v["arquivo_rel"], raiz), "linha": v["linha"], "titulo": v["titulo"]}
+                  for v in duplicadas]
+    if reforma:
+        notas.append(f"reforma: {len(reforma)} arquivo(s) tocado(s) medido(s) pela régua inteira ({', '.join(reforma)})")
+    if nao_piora:
+        notas.append(f"não piora, por decisão humana: {', '.join(nao_piora)}")
+    if isentos_dry:
+        notas.append(f"DRY dispensado por decisão humana: {', '.join(sorted(isentos_dry))}")
+    if catalogo is None:
+        notas.append("DRY: sem catalogo.json, só entre os arquivos entregues")
+    return violacoes, notas
 
 
 # ---------------------------------------------------------------- principal
@@ -443,6 +523,7 @@ def executar(args) -> int:
     meta = float(args.meta if args.meta is not None else config.get("meta_cobertura", 90))
     teto = int(config.get("teto_rodadas", 3))
     autorizados = arquivos_autorizados(pasta, args.trabalho) if args.trabalho else []
+    excecoes, avisos_excecao = excecoes_estruturais(pasta, args.trabalho)
     cobertura = not args.sem_cobertura
 
     L: list[str] = []
@@ -470,18 +551,20 @@ def executar(args) -> int:
             print("\n".join(L))
             return SAIDA_BUILD
         L.append("build ok")
-        # 2. estrutura: SRP e clean code medidos no que foi tocado
-        violacoes, nota = etapa_estrutura(raiz, producao, config)
-        if nota:
-            L.append(nota)
+        # 2. estrutura: Clean Architecture, SOLID, Clean Code, YAGNI e DRY no que foi criado ou tocado
+        violacoes, notas = etapa_estrutura(raiz, producao, config, excecoes)
+        L += avisos_excecao + notas
         if violacoes:
             L += relatorio_erros("estrutura fora do padrão", violacoes, raiz)
-            L.append("\nDivida por responsabilidade seguindo a receita do papel (harness_receita): extraia classe ou "
-                     "método nomeado pelo que faz, na pasta do exemplar. Legado acima do limite não é cobrado, mas "
-                     "não pode crescer. Limite inadequado é decisão humana (validacao.json → estrutura).")
+            L.append("\nArquivo novo ou tocado sai no padrão: tocar é reformar. Divida por responsabilidade seguindo a "
+                     "receita do papel (harness_receita) — classe ou método nomeado pelo que faz, na pasta do "
+                     "exemplar; dependência por interface registrada no composition root; nada duplicado. Reforma "
+                     "de legado anda com teste de caracterização verde antes e depois. Arquivo, chamador ou teste "
+                     "fora da lista autorizada é escopo: volte a elaboracao. Adiar a reforma de um arquivo ou mudar "
+                     "limite é decisão humana (trabalho → Exceções estruturais; validacao.json → estrutura).")
             print("\n".join(L))
             return SAIDA_ESTRUTURA
-        if not nota:
+        if not any(n.startswith("estrutura:") for n in notas):
             L.append("estrutura ok")
         # 3. testes
         if pilha == "dotnet":

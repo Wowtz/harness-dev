@@ -1,0 +1,5 @@
+# Gerados localmente: nunca entram no git
+__pycache__/
+*.pyc
+# Zips do empacotar.py
+dist/

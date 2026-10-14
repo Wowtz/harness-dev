@@ -55,7 +55,8 @@ Comando é um roteiro; agent é um contexto isolado com as ferramentas certas. O
 - `harness-consultor` — só leitura pelo MCP, para uma sessão inteira de perguntas sobre o mapa sem risco de escrita.
 - `harness-dev` — implementação sob o portão, quando a tarefa vai consumir muitas unidades autorizadas.
 
-## Duas regras que nenhum comando dispensa
+## Três regras que nenhum comando dispensa
 
 - **O mapa afirma presença, nunca ausência.** Resultado vazio significa "não está no mapa", não "não existe".
 - **Uma pergunta por turno.** Diante de decisão humana legítima, o comando apresenta a evidência, pergunta e encerra o turno.
+- **Tocou, reformou.** Arquivo criado ou tocado sai no padrão: Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY. O `/reuso` desenha a reforma e o `/implementar` a mede; adiar a reforma de um arquivo é decisão sua, registrada no trabalho.

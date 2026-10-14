@@ -2,6 +2,10 @@
 name: mapear
 description: Orquestra a campanha de mapeamento semântico strong-first — roda o pipeline determinístico, distribui as partições aos analistas read-only e aplica cada envelope transacionalmente pelo planner.
 model: claude-sonnet-5
+# Ferramentas @harness vêm do POWER harness (o MCP direto está desligado neste Kiro):
+# includePowers liga o power, e as regras abaixo liberam só ele. Sem isto o
+# orquestrador não alcança harness_onda/harness_particao e cai sempre no shell.
+includePowers: true
 # O contrato é carregado por caminho, não escolhido pelo humano numa lista.
 # steering/mapear.md é `inclusion: manual`, então sem isto o operador precisaria
 # selecioná-lo à mão — e o autocomplete às vezes lista também cópias antigas
@@ -25,6 +29,7 @@ tools:
   # entra em contexto. Sem ele, o agent para pedindo aprovação para ler o próprio
   # contrato.
   - context
+  - "@harness"
 allowedTools:
   - read
   - read_file
@@ -37,10 +42,12 @@ allowedTools:
   - todo_list
   - context
   - disclose_context
-  # Apagar o envelope aplicado é hot path: 4 por onda. Sem isso, cada onda
-  # cobra aprovações repetidas. O escopo de caminho é imposto pelas regras
-  # de fs_write abaixo, não por esta lista.
-  - delete_file
+  - "@harness"
+  # `delete_file` NÃO entra aqui. Quem apaga o envelope é o próprio
+  # `--aplicar-eventos`: saída 0 apaga, saída 3 reescreve só com as unidades
+  # retidas para o analista corrigir. Apagar à mão um envelope de saída 3 joga
+  # fora exatamente o que precisava de correção. O único apagar legítimo é o do
+  # lixo de onda abortada, raro e deliberado: esse pede aprovação.
 permissions:
   rules:
     # ---------------------------------------------------------------------
@@ -56,6 +63,13 @@ permissions:
     # Carregar o próprio contrato de steering. É texto, não ação.
     - capability: context
       match: ["*"]
+      effect: allow
+    # Só o MCP do harness: harness_onda, harness_particao, preflight e consultas.
+    - capability: mcp
+      match: ["@harness/*", "harness/*", "harness"]
+      effect: allow
+    - capability: power
+      match: ["harness-mapa", "power-harness", "harness"]
       effect: allow
     # Contrato do harness: este agent escreve SOMENTE dentro de <repo>/.harness/.
     # deny é irreversível e vence qualquer allow, então nenhuma configuração de
@@ -179,12 +193,13 @@ permissions:
         - "**/.harness/anotacoes.md"
         - "**/.harness/trabalhos/*.md"
       effect: allow
-    # Envelope: necessário para APAGAR depois de confirmar a aplicação.
-    # Quem grava o conteúdo é o analista que leu o código; você nunca o redigita.
+    # Envelope: quem grava é o analista que leu o código, e quem apaga é o
+    # planner (`--aplicar-eventos`). Você nunca o redigita nem o apaga depois de
+    # aplicar. Apagar lixo de onda abortada é deliberado: pede aprovação.
     - capability: fs_write
       match:
         - "**/.harness/eventos-*.jsonl"
-      effect: allow
+      effect: ask
     - capability: subagent
       match:
         - "mapear-forte"

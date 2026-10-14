@@ -4249,7 +4249,6 @@ def render_plano(plano: dict[str, Any]) -> str:
         "## Modelos e limites",
         "",
         f"Execução: **até {execucao['paralelismo']} partições por onda** · estimativa local: **ceil(chars / {execucao['chars_por_token_estimado']}) tokens**, incluindo payload JSON · sem limite fixo de símbolos.",
-        "Orçamento por partição: forte/médio alvo 120.000 e máximo 150.000 tokens; econômico alvo 120.000 e máximo 150.000 tokens.",
         f"Opus excepcional: `{plano['modelos']['escalonamento_excepcional']['agente']}` / "
         f"`{plano['modelos']['escalonamento_excepcional']['modelo']}`, somente após escalonamento Sonnet e fora das partições · "
         f"alvo {plano['modelos']['escalonamento_excepcional']['contexto_tokens_alvo']} · "

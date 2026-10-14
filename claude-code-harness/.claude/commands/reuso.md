@@ -56,24 +56,28 @@ Alternativa declarada: sem a MCP do harness na sessão, diga isso em uma linha e
 ## Bugfix: corrigir no lugar
 Quando `tipo: bugfix`, o padrão é **consertar o fluxo que já existe**, não construir outro ao lado dele.
 1. Localize a causa raiz em `símbolo@hash` e `arquivo:linha` do fluxo defeituoso (`harness_fluxo` da porta afetada). Sintoma sem causa localizada é lacuna.
-2. A correção altera os arquivos desse fluxo. `Criar` só aceita arquivo de teste.
+2. A correção altera os arquivos desse fluxo. `Criar` só aceita arquivo de teste e os colaboradores que a reforma do arquivo tocado extrair (seção Desenho, item 4) — extrair responsabilidade do mesmo fluxo não é caminho paralelo.
 3. É proibido criar classe, método, handler, rota, consumer ou fluxo paralelo e deixar o antigo como resíduo. Se a correção no lugar for de fato inviável, isso é decisão humana (portão 4.2): mostre a evidência de por que o conserto no lugar não serve e, na opção de criar, inclua no plano a **remoção ou migração do antigo** — arquivos, chamadores (`harness_impacto` do símbolo antigo) e testes antigos — dentro dos arquivos autorizados. Recomendação sua não substitui a resposta.
 4. Inclua um **teste de regressão** que reproduz o defeito: precisa falhar antes da correção e passar depois.
 
-## Desenho: Clean Architecture (Microsoft) + uma responsabilidade por arquivo
-O plano já nasce dividido, porque a lista de arquivos autorizados é fechada aqui. A forma segue a Microsoft (referência §12), não o legado; a receita do repositório diz onde fica e como se chama.
+## Desenho: Clean Architecture (Microsoft), SOLID, Clean Code, YAGNI e DRY — e o tocado sai reformado
+O plano já nasce dividido, porque a lista de arquivos autorizados é fechada aqui. A forma segue a Microsoft (referência §12), não o legado; a receita do repositório diz onde fica e como se chama. Isto é régua, não sugestão.
 1. Cada comportamento novo é um tipo com um papel: command/query/DTO (dado imutável, sem método), handler (1 ponto de entrada), validator (regras no pipeline, não no handler), repository/serviço de infraestrutura (atrás de uma interface do Core/Application). Um tipo por arquivo: command e handler são dois arquivos.
-2. Camadas: o handler na aplicação depende de interfaces do Core/Application, nunca de Data/Infra/Api; o controller só monta o command e despacha.
-3. `Estender` uma classe só quando o comportamento é da MESMA responsabilidade dela. Responsabilidade nova numa classe existente vira colaborador novo, injetado nela.
-4. Legado acima dos limites não cresce: o que é novo vai para arquivo próprio. Refatorar o legado inteiro não entra de carona — é escopo, e só com decisão humana.
-5. Bugfix corrige no lugar e não adiciona responsabilidade; se a correção pedir uma, é decisão humana.
-O `validar_entrega.py` mede isso no `/implementar` (saída `6`), então desenho que não divide volta como erro.
+2. **Camadas e DIP:** o handler/serviço da aplicação recebe **interfaces** no construtor, nunca classe concreta da solução; a interface mora no Domain/Application, a implementação onde ela vive hoje (infra ou o projeto que a hospeda) e o registro interface → implementação vai para o composition root, por um método de extensão de registro da camada (`Add<Camada>`/`*Module`) chamado do `Program.cs` — não se cria projeto "IoC". O controller só monta o command e despacha.
+3. **ISP e OCP:** interface pequena, uma por necessidade de quem a consome, nunca espelho da classe. `Estender` uma classe só quando o comportamento é da MESMA responsabilidade dela; responsabilidade nova vira colaborador novo, injetado por interface.
+4. **Reforma dos arquivos tocados (obrigatória).** Todo arquivo de produção **existente** que o plano altera sai no padrão inteiro, não só a linha mudada. Rode `python .harness/estrutura_codigo.py <arquivos existentes do plano>` e leve o diagnóstico para a seção **Reforma** do dossiê: cada ponto → desenho da correção (colaborador extraído, interface criada e registrada, privado morto removido, duplicação unificada) → arquivos que entram, inclusive chamadores (`harness_impacto`) quando a assinatura pública muda → teste de caracterização que trava o comportamento atual antes de mexer. Reforma não muda comportamento nem contrato público (rota, verbo, tópico, fila, forma serializada); se precisar mudar, é decisão humana.
+5. **Exceção é do humano.** Reforma desproporcional à tarefa (ex.: arquivo de 2.000 linhas tocado por uma linha) não se resolve sozinho: mostre o custo medido pelo diagnóstico e faça a pergunta do portão 4.2 — **reformar tudo** (recomendado), **reformar parte e adiar o resto** ou **adiar**. A resposta vai para `## Exceções estruturais` (`reforma-adiada`, com quem e quando), que o validador lê. Sem resposta, o plano reforma. O mesmo vale para forma repetida por coincidência (`dry-coincidente`).
+6. **YAGNI:** só entra o que um critério da tarefa ou a reforma pede — nada de parâmetro, flag, camada ou ponto de extensão "para o futuro". A interface existe porque o consumidor depende dela (DIP), não "para trocar depois".
+7. **DRY:** antes de criar, `harness_buscar` pelo comportamento e, nos casados, os gêmeos (clones) que `harness_no` mostra; o que já existe se reusa ou se extrai para um lugar só. O validador compara a forma de cada método entregue com o catálogo inteiro.
+8. Bugfix corrige no lugar (seção Bugfix) e a reforma do arquivo tocado vem depois do teste de regressão verde.
+O `validar_entrega.py` mede isso no `/implementar` (saída `6`): arquivo tocado é medido pela régua inteira, igual a novo. Desenho que não divide ou não reforma volta como erro.
 
 ## Plano de testes (feature e bugfix)
 1. **Tipos praticados.** Levante todos os tipos de teste que a aplicação já faz, com evidência: projetos `*Tests`/`*.Tests`/`*.spec.ts`, frameworks (xUnit/NUnit/MSTest, Jest/Karma/Jasmine, Cypress/Playwright), integração (`WebApplicationFactory`, Testcontainers, banco em memória), contrato, snapshot/`Verify`, e2e, e os comandos que o CI roda (`azure-pipelines*.yml`, `.github/workflows`, `package.json` scripts, `*.runsettings`). Ler esses arquivos de configuração é levantamento técnico e não conta no limite de seis arquivos de código.
 2. **Matriz de testes.** Para **cada** arquivo de produção alterado ou criado: `arquivo → tipo de teste → arquivo de teste → caso(s) → comando`. Todos os tipos praticados entram. Um tipo só fica fora com evidência de que não alcança aquele arquivo (ex.: e2e só do front, arquivo é backend), escrita na matriz e visível no portão de aprovação.
-3. **Cobertura mínima de 90% de linhas por arquivo** alterado ou criado, medida pela ferramenta que o repo já usa (coverlet/`--collect:"XPlat Code Coverage"`, `ng test --code-coverage`, `jest --coverage`). Registre também ramos. Ferramenta de cobertura ausente no repo é tecnologia nova: decisão humana. Arquivo legado cujo alcance de 90% exigiria testar muito além da tarefa também é decisão humana; nunca rebaixe a meta sozinho.
-4. Todo arquivo de teste (novo ou alterado) entra na lista fechada de **Arquivos autorizados** — o portão de escrita recusa o que não estiver lá.
+3. **Caracterização antes da reforma.** Cada arquivo existente da seção **Reforma** tem teste que trava o comportamento atual (entrada → saída, efeitos e exceções do que vai ser movido), escrito e verde antes de mexer na estrutura. Ele entra na matriz.
+4. **Cobertura mínima de 90% de linhas por arquivo** alterado ou criado, medida pela ferramenta que o repo já usa (coverlet/`--collect:"XPlat Code Coverage"`, `ng test --code-coverage`, `jest --coverage`). Registre também ramos. Ferramenta de cobertura ausente no repo é tecnologia nova: decisão humana. Arquivo legado cujo alcance de 90% exigiria testar muito além da tarefa também é decisão humana; nunca rebaixe a meta sozinho.
+5. Todo arquivo de teste (novo ou alterado) entra na lista fechada de **Arquivos autorizados** — o portão de escrita recusa o que não estiver lá.
 
 ## Dossiê obrigatório
 - **Tarefa e estado**: tarefa, `tipo` (bugfix/feature), complementos e ponto de retomada.
@@ -82,9 +86,11 @@ O `validar_entrega.py` mede isso no `/implementar` (saída `6`), então desenho 
 - **Cobertura dos critérios**: uma linha por obrigação da tarefa, no formato `critério → evidência/alteração → validação`. Nenhum critério pode ficar opcional, implícito ou sem teste/check.
 - **Decisões**: abertas/respondidas com evidência, resposta, autor e data.
 - **Reusar / Estender / Criar**: mudança exata, receita, exemplar, origem, estado e saúde; para cada arquivo criado, a responsabilidade única dele em uma frase.
+- **Reforma**: para cada arquivo de produção existente da lista, o diagnóstico de `estrutura_codigo.py` (ou "já está no padrão"), o desenho de cada correção, os arquivos e chamadores que ela traz e o teste de caracterização.
+- **Exceções estruturais** (`## Exceções estruturais`): só com decisão humana respondida — `` `arquivo` — reforma-adiada|dry-coincidente — motivo — decisão: quem data``. Vazia é o normal.
 - **Não está no mapa**: termo e investigação; bloqueio impede finalização.
 - **Impacto**: por símbolo, contrato/rota/tópico, dependentes de primeiro nível e limites fora do grafo/federação.
-- **Arquivos autorizados**: lista fechada, já dividida por responsabilidade (seção Desenho).
+- **Arquivos autorizados**: lista fechada, já dividida por responsabilidade e incluindo tudo o que a reforma cria ou altera (seção Desenho).
 - **Validação**: comando e asserção que comprovam cada critério.
 - **Fotografia técnica**:
   - objeto de geração completo `{id, origem, head, dirty, catalogo_hash}` do catálogo/plano/deriva e estado observado de HEAD/dirty;
@@ -100,8 +106,9 @@ Quando o levantamento parecer fechado:
 2. Releia a tarefa original linha por linha e confronte com **Cobertura dos critérios**, fotografia, arquivos e validação.
 3. Procure contradições como `obrigatório` × `opcional`, comparer/contrato diferente do código, "confirmar", "sugestão" ou asserção que não prova o requisito. Isso é lacuna técnica: volte a `elaboracao` e resolva; não ofereça aprovação.
 4. Confirme que toda alteração de contrato/rota/tópico teve impacto executado e que toda porta/contrato tem fluxo forward. Lacuna impede `pendente`.
-4.1. Confirme que `tipo` está respondido, que todo arquivo de produção alterado/criado aparece na **Matriz de testes** com todos os tipos praticados (ou exclusão justificada) e meta de 90%, e que os arquivos de teste estão nos autorizados. Em bugfix, `Criar` com arquivo que não é teste, sem decisão respondida e plano de remoção do antigo, é lacuna.
-5. Com zero lacunas, altere `elaboracao → pendente`, registre telemetria e apresente uma revisão compacta: tipo, comportamento, causa raiz (bugfix), decisões, impacto, fotografia técnica, arquivos, cobertura dos critérios, matriz de testes e comandos de validação.
+4.1. Confirme que `tipo` está respondido, que todo arquivo de produção alterado/criado aparece na **Matriz de testes** com todos os tipos praticados (ou exclusão justificada) e meta de 90%, e que os arquivos de teste estão nos autorizados. Em bugfix, `Criar` com arquivo que não é teste nem colaborador extraído pela reforma, sem decisão respondida e plano de remoção do antigo, é lacuna.
+4.2. Confirme que todo arquivo de produção existente da lista tem diagnóstico e reforma desenhada com teste de caracterização — ou exceção humana registrada em `Exceções estruturais`. Arquivo tocado sem uma das duas é lacuna; exceção escrita por você, sem resposta humana, também.
+5. Com zero lacunas, altere `elaboracao → pendente`, registre telemetria e apresente uma revisão compacta: tipo, comportamento, causa raiz (bugfix), decisões, impacto, reforma (o que cada arquivo tocado ganha), fotografia técnica, arquivos, cobertura dos critérios, matriz de testes e comandos de validação.
 6. Faça exatamente uma pergunta com `AskUserQuestion` (as 4 opções abaixo como botões; sem a ferramenta, em texto com as letras) e encerre:
    - **A. Aprovar** — autorizar promoção para `aprovado`.
    - **B. Solicitar ajustes** — voltar a `elaboracao`; o humano descreve o ajuste.

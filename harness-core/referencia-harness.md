@@ -105,23 +105,62 @@ Preflight; se falhar, pipeline completo (§0). Depois: `pendentes.md` (o que fal
 
 O idioma legítimo (pt, en ou misto) é fato do repositório, publicado em `arquitetura.md` §1; `misto` segue a pasta e o namespace de destino. Na dúvida, espelhe um símbolo vizinho do mesmo papel. Nunca renomeie identificador existente para corrigir idioma (é mudança de contrato, §4); registre como achado.
 
-## §12 Estrutura de código — Clean Architecture (Microsoft) + SRP granular
+## §12 Estrutura de código — tocou, reformou: Clean Architecture (Microsoft), SOLID, Clean Code, YAGNI e DRY
 
 Fontes da forma: [Clean Architecture — Architect Modern Web Applications with ASP.NET Core](https://learn.microsoft.com/dotnet/architecture/modern-web-apps-azure/common-web-application-architectures) (eShopOnWeb), [CQRS/MediatR — .NET Microservices](https://learn.microsoft.com/dotnet/architecture/microservices/microservice-ddd-cqrs-patterns/microservice-application-layer-implementation-web-api) (eShopOnContainers), [C# coding conventions](https://learn.microsoft.com/dotnet/csharp/fundamentals/coding-style/coding-conventions) e o template que a Microsoft indica, [ardalis/CleanArchitecture](https://github.com/ardalis/cleanarchitecture). O legado não é parâmetro: a receita do repo diz ONDE fica e COMO se registra; a FORMA vem daqui.
 
 `validar_entrega.py` mede pela árvore sintática (`estrutura_codigo.py`) e para com saída `6`.
 
-**Da Microsoft**
+### Novo, tocado e intocado
+
+| Arquivo de produção | Régua |
+|---|---|
+| novo | inteira |
+| **tocado** (diferente do HEAD) | **inteira, como o novo** — tocar é reformar. Só o namespace existente não é cobrado: mudar namespace quebra quem usa (é contrato) |
+| tocado com `reforma-adiada` (decisão humana) | não piora: acima do limite não é cobrado, mas não cresce; tipo, método, `using`, dependência e privado novos cumprem a régua |
+| intocado | não é medido |
+
+Diagnóstico antes de planejar: `python .harness/estrutura_codigo.py <arquivo> [...]` mede arquivos existentes como se já estivessem tocados e lista o que cada um precisa para sair no padrão (o `/reuso` leva isso para a seção **Reforma** do dossiê).
+
+Reforma muda estrutura, não comportamento nem contrato público (rota, verbo, tópico, fila, forma serializada). A ordem é: teste de caracterização verde → reforma com os testes verdes → mudança pedida. Assinatura pública que muda leva os chamadores (`harness_impacto`) para a lista autorizada no plano.
+
+### Exceções — só por decisão humana
+
+Seção `## Exceções estruturais` em `trabalhos/<slug>.md`, uma linha por arquivo, com a palavra `decisão` (quem e quando); linha sem decisão é ignorada e o validador avisa:
+
+```
+## Exceções estruturais
+- `src/Svc.Application/Legado/GrandeService.cs` — reforma-adiada — 2.000 linhas, fora do escopo do bugfix — decisão: Fulano 2026-10-14
+- `src/Svc.Application/Notas/SomadorFrete.cs` — dry-coincidente — mesma forma, regras diferentes — decisão: Fulano 2026-10-14
+```
+
+Para o repositório inteiro, `validacao.json` → `"estrutura": {"legado": "nao_piorar"}` volta ao regime antigo; também é decisão humana.
+
+### Da Microsoft
 
 | Regra | Como se mede |
 |---|---|
-| Dependências apontam para dentro: domínio não usa aplicação/infra/apresentação; aplicação não usa infra/apresentação; apresentação só liga infra no composition root (`Program`, `Startup`, `*DependencyInjection*`, `IoC`, `*Module`) | `using` novo para outro projeto DA MESMA solução; a camada vem do nome do projeto (`Domain`, `Application`, `Data`/`Infra`/adaptadores, `Api`). `Facade` (abstrações) e libs compartilhadas não contam |
+| Dependências apontam para dentro: domínio não usa aplicação/infra/apresentação; aplicação não usa infra/apresentação; apresentação só liga infra no composition root (`Program`, `Startup`, `*DependencyInjection*`, `IoC`, `*Module`) | `using` para outro projeto DA MESMA solução; a camada vem do nome do projeto (`Domain`, `Application`, `Data`/`Infra`/adaptadores, `Api`). `Facade` (abstrações) e libs compartilhadas não contam |
+| Abstração no núcleo, implementação na infra, ligação no composition root (`Program.cs` + método de extensão de registro por camada; não há projeto "IoC" à parte) | DIP abaixo |
 | Command/Query/DTO: "data structures that contain read-only data, and no behavior" | papel `dado`: 0 métodos públicos e nenhum `set` público (use `init` ou `record`) |
 | O handler é a unidade de SRP | papel `tratador`: 1 método público, o ponto de entrada |
 | O controller só despacha para o MediatR; validação/log/auditoria no pipeline | ação de controller até 15 linhas e complexidade 3 |
-| Namespace por arquivo, batendo com a pasta (IDE0130) | namespace termina no nome da pasta; arquivo com o nome do tipo |
+| Namespace por arquivo, batendo com a pasta (IDE0130) | arquivo novo: namespace termina no nome da pasta; novo e tocado: arquivo com o nome do tipo |
 
-**Nossa, por cima (granularidade)**
+### SOLID, Clean Code, YAGNI e DRY
+
+| Princípio | Como se mede (ou se exige no plano) |
+|---|---|
+| **S** — uma responsabilidade | métodos públicos por papel (tabela abaixo); um tipo por arquivo |
+| **O** — aberto para extensão | plano: comportamento novo entra por tipo novo (handler, estratégia, decorator), não por mais um ramo no existente; a complexidade por método segura o `switch` que cresce |
+| **L** — substituição | revisão: subtipo sem `NotImplementedException` nem teste de tipo concreto |
+| **I** — interface segregada | interface até 7 membros (`interface_membros`); a grande pode herdar as pequenas sem quebrar quem a usa |
+| **D** — depender de abstração | na aplicação e na apresentação (fora do composition root), parâmetro de construtor — inclusive construtor primário — que é classe da solução é recusado. Passam: `I*`, primitivos, genéricos do tipo, POCO de configuração (`*Options`, `*Settings`, `*Configuration`…) e `dip_concretos_permitidos` (padrão: `HttpClient`, `CancellationToken`, `TimeProvider`, `RequestDelegate`, `Func`, `Action`, `Lazy`, `Guid`, `DateTime`, `DateTimeOffset`, `TimeSpan`, `Uri`, `ActivitySource`, `Meter`). Infra e domínio não são medidos |
+| **Clean Code** | linhas, parâmetros e complexidade por método; linhas por tipo e arquivo (tabela abaixo) |
+| **YAGNI** | todo privado alcançável a partir de um ponto de entrada da própria classe (privado solto = outra responsabilidade ou código morto); plano sem parâmetro/flag/ponto de extensão que nenhum critério usa |
+| **DRY** | método com 400+ caracteres (`dry_min_caracteres`) com a mesma forma (clone tipo 2: nomes e literais trocados) de outro método do catálogo ou de outro arquivo entregue. Construtor e ação de controller não contam. Arquivo entregue entra pela medida atual, nunca pela versão antiga do catálogo |
+
+### Granularidade por papel
 
 | Papel (sufixo do nome) | Métodos públicos (sem contar construtor) |
 |---|---|
@@ -132,9 +171,9 @@ Fontes da forma: [Clean Architecture — Architect Modern Web Applications with 
 
 | Medida | Limite |
 |---|---|
-| todo privado alcançável a partir de um ponto de entrada da própria classe | ligado (privado solto = outra responsabilidade ou código morto) |
-| um tipo por arquivo | ligado (command e handler em arquivos separados) |
-| linhas por arquivo novo / por tipo | 300 / 250 |
-| linhas / parâmetros / complexidade por método | 40 / 5 / 10 |
+| linhas por arquivo / por tipo | 300 / 250 |
+| linhas / parâmetros / complexidade por método (construtor incluído) | 40 / 5 / 10 |
+| membros por interface | 7 |
+| tamanho mínimo para DRY | 400 caracteres |
 
-Arquivo novo cumpre tudo. Legado acima do limite não é cobrado, mas não piora; tipo, método ou `using` novo cumpre as regras. Interfaces e enums não entram na contagem por papel. Angular/TypeScript: só os limites gerais (o guia acima é .NET). Tudo vive em `validacao.json` → `"estrutura"` (limites, `papeis`, `camadas_nomes`); mudar é decisão humana.
+Membro de interface e implementação explícita (`void IFoo.Bar()`) são ponto de entrada, não privado. Interfaces e enums não entram na contagem por papel. Angular/TypeScript: limites gerais e DRY (camadas, papéis e YAGNI medidos são .NET). Tudo vive em `validacao.json` → `"estrutura"` (limites, `papeis`, `camadas_nomes`, `dip_concretos_permitidos`, `legado`, `dry`); mudar é decisão humana.

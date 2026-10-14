@@ -11,10 +11,13 @@
 # planejar e do arquitetura — extrair sozinho deixa plano e deriva em geracoes
 # diferentes, que e exatamente o que o preflight da secao 0 recusa.
 
+# Os instaladores sao procurados AO LADO deste script, nao num caminho fixo: assim
+# o mesmo arquivo serve no clone do git e no zip do empacotar.py descompactado em
+# qualquer pasta de qualquer maquina.
 param(
   [string]$Raiz = "C:\Repo",
-  [string]$Kiro = "C:\meusAgents\harness-kiro\kiro-harness\instalar.ps1",
-  [string]$Claude = "C:\meusAgents\claude-code-harness\instalar.py",
+  [string]$Kiro = (Join-Path $PSScriptRoot "harness-kiro\kiro-harness\instalar.ps1"),
+  [string]$Claude = (Join-Path $PSScriptRoot "claude-code-harness\instalar.py"),
   [switch]$SemKiro,
   [switch]$SemPipeline,
   # Repassado ao instalador do Kiro: descarta de propósito envelopes pendentes.
@@ -23,6 +26,14 @@ param(
 
 $ErrorActionPreference = "Continue"
 $env:PYTHONIOENCODING = "utf-8"
+
+$instaladores = @($Claude)
+if (-not $SemKiro) { $instaladores += $Kiro }
+foreach ($instalador in $instaladores) {
+  if (-not (Test-Path $instalador)) {
+    throw "instalador nao encontrado: $instalador. harness-core, claude-code-harness e harness-kiro precisam estar juntos, ao lado deste script."
+  }
+}
 
 $repos = Get-ChildItem -Path $Raiz -Directory | Where-Object { Test-Path (Join-Path $_.FullName ".git") }
 Write-Host "repos encontrados: $($repos.Count)" -ForegroundColor Cyan

@@ -98,7 +98,8 @@ public class CalculadoraTests
 """
 
 
-# Legado grande já commitado: o limite não o cobra, mas ele não pode crescer.
+# Legado grande já commitado: intocado não é cobrado; tocado, sai no padrão (reforma), salvo
+# decisão humana `reforma-adiada`, que o devolve ao "não piora".
 LEGADO = "namespace Calc;\n\npublic class Legado\n{\n" + "".join(
     f"    public int Valor{i}() => {i};\n" for i in range(320)) + "}\n"
 
@@ -216,9 +217,18 @@ def integracao_dotnet() -> None:
         codigo, saida = validar("--nova-unidade")
         checar("estrutura fora do padrão sai com 6", codigo == 6, saida[-700:])
         checar("método novo com parâmetros demais", "Calculadora.Montar com 6 parâmetros" in saida, saida[:900])
-        checar("legado acima do limite não pode crescer", "arquivo acima do limite cresceu" in saida, saida[:900])
+        checar("legado tocado sai no padrão (reforma)", "arquivo tocado com" in saida and "reforma: 2 arquivo(s)" in saida,
+               saida[:900])
         checar("arquivo novo com nome diferente do tipo", "Util.cs não tem tipo com o mesmo nome" in saida, saida[:900])
         checar("testes não rodam com estrutura quebrada", "teste(s)" not in saida)
+
+        # 5b) reforma adiada por decisão humana: o legado volta ao "não piora"
+        trabalho.write_text(TRABALHO_ESTRUTURA + "\n## Exceções estruturais\n"
+                            "- `Calc/Legado.cs` — reforma-adiada — fora do escopo — decisão: Walter 2026-10-14\n",
+                            encoding="utf-8")
+        codigo, saida = validar()
+        checar("reforma adiada: legado só não pode crescer", "arquivo acima do limite cresceu" in saida
+               and "não piora, por decisão humana: Calc/Legado.cs" in saida, saida[:900])
 
         # 6) legado intocado não é cobrado; código ok: tudo verde
         trabalho.write_text(TRABALHO_PADRAO, encoding="utf-8")
@@ -279,8 +289,13 @@ def leitores() -> None:
         gigante = "namespace A;\npublic class G\n{\n    public int F(int x)\n    {\n" + "        x++;\n" * 60 + "        return x;\n    }\n}\n"
         checar("estrutura: legado gigante intocado não é cobrado", e.avaliar("A/G.cs", gigante, gigante, {}) == [])
         piorado = gigante.replace("        return x;", "        x++;\n        return x;")
-        checar("estrutura: método gigante que piora é cobrado",
-               any("piorou" in x["titulo"] for x in e.avaliar("A/G.cs", piorado, gigante, {})))
+        checar("estrutura: método gigante tocado é reformado (régua inteira)",
+               any("método G.F com 65 linhas (limite 40)" in x["titulo"] for x in e.avaliar("A/G.cs", piorado, gigante, {})))
+        checar("estrutura: com reforma adiada, método gigante que piora é cobrado",
+               any("piorou" in x["titulo"] for x in e.avaliar("A/G.cs", piorado, gigante, {}, reformar=False)))
+        checar("estrutura: \"legado\": \"nao_piorar\" no validacao.json vale para o repo",
+               any("piorou" in x["titulo"] for x in e.avaliar("A/G.cs", piorado, gigante, {"legado": "nao_piorar"})))
+        checar("estrutura: BOM sozinho não é toque", e.avaliar("A/G.cs", gigante, "\ufeff" + gigante, {}) == [])
         checar("estrutura: limite configurável", e.avaliar("A/G.cs", gigante, None, {"metodo_linhas": 100}) == [])
 
         def titulos(caminho, codigo, anterior=None):
@@ -341,6 +356,17 @@ def leitores() -> None:
         piorado = legado[:-1] + "  public int M9() => 9;\n}"
         checar("fusão: legado que ganha mais um público é cobrado",
                "4 métodos públicos" in titulos("src/Loja.Svc.Application/Pedidos/VelhoHandler.cs", piorado, legado))
+        retocado = legado.replace("M0() => 0", "M0() => 10")
+        checar("reforma: legado tocado sem crescer é cobrado pela régua inteira",
+               "3 métodos públicos" in titulos("src/Loja.Svc.Application/Pedidos/VelhoHandler.cs", retocado, legado))
+        checar("reforma adiada: tocado sem crescer passa",
+               e.avaliar("src/Loja.Svc.Application/Pedidos/VelhoHandler.cs", retocado, legado, {}, reformar=False) == [])
+        checar("reforma: dois tipos em arquivo tocado é recusado",
+               "um por arquivo" in titulos("src/Loja.Svc.Application/Pedidos/ACommand.cs", dois.replace("=> 1", "=> 2"), dois))
+        fora = "namespace Loja.Svc.Application.Outra;\npublic record ACommand(int Id);\n"
+        checar("reforma: namespace de arquivo existente não é cobrado (é contrato)",
+               titulos("src/Loja.Svc.Application/Pedidos/ACommand.cs", fora.replace("int Id", "long Id"), fora) == "")
+        estrutura_solid(e, titulos)
 
         spec_a = importlib.util.spec_from_file_location("arquitetura", NUCLEO / "arquitetura.py")
         a = importlib.util.module_from_spec(spec_a)
@@ -353,8 +379,120 @@ def leitores() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def estrutura_solid(e, titulos) -> None:
+    ns_app = "namespace Loja.Svc.Application.Pedidos;\n"
+    # interface e implementação explícita são ponto de entrada, não privado morto
+    t = titulos("src/Loja.Svc.Application/Pedidos/IPedidoLeitura.cs",
+                ns_app + "public interface IPedidoLeitura { int Obter(int id); int Contar(); }")
+    checar("interface nova não é acusada de privado morto", t == "", t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/LeitorPedido.cs",
+                ns_app + "public sealed class LeitorPedido : System.IDisposable {\n"
+                         "  public int Ler() => 1;\n  void System.IDisposable.Dispose() { }\n}")
+    checar("implementação explícita de interface não é privado morto", t == "", t)
+    # ISP
+    gorda = ns_app + "public interface IPedidoTudo {\n" + "".join(f"  int M{i}();\n" for i in range(6)) + \
+        "  string Nome { get; }\n  event System.EventHandler Mudou;\n}"
+    t = titulos("src/Loja.Svc.Application/Pedidos/IPedidoTudo.cs", gorda)
+    checar("ISP: interface com 8 membros é recusada", "interface IPedidoTudo com 8 membros" in t, t)
+    # DIP: na aplicação, construtor recebe abstração
+    deps_ok = ("public class CriarPedidoCommandHandler {\n"
+               "  public CriarPedidoCommandHandler(IPedidoLeitura l, Microsoft.Extensions.Logging.ILogger<CriarPedidoCommandHandler> g,\n"
+               "    System.Net.Http.HttpClient h, PedidoOptions o, string s) { }\n"
+               "  public int Handle() => 1;\n}")
+    t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs", ns_app + deps_ok)
+    checar("DIP: interface, logger, HttpClient, opções e primitivo passam", t == "", t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
+                ns_app + deps_ok.replace("IPedidoLeitura l", "Loja.Svc.Queries.CadastroQuery l"))
+    checar("DIP: query concreta no construtor do handler é recusada", "recebe a classe concreta CadastroQuery" in t, t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/ResolvedorPedido.cs",
+                ns_app + "public class ResolvedorPedido(CadastroQuery q) { public int Resolver() => 1; }")
+    checar("DIP: construtor primário também é medido", "recebe a classe concreta CadastroQuery" in t, t)
+    t = titulos("src/Loja.Svc.Data/Pedidos/PedidoRepository.cs",
+                "namespace Loja.Svc.Data.Pedidos;\npublic class PedidoRepository(LojaDbContext db) { public int Contar() => 1; }")
+    checar("DIP: infraestrutura pode receber concreto (DbContext)", t == "", t)
+    t = titulos("src/Loja.Svc.Api/Program.cs",
+                "namespace Loja.Svc.Api;\npublic class Program { public Program(CadastroQuery q) { } public static void Main() { } }")
+    checar("DIP: composition root não é medido", "concreta" not in t, t)
+    antes = ns_app + "public class VelhoService(CadastroQuery q) { public int Rodar() => 1; }"
+    checar("DIP: dependência concreta antiga em reforma adiada não é cobrada",
+           e.avaliar("src/Loja.Svc.Application/Pedidos/VelhoService.cs", antes.replace("=> 1", "=> 2"), antes, {},
+                     reformar=False) == [])
+    # DRY
+    corpo = "".join(f"    total += itens[{i}] * pesos[{i}] - descontos[{i}];\n" for i in range(12))
+    metodo = lambda nome: (f"  public int {nome}(int[] itens, int[] pesos, int[] descontos)\n  {{\n    var total = 0;\n"
+                           f"{corpo}    return total;\n  }}\n")
+    def entrega(rel, codigo, anterior=None, reformar=True, isento=False):
+        return {"rel": rel, "agora": e.medir(codigo, "cs"), "antes": e.medir(anterior, "cs") if anterior else None,
+                "reformar": reformar, "isento": isento}
+    a = entrega("src/Loja.Svc.Application/Pedidos/SomadorPedido.cs",
+                ns_app + "public class SomadorPedido {\n" + metodo("Somar") + "}")
+    b = entrega("src/Loja.Svc.Application/Pedidos/SomadorFrete.cs",
+                ns_app + "public class SomadorFrete {\n" + metodo("Calcular") + "}")
+    achados = e.duplicacoes([a, b], [], {})
+    checar("DRY: clone entre dois arquivos entregues é recusado",
+           len(achados) == 1 and "SomadorFrete.Calcular tem a mesma forma de SomadorPedido.Somar" in achados[0]["titulo"],
+           str(achados))
+    no_repo = [{"kind": "metodo", "forma": a["agora"]["metodos"][0].get("forma") or e.forma(a["agora"]["metodos"][0]["texto"]),
+                "tam": 900, "nome": "Totalizar", "arquivo": "src/Loja.Svc.Application/Notas/Totalizador.cs", "linha": 7}]
+    achados = e.duplicacoes([b], no_repo, {})
+    checar("DRY: clone de método do catálogo aponta o original",
+           achados and "Totalizar (src/Loja.Svc.Application/Notas/Totalizador.cs:7)" in achados[0]["titulo"], str(achados))
+    checar("DRY: o próprio arquivo no catálogo (versão antiga) não conta",
+           e.duplicacoes([b], [dict(no_repo[0], arquivo=b["rel"])], {}) == [])
+    checar("DRY: dry-coincidente por decisão humana dispensa", e.duplicacoes([a, dict(b, isento=True)], [], {}) == [])
+    checar("DRY: abaixo do tamanho mínimo não conta", e.duplicacoes([a, b], [], {"dry_min_caracteres": 5000}) == [])
+    checar("DRY: desligável em validacao.json", e.duplicacoes([a, b], [], {"dry": False}) == [])
+
+
+def etapa_com_git() -> None:
+    print("\n=== etapa de estrutura com git (tocado, intocado, exceção humana)")
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-git-"))
+    try:
+        rel = "src/Loja.Svc.Application/Pedidos/VelhoHandler.cs"
+        arq = raiz / rel
+        arq.parent.mkdir(parents=True)
+        legado = ("namespace Loja.Svc.Application.Pedidos;\npublic class VelhoHandler {\n" +
+                  "".join(f"  public int M{i}() => {i};\n" for i in range(3)) + "}\n")
+        arq.write_text("\ufeff" + legado, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        violacoes, notas = v.etapa_estrutura(raiz, [rel], {})
+        checar("intocado (com BOM) não é cobrado", violacoes == [] and not notas, f"{violacoes} {notas}")
+        arq.write_text("\ufeff" + legado.replace("M0() => 0", "M0() => 10"), encoding="utf-8")
+        violacoes, notas = v.etapa_estrutura(raiz, [rel], {})
+        checar("tocado é reformado", any("3 métodos públicos" in x["titulo"] for x in violacoes)
+               and any(n.startswith("reforma: 1") for n in notas), f"{violacoes} {notas}")
+        h = raiz / ".harness" / "trabalhos"
+        h.mkdir(parents=True)
+        (h / "t.md").write_text("veredito: aprovado\n\n## Arquivos autorizados\n- `" + rel + "`\n\n"
+                                "## Exceções estruturais\n"
+                                "- `" + rel + "` — reforma-adiada — handler legado fora do escopo — decisão: Walter 2026-10-14\n"
+                                "- `src/X/Y.cs` — dry-coincidente — sem registro de quem decidiu\n", encoding="utf-8")
+        excecoes, avisos = v.excecoes_estruturais(raiz / ".harness", "t")
+        checar("exceção com decisão humana é lida", excecoes["reforma-adiada"] == {rel}, str(excecoes))
+        checar("exceção sem decisão é ignorada e avisada", not excecoes["dry-coincidente"] and len(avisos) == 1, str(avisos))
+        checar("arquivos autorizados não engolem a seção de exceções", v.arquivos_autorizados(raiz / ".harness", "t") == [rel],
+               str(v.arquivos_autorizados(raiz / ".harness", "t")))
+        violacoes, notas = v.etapa_estrutura(raiz, [rel], {}, excecoes)
+        checar("reforma adiada: tocado sem crescer passa e fica visível", violacoes == []
+               and any("não piora, por decisão humana" in n for n in notas), f"{violacoes} {notas}")
+        spec_e = importlib.util.spec_from_file_location("estrutura_codigo", NUCLEO / "estrutura_codigo.py")
+        e = importlib.util.module_from_spec(spec_e)
+        spec_e.loader.exec_module(e)
+        relatorio = "\n".join(e.diagnosticar(raiz, [rel]))
+        checar("diagnóstico de reforma mede o arquivo existente pela régua inteira",
+               "1 ponto(s) para sair no padrão" in relatorio and "3 métodos públicos" in relatorio, relatorio)
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 if __name__ == "__main__":
     leitores()
+    etapa_com_git()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

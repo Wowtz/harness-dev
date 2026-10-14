@@ -40,7 +40,8 @@ Depois de `git pull` ou merge, regenere o mapa antes de confiar nele, nesta orde
 - `/triagem-jira` — qual ticket vale pegar agora.
 - `/transcricao-contexto` — transcrição de reunião vira candidato rastreável.
 
-## Duas regras que nenhum comando dispensa
+## Três regras que nenhum comando dispensa
 
 - **O mapa afirma presença, nunca ausência.** Resultado vazio significa "não está no mapa", não "não existe".
 - **Uma pergunta por turno.** Diante de decisão humana legítima, o comando apresenta a evidência, pergunta e encerra o turno.
+- **Tocou, reformou.** Arquivo criado ou tocado sai no padrão: Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY. O `/reuso` desenha a reforma e o `/implementar` a mede; adiar a reforma de um arquivo é decisão sua, registrada no trabalho.

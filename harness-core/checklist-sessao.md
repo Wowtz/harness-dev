@@ -10,9 +10,9 @@
 
 ## Campanha de mapeamento
 - [ ] Primeiro tier não vazio respeitado: forte antes de médio/econômico
-- [ ] Modelo e capacidade correspondem ao plano: Sonnet forte/médio alvo 800k com tolerância máxima 880k, Haiku econômico alvo 160k com tolerância máxima 176k e Opus excepcional alvo 800k com tolerância máxima 880k, sequencial
+- [ ] Modelo e capacidade correspondem ao plano: modelo, alvo e máximo de cada tier e do excepcional iguais aos de `modelos-mapeamento.json` (republicados por `harness_onda`); excepcional sequencial, fora das partições
 - [ ] Custos usam `ceil(caracteres / 3)` como estimativa local, sem prometer contagem ou payload real do runtime
-- [ ] Nenhum limite fixo de símbolos foi aplicado; cada onda usa até quatro partições paralelas
+- [ ] Nenhum limite fixo de símbolos foi aplicado; cada onda usa no máximo o `paralelismo` do tier ativo
 - [ ] Classes/unidades permanecem inteiras; a próxima que não cabe no máximo é adiada
 - [ ] Só unidade oversized é fragmentada; símbolo oversized fica isolado e sinalizado
 - [ ] Subagente apenas leu e devolveu propostas; agente principal validou e escreveu

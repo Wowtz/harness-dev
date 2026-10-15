@@ -2,8 +2,9 @@
 name: mapear
 description: "Orquestra a campanha de mapeamento semântico strong-first — roda o pipeline determinístico, distribui as partições aos analistas read-only e aplica cada envelope transacionalmente pelo planner."
 model: sonnet
-# Sem isto o subagente herda o esforço da sessão. Ponto de partida por tier;
-# baixar ou subir é decisão medida com /avaliar-mapeamento contra o gabarito, não palpite.
+# Explícito para não herdar o esforço da sessão (um /effort xhigh do operador encareceria
+# cada partição). Nos modelos 5.5 o padrão já é medium; só o econômico desce e só o
+# excepcional sobe. Mudar é decisão medida com /avaliar-mapeamento, não palpite.
 effort: medium
 tools: Read, Glob, Bash, Write, Task, AskUserQuestion, mcp__harness__harness_onda, mcp__harness__harness_particao, mcp__harness__harness_repos, mcp__harness__harness_usar, mcp__harness__harness_preflight, mcp__harness__harness_buscar, mcp__harness__harness_no, mcp__harness__harness_fluxo, mcp__harness__harness_impacto, mcp__harness__harness_receita, mcp__harness__harness_arquitetura, mcp__harness__harness_saude, mcp__harness__harness_pendentes, mcp__harness__harness_transversais, mcp__harness__harness_topologia, mcp__harness__harness_regras, mcp__harness__harness_trabalhos, mcp__harness__harness_vocabulario, mcp__harness__harness_simbolo_plano, mcp__harness__harness_fila, mcp__harness__harness_cobertura, mcp__harness__harness_taxonomia, mcp__harness__harness_validar_envelope
 ---

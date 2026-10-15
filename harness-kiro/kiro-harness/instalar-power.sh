@@ -24,6 +24,15 @@ if [ -d "$AQUI/power-harness" ]; then
   mkdir -p "$KIRO_HOME/harness"
   rm -rf "$KIRO_HOME/harness/power-harness"
   cp -r "$AQUI/power-harness" "$KIRO_HOME/harness/power-harness"
+  # O servidor roda com cwd=${PLUGIN_ROOT}, então o script precisa existir DENTRO da pasta publicada
+  # (mesma regra do instalar-power.ps1). Dono único: harness-core/mcp_harness.py, copiado aqui, nunca versionado.
+  SERVIDOR="$(cd "$AQUI/../.." && pwd)/harness-core/mcp_harness.py"
+  if [ -f "$SERVIDOR" ]; then
+    cp "$SERVIDOR" "$KIRO_HOME/harness/power-harness/mcp_harness.py"
+    diga "  servidor publicado no power (sincronizado do template)"
+  else
+    diga "  aviso: harness-core/mcp_harness.py não encontrado — o power ficará sem servidor"
+  fi
   # no Linux/WSL o comando é python3
   sed -i 's|"command": "python"|"command": "python3"|' "$KIRO_HOME/harness/power-harness/mcp.json" 2>/dev/null || true
   diga "  power publicado em $KIRO_HOME/harness/power-harness"

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -24,31 +23,16 @@ for _fluxo in (sys.stdout, sys.stderr):
         pass
 
 
-class GitIndisponivel(Exception):
-    pass
+# Uma fonte só para "o que está sujo" (a fotografia é gravada pelo estado_sessao) e para "o que é a
+# lista fechada" (o portão autoriza por ela). Leituras diferentes nas duas metades faziam arquivo
+# liberado na entrada virar alarme na saída, e o contrário.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from estado_sessao import GitIndisponivel, sujos as _sujos  # noqa: E402
+from portao_escrita import secao_arquivos  # noqa: E402
 
 
 def sujos(raiz: Path) -> set[str]:
-    try:
-        processo = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=raiz, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=15,
-        )
-    except Exception as erro:
-        raise GitIndisponivel(erro.__class__.__name__) from erro
-    if processo.returncode != 0:
-        raise GitIndisponivel((processo.stderr or "").strip()[:80] or "codigo != 0")
-    return {l[3:].strip().strip('"') for l in (processo.stdout or "").splitlines() if l[3:].strip()}
-
-
-# Mesma secao que portao_escrita.lista_fechada usa. As duas metades do controle
-# precisam concordar sobre o que e a lista fechada: o portao casava nome solto
-# no documento inteiro e o detector so nome entre aspas, entao arquivo liberado
-# na entrada virava alarme na saida.
-SECAO_ARQUIVOS = re.compile(
-    r"^[#\s>*-]*\**\s*Arquivos\s+autorizados\b.*?$(.*?)(?=^\s*#|^\s*-\s*\*\*|\Z)",
-    re.MULTILINE | re.DOTALL | re.IGNORECASE,
-)
+    return set(_sujos(raiz))
 
 
 def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
@@ -63,8 +47,7 @@ def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
         if not re.search(r"^\s*veredito:\s*aprovado\s*$", texto, flags=re.MULTILINE):
             continue
         slugs.append(arquivo.stem)
-        achado = SECAO_ARQUIVOS.search(texto)
-        escopo = (achado.group(1).strip() if achado else "") or texto
+        escopo = (secao_arquivos(texto) or "").strip() or texto
         arquivos.update(c.replace("\\", "/") for c in re.findall(r"[`\"']([^`\"'\n]+\.[A-Za-z0-9]{1,6})[`\"']", escopo))
     return arquivos, slugs
 

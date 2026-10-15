@@ -173,8 +173,11 @@ def main() -> int:
                    all(real[n]["readOnlyHint"] is True for n in leitura))
             checar("escritoras e as que fixam a raiz ficam sequenciais",
                    all(real[n]["readOnlyHint"] is False for n in escritoras | de_estado))
-            checar("nenhuma se declara destrutiva", all(v["destructiveHint"] is False for v in real.values()))
+            checar("só aprovar_padrao (substitui o padrão da mesma base) se declara destrutiva",
+                   {n for n, v in real.items() if v["destructiveHint"] is not False} == {"harness_aprovar_padrao"})
             checar("schema do lote publica maxItems 30", real["harness_gravar_eventos"]["maxItems"] == 30)
+            checar("texto puro: nenhuma publica outputSchema (resposta não sai duplicada)",
+                   all(v["outputSchema"] is None for v in real.values()))
 
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
@@ -193,7 +196,8 @@ def anotacoes_reais() -> dict | None:
         "    d = f.model_dump(by_alias=True)\n"
         "    a = d.get('annotations') or {}\n"
         "    saida[d['name']] = {'readOnlyHint': a.get('readOnlyHint'), 'destructiveHint': a.get('destructiveHint'),\n"
-        "                        'maxItems': d['inputSchema'].get('properties', {}).get('eventos', {}).get('maxItems')}\n"
+        "                        'maxItems': d['inputSchema'].get('properties', {}).get('eventos', {}).get('maxItems'),\n"
+        "                        'outputSchema': d.get('outputSchema')}\n"
         "print(json.dumps(saida))\n")
     r = subprocess.run([sys.executable, "-c", codigo, str(ALVO)], capture_output=True, text=True,
                        encoding="utf-8", errors="replace")

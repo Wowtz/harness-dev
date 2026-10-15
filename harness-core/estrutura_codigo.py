@@ -255,7 +255,9 @@ def medir(texto: str, linguagem: str) -> dict:
             if nome is not None and "static" not in _texto(no, src).split()[1:2]:
                 medida["usings"].append(_texto(nome, src))
         if no.type in ("namespace_declaration", "file_scoped_namespace_declaration"):
-            namespace = _texto(no.child_by_field_name("name"), src)
+            nome_ns = _texto(no.child_by_field_name("name"), src)
+            # `namespace A { namespace B { ... } }` é A.B, não só B
+            namespace = f"{namespace}.{nome_ns}" if namespace and no.type == "namespace_declaration" else nome_ns
             medida["namespaces"].append(namespace)
         if no.type in tipos_alvo:
             nome = _texto(no.child_by_field_name("name"), src)

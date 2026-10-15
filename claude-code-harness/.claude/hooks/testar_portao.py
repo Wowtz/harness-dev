@@ -181,6 +181,37 @@ def testar_sessao(raiz: Path) -> int:
     rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "s2"}, raiz)
     checar("sessão nova refaz a fotografia",
            "Compacta.cs" not in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz).stderr)
+
+    print("\n=== fotografia: caminho com espaço inicial, acento e renomeação; lista com subtítulos")
+    repo = Path(tempfile.mkdtemp())
+    (repo / ".harness" / "trabalhos").mkdir(parents=True)
+    (repo / "src").mkdir()
+    (repo / ".harness" / "catalogo.json").write_text(json.dumps({"geracao": {"id": "g", "head": "x"}}), encoding="utf-8")
+    for nome in ("0.cs", "a.cs", "Conciliação.cs", "velho.cs", "X.cs", "appsettings.json"):
+        (repo / "src" / nome).write_text("// base\n", encoding="utf-8")
+    for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                    ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+        subprocess.run(comando, cwd=repo, capture_output=True)
+    # `src/0.cs` é o 1º do `git status`: linha ` M src/0.cs`, com espaço inicial — o caso que o strip cortava
+    (repo / "src" / "0.cs").write_text("// alterado antes da sessão, sem git add\n", encoding="utf-8")
+    (repo / "src" / "a.cs").write_text("// alterado antes da sessão, sem git add\n", encoding="utf-8")
+    (repo / "src" / "Conciliação.cs").write_text("// alterado antes da sessão\n", encoding="utf-8")
+    subprocess.run(["git", "mv", "src/velho.cs", "src/novo.cs"], cwd=repo, capture_output=True)
+    rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "f1"}, repo)
+    foto = json.loads((repo / ".harness" / ".sessao-baseline.json").read_text(encoding="utf-8"))["sujos"]
+    checar("fotografia guarda o 1º caminho inteiro, com acento e o destino da renomeação",
+           foto == sorted(["src/0.cs", "src/a.cs", "src/Conciliação.cs", "src/novo.cs"]))
+    checar("o que o humano já tinha alterado não vira alarme",
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo).returncode == 0)
+    (repo / ".harness" / "trabalhos" / "t.md").write_text(
+        "veredito: aprovado\n\n## Arquivos autorizados\n### Produção\n- `src/X.cs`\n\n"
+        "## Fora do escopo\n- não altere `src/appsettings.json`\n", encoding="utf-8")
+    (repo / "src" / "X.cs").write_text("// autorizado\n", encoding="utf-8")
+    checar("detecção lê a lista com subtítulo como o portão (arquivo autorizado não alarma)",
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+    (repo / "src" / "appsettings.json").write_text("{}\n", encoding="utf-8")
+    fora = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
+    checar("arquivo só citado FORA da seção alarma", fora.returncode == 2 and "appsettings.json" in fora.stderr)
     return falhas
 
 

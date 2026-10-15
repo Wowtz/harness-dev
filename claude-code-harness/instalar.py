@@ -111,9 +111,35 @@ def publicar_contrato(repo: Path, simular: bool) -> None:
                 print(f"  {relativo.as_posix()}: {estado}")
 
 
+def interpretador() -> str:
+    """O Python que rodou o instalador, que e onde o pip instalou as dependencias.
+
+    O pacote diz `python`, mas o `python` do PATH pode ser outro interpretador (sem
+    tree-sitter nem mcp), o atalho da Microsoft Store ou nem existir; hook que nao sobe e
+    portao que nao fecha, e servidor MCP que nao sobe deixa o agente sem mapa. Sem
+    resolve(): o python de um venv e link para o do sistema, e seguir o link perde o venv.
+    Barras normais: o mesmo texto vale no bash (Git Bash no Windows) e no cmd.
+    """
+    return Path(sys.executable).absolute().as_posix()
+
+
+def fixar_interpretador_nos_hooks(hooks: dict) -> dict:
+    """Copia de `hooks` com `python <script>` trocado pelo interpretador do instalador, entre aspas."""
+    def trocar(no):
+        if isinstance(no, dict):
+            return {k: (f'"{interpretador()}" {v[len("python "):]}'
+                        if k == "command" and isinstance(v, str) and v.startswith("python ") else trocar(v))
+                    for k, v in no.items()}
+        if isinstance(no, list):
+            return [trocar(v) for v in no]
+        return no
+    return trocar(hooks)
+
+
 def mesclar_settings(repo: Path, simular: bool) -> None:
     """permissions e hooks vem do pacote; o resto das settings do operador fica."""
     origem = json.loads((AQUI / ".claude/settings.json").read_text(encoding="utf-8"))
+    origem["hooks"] = fixar_interpretador_nos_hooks(origem.get("hooks", {}))
     destino = repo / ".claude/settings.json"
     if destino.exists():
         try:
@@ -134,6 +160,9 @@ def mesclar_settings(repo: Path, simular: bool) -> None:
 
 def publicar_mcp(repo: Path, simular: bool) -> None:
     origem = json.loads((AQUI / ".mcp.json").read_text(encoding="utf-8"))
+    for servidor in origem["mcpServers"].values():
+        if servidor.get("command") == "python":
+            servidor["command"] = interpretador()
     destino = repo / ".mcp.json"
     atual = {}
     if destino.exists():
@@ -257,9 +286,9 @@ def instalar_dependencias(repo: Path, simular: bool) -> None:
             capture_output=True, text=True,
         )
         if processo.returncode == 0:
-            print("  dependencias: tree-sitter e parsers ok")
+            print("  dependencias: tree-sitter, parsers e mcp ok")
             return
-    print("  aviso: pip falhou; rode a mao: python -m pip install -r .harness/requirements.txt")
+    print(f"  aviso: pip falhou; rode a mao: \"{interpretador()}\" -m pip install -r .harness/requirements.txt")
 
 
 def compilar_pipeline(repo: Path, simular: bool) -> None:

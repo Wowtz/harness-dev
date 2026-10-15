@@ -4,7 +4,7 @@
 
 Até aqui o agente **lia** o mapa: grep no `catalogo.md`, abrir `arquitetura.md`, conferir `geracao` em três JSONs no preflight. Cada consulta gasta contexto e o modelo redescobre a cada turno onde as coisas estão.
 
-Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, só leitura, sem rede). Quinze ferramentas, cada uma devolve só a resposta:
+Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, sem rede). Consultar é só leitura; escrevem só `harness_gravar_eventos`, `harness_curar_aresta` e `harness_aprovar_padrao`, e só em `.harness/`. Cada ferramenta devolve só a resposta:
 
 | ferramenta | responde |
 |---|---|

@@ -271,12 +271,26 @@ def executar(raiz: Path) -> int:
                                        "modelo": "claude-sonnet-5", "eventos": []})])
     r = parar(gravou, agente)
     checar("hook segura o analista com envelope errado (2)", r.returncode == 2, r.stdout[-300:] + r.stderr[-300:])
-    checar("hook devolve os 4 erros ao próprio analista", "erros (4)" in r.stderr and envelope.name in r.stderr,
+    checar("hook devolve ao analista os 3 erros corrigíveis", "corrija (3)" in r.stderr and envelope.name in r.stderr,
            r.stderr[:400])
+    checar("hook separa o hash não atual como replanejar", "devolva `replanejar` com estes (1)" in r.stderr
+           and "não é atual" in r.stderr.split("replanejar` com estes")[-1], r.stderr[:600])
+    checar("hook manda corrigir com Edit, não reenviar", "com Edit no próprio envelope" in r.stderr)
     checar("segunda tentativa ainda segura", parar(gravou, agente).returncode == 2)
     checar("terceira libera: nunca prende em laço", parar(gravou, agente).returncode == 0)
     pelo_write = transcript("analista-write", [("Write", {"file_path": str(envelope), "content": "..."})])
     checar("envelope gravado por Write também é validado", parar(pelo_write, agente + "-w").returncode == 2)
+    # Só hash não atual: reescrever a linha não resolve, o analista devolve `replanejar` e sai.
+    so_hash = pasta / "eventos-teste-so-hash.jsonl"
+    s0, h0, a0 = por_unidade[A][0]
+    so_hash.write_text(json.dumps(cabecalho, ensure_ascii=False) + "\n"
+                       + json.dumps(evento(A, s0, "000000000000", a0), ensure_ascii=False) + "\n", encoding="utf-8")
+    r = py("planejar_mapeamento.py", "--validar-eventos", str(so_hash))
+    checar("envelope só com hash velho é erro de linha", r.returncode == 2 and "não é atual" in r.stdout,
+           r.stdout[-300:] + r.stderr[-300:])
+    pelo_hash = transcript("analista-hash", [("Write", {"file_path": str(so_hash), "content": "..."})])
+    checar("só hash não atual não segura o analista", parar(pelo_hash, agente + "-h").returncode == 0)
+    so_hash.unlink()
     sem_envelope = transcript("analista-sem", [("mcp__harness__harness_no", {"simbolo": "X"})])
     checar("analista que não gravou envelope sai livre", parar(sem_envelope, agente + "-s").returncode == 0)
     checar("hook não escreveu no envelope", envelope.read_bytes() == bytes_envelope)

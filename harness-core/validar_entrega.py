@@ -35,8 +35,9 @@ Testes direcionados: antes da bateria completa, roda só os testes dos arquivos 
 autorizada (.NET: o projeto de teste de cada um, filtrado pelas classes do arquivo; Jest: os
 caminhos). Falhou ali, a rodada para em segundos, sem pagar a solução inteira com cobertura —
 é o caso de toda rodada de correção e do teste de regressão do bugfix. Passou, a bateria completa
-roda como sempre: é ela que acha dependente quebrado e mede a cobertura. Nx não tem direcionado
-(o executor aceita um arquivo só); `"testes_direcionados": false` em validacao.json desliga.
+roda como sempre: é ela que acha dependente quebrado e mede a cobertura. Nx fica só com a bateria
+completa (a opção de filtro do executor muda de nome entre versões); `"testes_direcionados": false`
+em validacao.json desliga.
 
 Estrutura: arquivo novo e arquivo TOCADO (diferente do HEAD) cumprem a régua inteira — tocar é
 reformar. A única saída é decisão humana registrada no trabalho, na seção "Exceções estruturais",
@@ -77,7 +78,9 @@ CONTEXTO = 3
 TIMEOUT = 1800
 # Arquivo de teste: pasta de teste, projeto .NET *.Tests/, *.spec.ts/*.test.ts ou *Tests.cs.
 # Comparado com o caminho já com barras normais.
-RE_TESTE = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|\.(spec|test)\.[jt]sx?$|Tests?\.cs$",
+# `Tests?\.cs` diferencia maiúsculas: com IGNORECASE, `Latest.cs` e `Contest.cs` viravam teste e
+# saíam da estrutura e da cobertura (falso verde).
+RE_TESTE = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|\.(spec|test)\.[jt]sx?$|(?-i:Tests?\.cs)$",
                       re.IGNORECASE)
 
 
@@ -512,6 +515,17 @@ def projeto_nx(autorizados: list[str], config: dict) -> str:
     raise Ambiente("não deu para deduzir o projeto Nx pelos arquivos autorizados; fixe 'projeto_nx' em .harness/validacao.json")
 
 
+def checar_ambiente(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> None:
+    """O que impede a validação de rodar falha antes de a rodada contar: ambiente não é tentativa do agente."""
+    comando = "dotnet" if pilha == "dotnet" else "npx"
+    if not shutil.which(comando):
+        raise Ambiente(f"comando não encontrado no PATH: {comando}")
+    if pilha == "dotnet":
+        alvo_dotnet(raiz, config)
+    else:
+        _tsconfig_e_projeto(raiz, pilha, autorizados, config)
+
+
 def build_dotnet(raiz: Path, config: dict) -> list[dict]:
     """Erros de compilação; lista vazia = build ok."""
     codigo, saida = rodar(["dotnet", "build", alvo_dotnet(raiz, config), "-nologo", "-v", "q", "-clp:ErrorsOnly;NoSummary"], raiz)
@@ -588,9 +602,23 @@ def projeto_de_teste(raiz: Path, rel: str) -> Path | None:
     return None
 
 
+RE_NAMESPACE_CS = re.compile(r"^\s*namespace\s+([\w.]+)", re.MULTILINE)
+RE_CLASSE_CS = re.compile(r"^\s*(?:(?:public|internal|sealed|partial|static|abstract|file)\s+)*"
+                          r"(?:class\s+|record\s+(?:class\s+)?)(?!struct\b)(\w+)", re.MULTILINE)
+
+
 def classes_de_teste(raiz: Path, rel: str) -> list[str]:
-    """Nome qualificado (namespace.Classe) de cada classe de topo do arquivo de teste."""
-    medida = _estrutura().medir((raiz / rel).read_text(encoding="utf-8-sig", errors="replace"), "cs")
+    """Nome qualificado (namespace.Classe) de cada classe de topo do arquivo de teste.
+
+    Sem tree-sitter no Python que roda o validador, cai numa leitura por expressão regular:
+    pega a mais (classe aninhada), nunca a menos, e o filtro `~` aguenta isso."""
+    texto = (raiz / rel).read_text(encoding="utf-8-sig", errors="replace")
+    estrutura_codigo = _estrutura()
+    try:
+        medida = estrutura_codigo.medir(texto, "cs")
+    except estrutura_codigo.SemParser:
+        namespace = RE_NAMESPACE_CS.search(texto)
+        return [f"{namespace.group(1)}.{c}" if namespace else c for c in dict.fromkeys(RE_CLASSE_CS.findall(texto))]
     return [f"{t['namespace']}.{t['nome']}" if t["namespace"] else t["nome"]
             for t in medida["tipos"] if t["topo"] and t["kind"] in ("class_declaration", "record_declaration")]
 
@@ -612,8 +640,8 @@ def direcionados_dotnet(raiz: Path, alvos: dict[Path, list[str]], tmp: Path) -> 
     falhas, total = [], 0
     for indice, (projeto, classes) in enumerate(alvos.items()):
         resultados = tmp / "direcionado" / str(indice)
-        # `~` é "contém": pega também classe aninhada (Ns.Classe+Interna) e teoria parametrizada
-        filtro = "|".join(f"FullyQualifiedName~{c}" for c in classes)
+        # `Ns.Classe.` pega os métodos e as teorias; `Ns.Classe+` as classes aninhadas; nenhum casa Ns.ClasseOutra
+        filtro = "|".join(f"FullyQualifiedName~{c}.|FullyQualifiedName~{c}+" for c in classes)
         codigo, saida = rodar(["dotnet", "test", str(projeto), "--no-build", "-nologo", "-v", "q", "--filter", filtro,
                                "--logger", "trx;LogFileName=direcionado.trx", "--results-directory", str(resultados)], raiz)
         achadas, executados = falhas_trx(resultados, raiz)
@@ -628,7 +656,9 @@ def direcionados_jest(raiz: Path, testes: list[str], tmp: Path) -> tuple[list[di
     pasta = tmp / "direcionado"
     pasta.mkdir(parents=True, exist_ok=True)
     saida_json = pasta / "jest.json"
-    codigo, saida = rodar(["npx", "jest", "--json", f"--outputFile={saida_json}", "--ci", *testes], raiz)
+    # --runTestsByPath: caminho exato, não expressão regular (`[`, `(` e `+` em nome de pasta casariam errado)
+    codigo, saida = rodar(["npx", "jest", "--json", f"--outputFile={saida_json}", "--ci", "--runTestsByPath", *testes],
+                          raiz)
     if not saida_json.exists():
         return [{"titulo": "o jest não gerou o relatório JSON — cauda do console:\n" + cauda(saida)}], 0
     falhas, total = falhas_jest(saida_json, raiz)
@@ -794,6 +824,9 @@ def executar(args) -> int:
                 for tipo, caminhos in excecoes.items()}
     cobertura = not args.sem_cobertura
 
+    pilha = detectar_pilha(raiz, autorizados, config)
+    checar_ambiente(raiz, pilha, autorizados, config)
+
     L: list[str] = []
     if args.trabalho:
         rodada = registrar_rodada(pasta, args.trabalho, args.unidade or "unidade", args.nova_unidade, teto)
@@ -807,7 +840,6 @@ def executar(args) -> int:
         L.append("# validação (sem trabalho: sem contador de rodadas e sem filtro de arquivos autorizados)")
 
     L += notas_da_lista(itens)
-    pilha = detectar_pilha(raiz, autorizados, config)
     # o mesmo arquivo citado de duas formas é medido uma vez só
     producao = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and medido(i["caminho"])))
     testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))

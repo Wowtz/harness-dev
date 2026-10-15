@@ -57,7 +57,7 @@ O `harness-consultor` mantém allowlist estreita porque é interativo e não tem
 
 ## O que eu não fiz, e por quê
 
-**`harness_aplicar_eventos` como ferramenta MCP.** A análise sugeriu, e o raciocínio é bom — tiraria o último shell do `/mapear`. Mas o agent `mapear` já tem `shell: allow ["*"]`, então não há atrito a remover ali; e um segundo caminho de escrita para `mapa-semantico.jsonl` é exatamente o tipo de contrato duplicado que produziu envelope inválido. O servidor continua **só leitura**, que é uma propriedade de segurança real e verificável. Se um dia o `/mapear` rodar sob um agent com shell restrito, isso muda.
+**`harness_aplicar_eventos` como ferramenta MCP.** A análise sugeriu, e o raciocínio é bom — tiraria o último shell do `/mapear`. Mas o agent `mapear` já tem `shell: allow ["*"]`, então não há atrito a remover ali; e um segundo caminho de escrita para `mapa-semantico.jsonl` é exatamente o tipo de contrato duplicado que produziu envelope inválido. O servidor nunca escreve em `mapa-semantico.jsonl`: grava eventos só no envelope (`harness_gravar_eventos`), e quem aplica é o planner, sob lock. Se um dia o `/mapear` rodar sob um agent com shell restrito, isso muda.
 
 ## Correções pontuais que ficaram na fila
 

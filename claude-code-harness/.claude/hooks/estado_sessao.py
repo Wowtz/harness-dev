@@ -48,7 +48,7 @@ def fotografia_vale(h: Path, origem: str, sessao: str | None) -> bool:
         return False
 
 
-def git(raiz: Path, *args: str) -> str:
+def git(raiz: Path, *args: str, cru: bool = False) -> str:
     """Saida do git, ou `GitIndisponivel` — nunca vazio disfarcado de sucesso.
 
     Devolver "" no erro fazia `dirty_agora` virar False numa arvore suja, e o
@@ -65,12 +65,27 @@ def git(raiz: Path, *args: str) -> str:
         raise GitIndisponivel(erro.__class__.__name__) from erro
     if processo.returncode != 0:
         raise GitIndisponivel((processo.stderr or "").strip()[:80] or "codigo != 0")
-    return (processo.stdout or "").strip()
+    return (processo.stdout or "") if cru else (processo.stdout or "").strip()
 
 
 def sujos(raiz: Path) -> list[str]:
-    linhas = git(raiz, "status", "--porcelain").splitlines()
-    return sorted(l[3:].strip().strip('"') for l in linhas if l[3:].strip())
+    """Caminhos sujos, do jeito que o git os grava. Fonte única das duas metades (fotografia e detecção).
+
+    `-z` e `core.quotepath=off`: sem eles, o `strip` da saída inteira cortava a 1ª letra do
+    primeiro caminho quando a linha começava com espaço (` M src/a.cs` virava `rc/a.cs`), o que
+    fazia a detecção acusar — e mandar reverter — arquivo que o humano já tinha alterado; nome com
+    acento saía entre aspas com octal; e renomeação vinha como o texto literal `a -> b`.
+    """
+    itens = git(raiz, "-c", "core.quotepath=off", "status", "--porcelain=v1", "-z", cru=True).split("\0")
+    caminhos, i = [], 0
+    while i < len(itens):
+        entrada, i = itens[i], i + 1
+        if len(entrada) < 4:
+            continue
+        caminhos.append(entrada[3:])
+        if "R" in entrada[:2] or "C" in entrada[:2]:
+            i += 1  # com -z, renomeação/cópia traz o caminho de origem no item seguinte
+    return sorted(caminhos)
 
 
 def trabalhos(raiz: Path) -> tuple[list[str], list[str]]:

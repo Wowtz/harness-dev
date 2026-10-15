@@ -3,3 +3,4 @@ tree-sitter-c-sharp==0.23.5
 tree-sitter-typescript==0.23.2
 tree-sitter-python==0.25.0
 tree-sitter-javascript==0.25.0
+mcp==2.2.0

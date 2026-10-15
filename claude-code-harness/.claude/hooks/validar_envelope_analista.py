@@ -9,9 +9,11 @@ Aqui a validação é mecanismo: o hook acha, no transcript do PRÓPRIO subagent
 (`--validar-eventos`) e, havendo erro de linha, impede o encerramento: a lista de erros volta
 ao mesmo subagente como próxima instrução, e ele corrige com o contexto que já tem.
 
-Só erro de linha bloqueia. Erro operacional do planner (geração ou campanha divergente,
-`.harness` ilegível) não é corrigível pelo analista: libera, e o orquestrador trata. Cada
-subagente é bloqueado no máximo `MAX_BLOQUEIOS` vezes, para nunca prender um analista em laço.
+Só erro de linha que o texto corrige bloqueia. Hash não atual e símbolo ou unidade fora da
+campanha não se corrigem no texto (o contrato manda devolver `replanejar`), e erro operacional do
+planner (geração ou campanha divergente, `.harness` ilegível) também não é do analista: os dois
+liberam, e o orquestrador trata. Cada subagente é bloqueado no máximo `MAX_BLOQUEIOS` vezes, para
+nunca prender um analista em laço.
 
 Contrato do Claude Code: JSON em stdin; saída 0 libera, 2 bloqueia com o motivo em stderr,
 que volta ao subagente. Falha aberta: erro deste hook não prende ninguém, porque o portão de
@@ -37,6 +39,8 @@ MAX_BLOQUEIOS = 2
 MAX_RELATORIO = 6000
 RE_ENVELOPE = re.compile(r"(^|[\\/])eventos-[^\\/]*\.jsonl$")
 FERRAMENTAS_DE_ARQUIVO = {"Write", "Edit", "MultiEdit"}
+# Erros que reescrever a linha não resolve: o catálogo mudou ou o símbolo não é desta campanha.
+NAO_SE_CORRIGEM_NO_TEXTO = ("símbolo/hash não é atual", "símbolo fora da campanha", "não pertence à campanha")
 
 
 def raiz_do_harness(cwd: Path) -> Path | None:
@@ -87,17 +91,27 @@ def envelopes_gravados(transcript: Path, raiz: Path) -> list[Path]:
     return vistos
 
 
-def erros_de_linha(raiz: Path, envelope: Path) -> str | None:
-    """Relatório da validação quando há erro que o analista corrige; None quando está limpo ou não é dele."""
+def erros_de_linha(raiz: Path, envelope: Path) -> tuple[list[str], list[str]]:
+    """Erros do envelope separados em (corrigíveis pelo analista, que pedem `replanejar`).
+
+    Vazio nos dois quando está limpo ou quando o planner falhou por motivo operacional."""
     if not envelope.is_file() or not envelope.read_text(encoding="utf-8-sig", errors="replace").strip():
-        return None
+        return [], []
     r = subprocess.run([sys.executable, str(raiz / ".harness" / "planejar_mapeamento.py"), "--validar-eventos",
                         str(envelope)], cwd=raiz, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=110, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     # Relatório com "erros (N)" é defeito de linha; sem relatório é falha operacional do planner.
-    if r.returncode == 2 and r.stdout.lstrip().startswith("validação:"):
-        return r.stdout.strip()
-    return None
+    if r.returncode != 2 or not r.stdout.lstrip().startswith("validação:"):
+        return [], []
+    corrigiveis, replanejar, na_lista = [], [], False
+    for linha in r.stdout.splitlines():
+        if linha.startswith("erros ("):
+            na_lista = True
+        elif na_lista and linha.startswith("  - "):
+            (replanejar if any(m in linha for m in NAO_SE_CORRIGEM_NO_TEXTO) else corrigiveis).append(linha)
+        elif na_lista:
+            break
+    return corrigiveis, replanejar
 
 
 def contar_bloqueio(agente: str) -> int:
@@ -120,9 +134,13 @@ def main() -> int:
         return 0
     relatorios = []
     for envelope in envelopes_gravados(transcript, raiz):
-        relatorio = erros_de_linha(raiz, envelope)
-        if relatorio:
-            relatorios.append(f"### {envelope.name}\n{relatorio}")
+        corrigiveis, replanejar = erros_de_linha(raiz, envelope)
+        if corrigiveis:
+            partes = [f"### {envelope.name}", f"corrija ({len(corrigiveis)}):", *corrigiveis]
+            if replanejar:
+                partes += [f"não se corrigem no texto — devolva `replanejar` com estes ({len(replanejar)}):",
+                           *replanejar]
+            relatorios.append("\n".join(partes))
     if not relatorios:
         return 0
     if contar_bloqueio(entrada.get("agent_id") or "sem-id") > MAX_BLOQUEIOS:
@@ -130,9 +148,11 @@ def main() -> int:
     texto = "\n\n".join(relatorios)
     if len(texto) > MAX_RELATORIO:
         texto = texto[:MAX_RELATORIO] + "\n… (cortado; rode harness_validar_envelope para a lista inteira)"
-    print("Ainda não devolva: o envelope tem erro que só você, que leu o código, corrige. Corrija TODAS as "
-          "linhas abaixo (reenvie só as corrigidas por harness_gravar_eventos), rode harness_validar_envelope "
-          f"até `0 erro(s)` e só então encerre.\n\n{texto}", file=sys.stderr)
+    # harness_gravar_eventos recusa símbolo que já está no envelope: a linha errada se corrige no lugar.
+    print("Ainda não devolva: o envelope tem erro que só você, que leu o código, corrige. Corrija cada linha "
+          "apontada em \"corrija\" com Edit no próprio envelope — só a linha, sem reenviar por "
+          "harness_gravar_eventos, que recusa símbolo já gravado —, rode harness_validar_envelope até sobrarem só "
+          f"os erros de `replanejar` (ou nenhum) e então encerre.\n\n{texto}", file=sys.stderr)
     return 2
 
 

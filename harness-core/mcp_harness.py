@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-mcp_harness.py — servidor MCP (stdio, local, só leitura) que expõe o mapa do harness como FERRAMENTAS.
+mcp_harness.py — servidor MCP (stdio, local) que expõe o mapa do harness como FERRAMENTAS.
 
 Por que existe: sem isto, o agente lê catalogo.md/arquitetura.md/saude.json com grep e reasoning — gasta contexto
 para achar um símbolo e refaz o preflight a cada turno. Com isto, cada pergunta vira UMA chamada determinística que
 devolve só a resposta (símbolo, arquivo:linha, anotação, saúde, receita), e o preflight vira uma função.
 
-Nunca escreve no repositório. No .harness/ escreve UMA coisa só: `harness_gravar_eventos` acrescenta eventos já
-validados ao envelope da partição (.harness/eventos-*.jsonl), e recusa qualquer outro caminho. `harness_validar_envelope`
-roda a validação do planner em modo só-leitura e sem lock. Não chama modelo. Não sai para a rede.
+Nunca escreve no repositório. Quase tudo é leitura; no .harness/ escrevem três ferramentas, cada uma num arquivo só:
+`harness_gravar_eventos` acrescenta eventos já validados ao envelope da partição (.harness/eventos-*.jsonl) e recusa
+qualquer outro caminho; `harness_curar_aresta` acrescenta uma ligação provada por arquivo:linha; `harness_aprovar_padrao`
+grava (ou substitui, para a mesma base) um padrão de fluxo, só com o nome do humano que aprovou.
+`harness_validar_envelope` roda a validação do planner sem escrever e sem lock. Não chama modelo. Não sai para a rede.
 
 Onde mora: `harness-core/mcp_harness.py` é o ÚNICO original, e nao existe copia por cliente. O instalador
 copia o template inteiro para `<repo>/.harness/`, então cada repositório roda a SUA cópia — a mesma geração dos scripts
@@ -46,21 +48,27 @@ LEITURA = _anotacoes(readOnlyHint=True, destructiveHint=False, idempotentHint=Tr
 ESTADO = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 ESCRITA = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
 ESCRITA_IDEMPOTENTE = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+SUBSTITUI = _anotacoes(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
 
 srv = MCPServer("harness", instructions=(
     "Mapa local do repositório (harness). Use ANTES de abrir arquivos: harness_preflight → harness_buscar → harness_no / "
-    "harness_fluxo / harness_impacto / harness_receita / harness_saude. Tudo é leitura; o mapa afirma presença, nunca ausência: "
+    "harness_fluxo / harness_impacto / harness_receita / harness_saude. Consultar é só leitura; escrevem apenas "
+    "harness_gravar_eventos (/mapear), harness_curar_aresta (lacuna provada) e harness_aprovar_padrao (só com o sim do "
+    "humano). O mapa afirma presença, nunca ausência: "
     "resultado vazio significa 'não está no mapa', não 'não existe'."))
 
 MAX = 7000
 
 
 def ferramenta(anotacoes=LEITURA):
-    """@srv.tool() com as dicas de comportamento; SDK sem `annotations=` (mcp<1.7) registra sem elas."""
-    try:
-        return srv.tool(annotations=anotacoes)
-    except TypeError:
-        return srv.tool()
+    """@srv.tool() com as dicas de comportamento e sem saída estruturada: toda ferramenta devolve texto, e o
+    envelope {"result": <texto>} só repetiria a resposta na chamada e o schema dela no tools/list.
+    SDK que não conhece uma das opções registra com as que conhece."""
+    for opcoes in ({"annotations": anotacoes, "structured_output": False}, {"annotations": anotacoes}, {}):
+        try:
+            return srv.tool(**opcoes)
+        except TypeError:
+            continue
 
 
 def casa_harness() -> Path:
@@ -256,7 +264,7 @@ def harness_repos() -> str:
         out.append(f"- {l} {'(ok)' if ok else '(sem catálogo — rode extrair.py)'}")
     try: out.append(f"- (pasta atual) {raiz_de(None)}")
     except Exception: pass
-    return "\n".join(out) or "nenhum repo registrado em {REGISTRO} — passe raiz=<caminho>"
+    return "\n".join(out) or f"nenhum repo registrado em {REGISTRO} — passe raiz=<caminho>"
 
 @ferramenta(ESTADO)
 @guard
@@ -705,8 +713,8 @@ def harness_gravar_eventos(envelope: str, agente: str, modelo: str,
     Só entram os válidos; os recusados voltam com o motivo, para você corrigir e mandar de novo só eles. Use em vez de
     escrever o JSONL à mão: não existe JSON quebrado, campo com nome errado nem valor fora do domínio.
     `envelope` é o caminho publicado no recorte; `agente`/`modelo` são os seus (vão para o cabeçalho, criado na primeira
-    chamada). Mande em lotes de até ~25 eventos. Esta é a ÚNICA ferramenta do servidor que escreve, e só em
-    .harness/eventos-*.jsonl."""
+    chamada). Mande em lotes de até ~25 eventos. Escreve só em .harness/eventos-*.jsonl; símbolo que já está no
+    envelope é recusado — linha gravada errada se corrige com Edit no próprio envelope."""
     base = raiz_de(raiz)
     pasta = (base / ".harness").resolve()
     caminho = Path(envelope).expanduser()
@@ -814,7 +822,7 @@ def harness_sugerir_padroes(raiz: Optional[str] = None) -> str:
                      f"{', '.join(c['exemplos'])}" for c in candidatos)
 
 
-@ferramenta(ESCRITA)
+@ferramenta(SUBSTITUI)
 @guard
 def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, raiz: Optional[str] = None) -> str:
     """Grava um padrão de fluxo ('classes que herdam de <base> tratam o argumento genérico N') — muda TODOS os fluxos.

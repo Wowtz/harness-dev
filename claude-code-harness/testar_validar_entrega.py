@@ -191,6 +191,7 @@ def integracao_dotnet() -> None:
         checar("nomeia o teste reprovado", "Calc.Tests.CalculadoraTests.Soma" in saida, saida[:600])
         checar("aponta a linha do teste", "Calc.Tests/CalculadoraTests.cs:6:" in saida, saida[:800])
         checar("rodada 2 de 3", "rodada 2 de 3" in saida)
+        checar("o vermelho veio da etapa dos testes da lista", "primeiro os testes da lista passam" in saida, saida[-400:])
 
         # 3) testes ok, cobertura abaixo da meta, só do arquivo autorizado de produção
         testes.write_text(TESTES_PARCIAIS, encoding="utf-8")
@@ -239,6 +240,8 @@ def integracao_dotnet() -> None:
         codigo, saida = validar()
         checar("tudo verde sai com 0", codigo == 0, saida[-600:])
         checar("estrutura ok reportada", "estrutura ok" in saida)
+        checar("testes da lista rodaram antes da bateria completa",
+               "testes direcionados (1 projeto(s), 1 classe(s)): 6, todos passando" in saida, saida[-700:])
         checar("cobertura ok reportada", "Calc/Calculadora.cs: linhas 100%" in saida and "tudo verde" in saida, saida[-600:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
@@ -277,6 +280,8 @@ def leitores() -> None:
         checar("msbuild: erro repetido conta uma vez", len(v.erros_de_build(duplicado, tmp)) == 1)
 
         for caminho, teste in (("Calc/Calculadora.cs", False), ("Calc.Tests/CalculadoraTests.cs", True),
+                               ("src/Versao/Latest.cs", False), ("src/Promo/Contest.cs", False),
+                               ("src/Pedidos/PedidoTest.cs", True),
                                ("src/app/pedido.service.ts", False), ("src/app/pedido.service.spec.ts", True),
                                ("src/Requests/RequestHandler.cs", False), ("tests/unit/helper.ts", True)):
             checar(f"classificação: {caminho} é {'teste' if teste else 'produção'}",
@@ -621,6 +626,7 @@ def executar_simulado() -> None:
                                       "</coverage>", encoding="utf-8")
         (raiz / ".harness" / "trabalhos").mkdir(parents=True)
         v.detectar_pilha = lambda *a, **k: "dotnet"
+        checar_ambiente_real, v.checar_ambiente = v.checar_ambiente, lambda *a, **k: None
         v.build_dotnet = lambda *a, **k: []
         v.testes_dotnet = lambda *a, **k: ([], 12, [raiz / "cov.xml"])
 
@@ -662,6 +668,13 @@ def executar_simulado() -> None:
         codigo, saida = validar(f"## Arquivos autorizados\n- `{(raiz / h).as_posix()}`\n")
         checar("caminho absoluto é relativizado (tocado, não novo)", codigo == 3 and "reforma: 1 arquivo(s)" in saida,
                saida[-500:])
+        # Ambiente quebrado (aqui: nenhuma .sln na raiz) sai com 5 sem gastar rodada do teto.
+        v.checar_ambiente = checar_ambiente_real
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("ambiente quebrado sai com 5 antes de contar rodada",
+               codigo == 5 and ("soluções na raiz" in saida or "não encontrado no PATH" in saida)
+               and not (raiz / ".harness/trabalhos/t.rodadas.json").exists(), saida[-300:])
+        v.checar_ambiente = lambda *a, **k: None
         caminho_original = os.environ.get("PATH", "")
         os.environ["PATH"] = ""
         try:
@@ -711,6 +724,22 @@ def direcionados() -> None:
         bloco = "namespace A.B\n{\n    public class C1Tests { }\n}\n"
         checar("alvo: namespace em bloco também qualifica a classe",
                v._estrutura().medir(bloco, "cs")["tipos"][0]["namespace"] == "A.B")
+        aninhado = "namespace A\n{\n    namespace B\n    {\n        public class C2Tests { }\n    }\n}\n"
+        checar("alvo: namespace aninhado em bloco vira A.B",
+               v._estrutura().medir(aninhado, "cs")["tipos"][0]["namespace"] == "A.B")
+        estrutura_codigo = v._estrutura()
+        medir_original = estrutura_codigo.medir
+
+        def sem_parser(*a, **k):
+            raise estrutura_codigo.SemParser("tree-sitter indisponível (simulado)")
+
+        estrutura_codigo.medir = sem_parser
+        try:
+            classes_regex = v.classes_de_teste(raiz, teste)
+        finally:
+            estrutura_codigo.medir = medir_original
+        checar("alvo: sem tree-sitter, cai na leitura por regex em vez de derrubar o script",
+               classes_regex[0] == "Loja.Tests.Pedidos.AbrirPedidoHandlerTests", str(classes_regex))
 
         comandos = []
 
@@ -731,7 +760,8 @@ def direcionados() -> None:
         comando = comandos[-1]
         checar("direcionado: dotnet test no projeto, sem cobertura, filtrado pela classe",
                comando[:3] == ["dotnet", "test", str(projeto)] and "--collect" not in comando
-               and comando[comando.index("--filter") + 1] == "FullyQualifiedName~Loja.Tests.Pedidos.AbrirPedidoHandlerTests",
+               and comando[comando.index("--filter") + 1] == ("FullyQualifiedName~Loja.Tests.Pedidos.AbrirPedidoHandlerTests."
+                                                              "|FullyQualifiedName~Loja.Tests.Pedidos.AbrirPedidoHandlerTests+"),
                str(comando))
         checar("direcionado: lê o .trx e aponta o teste reprovado",
                total_d == 2 and len(falhas_d) == 1 and "AbrirPedidoHandlerTests.Abre" in falhas_d[0]["titulo"]
@@ -745,12 +775,14 @@ def direcionados() -> None:
         (raiz / spec_ts).parent.mkdir(parents=True)
         (raiz / spec_ts).write_text("it('x', () => {});\n", encoding="utf-8")
         _, total_js, _ = v.testes_direcionados(raiz, "jest", [spec_ts, teste], {}, tmp)
-        checar("direcionado: jest recebe só os specs da lista",
-               comandos[-1][:2] == ["npx", "jest"] and comandos[-1][-1] == spec_ts and teste not in comandos[-1]
+        checar("direcionado: jest recebe só os specs da lista, por caminho exato",
+               comandos[-1][:2] == ["npx", "jest"] and comandos[-1][-2:] == ["--runTestsByPath", spec_ts]
+               and teste not in comandos[-1]
                and total_js == 2, str(comandos[-1]))
 
         # no fluxo: direcionado vermelho para antes da bateria completa; verde segue para ela
         v.detectar_pilha = lambda *a, **k: "dotnet"
+        checar_ambiente_real, v.checar_ambiente = v.checar_ambiente, lambda *a, **k: None
         v.build_dotnet = lambda *a, **k: []
         completa = []
         v.testes_dotnet = lambda *a, **k: (completa.append(1), ([], 7, None))[1]

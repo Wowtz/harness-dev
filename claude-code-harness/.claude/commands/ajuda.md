@@ -52,7 +52,7 @@ Comando exige você lembrar de digitá-lo. Skill dispara sozinha quando a conver
 Comando é um roteiro; agent é um contexto isolado com as ferramentas certas. O app desktop não tem seletor de agent: para rodar a sessão inteira como um deles, abra pelo terminal com `claude --agent <nome>`. Nenhum é obrigatório.
 
 - `mapear` — orquestra a campanha de `/mapear`. Opcional: `/mapear` numa sessão nova comum lê as regras dele e orquestra do mesmo jeito.
-- `harness-consultor` — só leitura pelo MCP, para uma sessão inteira de perguntas sobre o mapa sem risco de escrita.
+- `harness-consultor` — para uma sessão inteira de perguntas sobre o mapa: não escreve no repositório; pelo MCP só consulta e, com prova `arquivo:linha`, cura uma ligação de fluxo.
 - `harness-dev` — implementação sob o portão, quando a tarefa vai consumir muitas unidades autorizadas.
 
 ## Três regras que nenhum comando dispensa

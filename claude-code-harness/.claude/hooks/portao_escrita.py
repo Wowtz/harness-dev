@@ -204,10 +204,38 @@ def trabalhos_aprovados(raiz: Path) -> list[Path]:
     return aprovados
 
 
-SECAO_ARQUIVOS = re.compile(
-    r"^[#\s>*-]*\**\s*Arquivos\s+autorizados\b.*?$(.*?)(?=^\s*#|^\s*-\s*\*\*|\Z)",
-    re.MULTILINE | re.DOTALL | re.IGNORECASE,
-)
+RE_TITULO_ARQUIVOS = re.compile(r"^(?P<recuo>[ \t]*)(?P<marca>#*)[\s>*-]*\**\s*Arquivos\s+autorizados\b", re.IGNORECASE)
+RE_TITULO_MD = re.compile(r"^\s*(#+)\s")
+RE_ROTULO_BULLET = re.compile(r"^(?P<recuo>[ \t]*)[-*]\s+\*\*")
+
+
+def secao_arquivos(texto: str) -> str | None:
+    """Corpo da secao `Arquivos autorizados`, com subtitulos, grupos e caminhos na linha do titulo.
+
+    Vai do resto da linha do titulo ate o proximo titulo `#` de nivel igual ou maior (titulo em
+    `#`) ou ate o proximo `- **Rotulo**` com recuo menor ou igual (titulo em bullet). Parar no
+    primeiro subtitulo ou bullet em negrito, como antes, lia vazia a lista "dividida por
+    responsabilidade" (`### Producao` / `### Testes`). MESMA FUNCAO em portao_escrita.py e em
+    validar_entrega.py: o portao e o validador precisam ler a mesma lista (teste garante).
+    """
+    linhas = texto.splitlines()
+    for i, linha in enumerate(linhas):
+        titulo = RE_TITULO_ARQUIVOS.match(linha)
+        if titulo:
+            break
+    else:
+        return None
+    nivel, recuo = len(titulo["marca"]), len(titulo["recuo"].expandtabs(4))
+    corpo = [linha[titulo.end():]]
+    for linha in linhas[i + 1:]:
+        cabecalho = RE_TITULO_MD.match(linha)
+        if cabecalho and (not nivel or len(cabecalho[1]) <= nivel):
+            break
+        rotulo = RE_ROTULO_BULLET.match(linha)
+        if not nivel and rotulo and len(rotulo["recuo"].expandtabs(4)) <= recuo:
+            break
+        corpo.append(linha)
+    return "\n".join(corpo)
 
 
 def lista_fechada(texto: str) -> str | None:
@@ -220,8 +248,7 @@ def lista_fechada(texto: str) -> str | None:
     documento inteiro existe so para nao invalidar trabalho aprovado antes desta
     regra — ali a semantica antiga continua valendo.
     """
-    achado = SECAO_ARQUIVOS.search(texto)
-    corpo = achado.group(1).strip() if achado else ""
+    corpo = (secao_arquivos(texto) or "").strip()
     return corpo or None
 
 

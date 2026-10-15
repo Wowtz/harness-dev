@@ -567,6 +567,8 @@ def codigo_executavel() -> None:
         ("Program.cs de nível superior", "var app = WebApplication.CreateBuilder(args).Build();\napp.Run();", "cs", True),
         ("campo com lambda", "public class L { private static readonly System.Func<int, int> F = x => x * 2; }", "cs", True),
         ("main.ts sem função", "platformBrowserDynamic().bootstrapModule(AppModule);", "ts", True),
+        ("typings.d.ts com declare global", "declare global { interface Window { app: string } }\nexport {};", "ts", False),
+        ("declare module de asset", "declare module '*.svg' { const c: string; export default c; }", "ts", False),
         ("interface TS", "export interface P { id: number; nome: string; }", "ts", False),
         ("tipo TS", "export type Q = { id: number };", "ts", False),
         ("classe TS com método", "export class S { f() { return 1; } }", "ts", True),
@@ -575,11 +577,111 @@ def codigo_executavel() -> None:
         checar(f"executável: {descricao} → {esperado}", e.tem_codigo_executavel(codigo, linguagem) == esperado)
 
 
+FORMATOS_LISTA = {
+    "plana": "## Arquivos autorizados\n- `{h}`\n- `{t}`\n\n## Validação\n- não altere `appsettings.json`\n",
+    "subtítulos": "## Arquivos autorizados\n### Produção\n- `{h}`\n### Testes\n- `{t}`\n\n## Validação\n- não altere `appsettings.json`\n",
+    "grupos em negrito": "- **Arquivos autorizados**:\n  - **Produção**:\n    - `{h}`\n  - **Testes**:\n    - `{t}`\n- **Validação**: não altere `appsettings.json`\n",
+    "na linha do título": "- **Arquivos autorizados**: `{h}`, `{t}`\n- **Validação**: não altere `appsettings.json`\n",
+}
+
+
+def executar_simulado() -> None:
+    print("\n=== executar() de ponta a ponta (build e testes simulados, handler tocado com 0% de cobertura)")
+    import argparse
+    import io
+    from contextlib import redirect_stdout
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    spec_g = importlib.util.spec_from_file_location("portao_escrita", Path(__file__).resolve().parent / ".claude/hooks/portao_escrita.py")
+    g = importlib.util.module_from_spec(spec_g)
+    spec_g.loader.exec_module(g)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-e2e-"))
+    try:
+        h = "source/Loja.Svc.Application/Pedidos/AbrirPedidoHandler.cs"
+        teste = "tests/Loja.Svc.Tests/AbrirPedidoHandlerTests.cs"
+        (raiz / h).parent.mkdir(parents=True)
+        (raiz / h).write_text("namespace Loja.Svc.Application.Pedidos;\npublic class AbrirPedidoHandler\n{\n"
+                              "    public int Handle(int x) { return x; }\n}\n", encoding="utf-8")
+        for projeto in ("Loja.Svc.Api", "Loja.Svc.Worker"):
+            (raiz / "source" / projeto).mkdir(parents=True)
+            (raiz / "source" / projeto / "appsettings.json").write_text("{}", encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        corpo = "\n".join(f"        total += x * {i} + valor.Length;" for i in range(14))
+        (raiz / h).write_text("namespace Loja.Svc.Application.Pedidos;\npublic class AbrirPedidoHandler\n{\n"
+                              "    public int Handle(int x, string valor)\n    {\n        var total = 0;\n"
+                              + corpo + "\n        return total;\n    }\n}\n", encoding="utf-8")
+        (raiz / teste).parent.mkdir(parents=True)
+        (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
+        linhas = "".join(f'<line number="{n}" hits="0"/>' for n in range(5, 22))
+        (raiz / "cov.xml").write_text(f'<coverage><sources><source>{raiz}</source></sources><packages><package><classes>'
+                                      f'<class filename="{h}"><lines>{linhas}</lines></class></classes></package></packages>'
+                                      "</coverage>", encoding="utf-8")
+        (raiz / ".harness" / "trabalhos").mkdir(parents=True)
+        v.detectar_pilha = lambda *a, **k: "dotnet"
+        v.build_dotnet = lambda *a, **k: []
+        v.testes_dotnet = lambda *a, **k: ([], 12, [raiz / "cov.xml"])
+
+        def validar(lista: str, fechamento: bool = True) -> tuple[int, str]:
+            (raiz / ".harness/trabalhos/t.md").write_text("veredito: aprovado\n\n" + lista, encoding="utf-8")
+            (raiz / ".harness/trabalhos/t.rodadas.json").unlink(missing_ok=True)
+            args = argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None,
+                                      sem_cobertura=False, fechamento=fechamento)
+            saida = io.StringIO()
+            with redirect_stdout(saida):
+                try:
+                    codigo = v.executar(args)
+                except v.Ambiente as exc:
+                    print(f"não foi possível validar: {exc}")
+                    codigo = 5
+            return codigo, saida.getvalue()
+
+        for nome, modelo in FORMATOS_LISTA.items():
+            lista = modelo.format(h=h, t=teste)
+            codigo, saida = validar(lista)
+            checar(f"formato {nome}: o handler a 0% é medido (saída 3, nunca falso verde)",
+                   codigo == 3 and f"{h}: linhas 0%" in saida, saida[-500:])
+            checar(f"formato {nome}: portão e validador leem a mesma seção",
+                   (g.lista_fechada(lista) or "").strip() == (v.secao_arquivos(lista) or "").strip())
+            checar(f"formato {nome}: portão libera o handler e não o que só é citado fora da seção",
+                   g.autorizado_por_trabalho(raiz / h, raiz) is not None
+                   and g.autorizado_por_trabalho(raiz / "source/Loja.Svc.Api/appsettings.json", raiz) is None)
+        codigo, saida = validar("## Arquivos autorizados\n- corrige `Pedido.Total` e `IRepo.Salvar`\n")
+        checar("lista só com símbolos não passa verde: saída 5", codigo == 5 and "nenhum caminho de arquivo" in saida, saida[-300:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n- corrige `Pedido.Total`\n")
+        checar("símbolo citado na lista não vira arquivo inexistente no fechamento", codigo == 3, saida[-400:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n- `AbrirPedidoHandler.cs` (registro no DI)\n")
+        checar("mesmo arquivo citado duas vezes é medido uma vez (sem DRY contra si mesmo)",
+               codigo == 3 and "reforma: 1 arquivo(s)" in saida and "mesma forma" not in saida
+               and saida.count(f"{h}: linhas") == 1, saida[-700:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n- `appsettings.json` (nova chave)\n")
+        checar("nome ambíguo que não é medido vira nota, não parada", codigo == 3 and "é ambígua mas não é medida" in saida,
+               saida[-500:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{(raiz / h).as_posix()}`\n")
+        checar("caminho absoluto é relativizado (tocado, não novo)", codigo == 3 and "reforma: 1 arquivo(s)" in saida,
+               saida[-500:])
+        caminho_original = os.environ.get("PATH", "")
+        os.environ["PATH"] = ""
+        try:
+            v._git_lista(raiz, "ls-files")
+            sem_git = "sem erro"
+        except v.Ambiente as exc:
+            sem_git = str(exc)
+        finally:
+            os.environ["PATH"] = caminho_original
+        checar("sem git no PATH a saída é de ambiente, não traceback", "git não encontrado" in sem_git, sem_git)
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 if __name__ == "__main__":
     leitores()
     etapa_com_git()
     lista_autorizada()
     codigo_executavel()
+    executar_simulado()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

@@ -79,10 +79,38 @@ class Ambiente(Exception):
 
 
 # ---------------------------------------------------------------- trabalho e configuração
-SECAO_ARQUIVOS = re.compile(
-    r"^[#\s>*-]*\**\s*Arquivos\s+autorizados\b.*?$(.*?)(?=^\s*#|^\s*-\s*\*\*|\Z)",
-    re.MULTILINE | re.DOTALL | re.IGNORECASE,
-)
+RE_TITULO_ARQUIVOS = re.compile(r"^(?P<recuo>[ \t]*)(?P<marca>#*)[\s>*-]*\**\s*Arquivos\s+autorizados\b", re.IGNORECASE)
+RE_TITULO_MD = re.compile(r"^\s*(#+)\s")
+RE_ROTULO_BULLET = re.compile(r"^(?P<recuo>[ \t]*)[-*]\s+\*\*")
+
+
+def secao_arquivos(texto: str) -> str | None:
+    """Corpo da secao `Arquivos autorizados`, com subtitulos, grupos e caminhos na linha do titulo.
+
+    Vai do resto da linha do titulo ate o proximo titulo `#` de nivel igual ou maior (titulo em
+    `#`) ou ate o proximo `- **Rotulo**` com recuo menor ou igual (titulo em bullet). Parar no
+    primeiro subtitulo ou bullet em negrito, como antes, lia vazia a lista "dividida por
+    responsabilidade" (`### Producao` / `### Testes`). MESMA FUNCAO em portao_escrita.py e em
+    validar_entrega.py: o portao e o validador precisam ler a mesma lista (teste garante).
+    """
+    linhas = texto.splitlines()
+    for i, linha in enumerate(linhas):
+        titulo = RE_TITULO_ARQUIVOS.match(linha)
+        if titulo:
+            break
+    else:
+        return None
+    nivel, recuo = len(titulo["marca"]), len(titulo["recuo"].expandtabs(4))
+    corpo = [linha[titulo.end():]]
+    for linha in linhas[i + 1:]:
+        cabecalho = RE_TITULO_MD.match(linha)
+        if cabecalho and (not nivel or len(cabecalho[1]) <= nivel):
+            break
+        rotulo = RE_ROTULO_BULLET.match(linha)
+        if not nivel and rotulo and len(rotulo["recuo"].expandtabs(4)) <= recuo:
+            break
+        corpo.append(linha)
+    return "\n".join(corpo)
 RE_CAMINHO = re.compile(r"`([^`\s]+\.[A-Za-z0-9]{1,8})`|(?:^|\s)((?:[\w.\-]+[\\/])+[\w.\-]+\.[A-Za-z0-9]{1,8})")
 SECAO_EXCECOES = re.compile(r"^[#\s>*-]*\**\s*Exce[cç][õo]es\s+estruturais\b.*?$(.*?)(?=^\s*#|\Z)",
                             re.MULTILINE | re.DOTALL | re.IGNORECASE)
@@ -95,22 +123,34 @@ def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
     if not caminho.exists():
         raise Ambiente(f"trabalho não encontrado: {caminho}")
     texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
-    achado = SECAO_ARQUIVOS.search(texto)
-    if not achado:
+    corpo = secao_arquivos(texto)
+    if corpo is None:
         raise Ambiente(f"{caminho.name} não tem a seção 'Arquivos autorizados'")
     vistos = []
-    for m in RE_CAMINHO.finditer(achado.group(1)):
+    for m in RE_CAMINHO.finditer(corpo):
         valor = (m.group(1) or m.group(2)).strip()
-        if valor not in vistos:
+        # `Pedido.Total` entre crases é símbolo citado, não arquivo: sem pasta, só conta extensão de arquivo.
+        if valor not in vistos and ("/" in valor or Path(valor).suffix.lower() in EXTENSOES_DE_ARQUIVO):
             vistos.append(valor)
+    if not vistos:
+        raise Ambiente(f"a seção 'Arquivos autorizados' de {caminho.name} não tem nenhum caminho de arquivo lido: "
+                       "escreva um caminho completo por linha, relativo à raiz, entre crases")
     return vistos
 
 
 RE_ABREVIACAO = re.compile(r"^(?:\.\.\.|…)/*")
+EXTENSOES_MEDIDAS = (".cs", ".ts", ".tsx", ".js", ".jsx")
+EXTENSOES_DE_ARQUIVO = set(EXTENSOES_MEDIDAS) | {
+    ".csproj", ".sln", ".slnx", ".props", ".targets", ".json", ".xml", ".config", ".yml", ".yaml", ".md", ".txt",
+    ".sql", ".mjs", ".cjs", ".html", ".htm", ".scss", ".css", ".less", ".razor", ".cshtml", ".resx", ".py", ".ps1",
+    ".sh", ".proto", ".graphql", ".http", ".feature", ".snap", ".svg", ".env", ".runsettings", ".editorconfig"}
 
 
 def _git_lista(raiz: Path, *args: str) -> set[str]:
-    r = subprocess.run(["git", *args, "-z"], cwd=raiz, capture_output=True)
+    try:
+        r = subprocess.run(["git", *args, "-z"], cwd=raiz, capture_output=True)
+    except OSError as exc:
+        raise Ambiente(f"git não encontrado no PATH ({exc})")
     if r.returncode != 0:
         return set()
     return {c.decode("utf-8", errors="replace") for c in r.stdout.split(b"\0") if c}
@@ -128,6 +168,11 @@ def classificar_autorizados(raiz: Path, entradas: list[str]) -> list[dict]:
     itens = []
     for entrada in entradas:
         limpa = RE_ABREVIACAO.sub("", entrada.replace("\\", "/")).removeprefix("./")
+        if Path(limpa).is_absolute():  # o portão aceita caminho absoluto; aqui tudo é relativo à raiz
+            try:
+                limpa = Path(limpa).resolve().relative_to(raiz.resolve()).as_posix()
+            except (ValueError, OSError):
+                limpa = limpa.lstrip("/")
         candidatos = [limpa] if (raiz / limpa).is_file() or limpa in no_head else (
             sorted(c for c in conhecidos if c.endswith("/" + limpa))
             or sorted(c for c in conhecidos if c.lower().endswith("/" + limpa.lower())))
@@ -154,6 +199,10 @@ def notas_da_lista(itens: list[dict]) -> list[str]:
         notas.append(f"lista: {len(abreviadas)} entrada(s) abreviada(s) resolvida(s) — escreva o caminho completo "
                      "no trabalho: " + "; ".join(f"{i['entrada']} → {i['caminho']}" for i in abreviadas[:10])
                      + (" …" if len(abreviadas) > 10 else ""))
+    for i in itens:
+        if i["estado"] == "ambigua" and not any(medido(c) for c in i["candidatos"]):
+            notas.append(f"lista: {i['entrada']} é ambígua mas não é medida ({', '.join(i['candidatos'][:4])}) — "
+                         "escreva o caminho completo")
     for estado, rotulo in (("removido", "removido(s) — nada a medir"),
                            ("ausente", "ainda não existe(m) — medido(s) quando criado(s)")):
         grupo = [i["caminho"] for i in itens if i["estado"] == estado]
@@ -162,9 +211,16 @@ def notas_da_lista(itens: list[dict]) -> list[str]:
     return notas
 
 
+def medido(caminho: str) -> bool:
+    """Arquivo de produção que estrutura e cobertura medem."""
+    return Path(caminho).suffix.lower() in EXTENSOES_MEDIDAS and not RE_TESTE.search(caminho)
+
+
 def erro_da_lista(itens: list[dict], fechamento: bool) -> str | None:
-    """Entrada ambígua sempre impede; no fechamento, entrada que não existe também."""
-    ambiguas = [i for i in itens if i["estado"] == "ambigua"]
+    """Entrada ambígua que poderia ser código medido impede; no fechamento, entrada que não existe também.
+
+    Ambígua que não é medida (`appsettings.json` em dois projetos) só vira nota."""
+    ambiguas = [i for i in itens if i["estado"] == "ambigua" and any(medido(c) for c in i["candidatos"])]
     if ambiguas:
         return ("a lista de arquivos autorizados tem entrada ambígua — escreva o caminho completo, relativo à raiz: "
                 + "; ".join(f"{i['entrada']} casa com {', '.join(i['candidatos'][:4])}" for i in ambiguas))
@@ -641,7 +697,7 @@ def executar(args) -> int:
     erro_lista = erro_da_lista(itens, args.fechamento)
     if erro_lista:
         raise Ambiente(erro_lista)
-    autorizados = [i["caminho"] for i in itens]
+    autorizados = list(dict.fromkeys(i["caminho"] for i in itens))
     excecoes, avisos_excecao = excecoes_estruturais(pasta, args.trabalho)
     excecoes = {tipo: {i["caminho"] for i in classificar_autorizados(raiz, sorted(caminhos))}
                 for tipo, caminhos in excecoes.items()}
@@ -661,8 +717,8 @@ def executar(args) -> int:
 
     L += notas_da_lista(itens)
     pilha = detectar_pilha(raiz, autorizados, config)
-    producao = [i["caminho"] for i in itens if i["estado"] == "presente" and not RE_TESTE.search(i["caminho"])
-                and Path(i["caminho"]).suffix.lower() in (".cs", ".ts", ".tsx", ".js", ".jsx")]
+    # o mesmo arquivo citado de duas formas é medido uma vez só
+    producao = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and medido(i["caminho"])))
     tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
     try:
         # 1. build

@@ -326,7 +326,8 @@ def tem_codigo_executavel(texto: str, linguagem: str) -> bool:
         no = pilha.pop()
         if no.type in CORPOS_EXECUTAVEIS:
             return True
-        pilha.extend(no.children)
+        if no.type != "ambient_declaration":  # `declare global/module` (typings.d.ts) não gera JS
+            pilha.extend(no.children)
     return False
 
 

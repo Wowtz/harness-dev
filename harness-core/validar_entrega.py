@@ -524,6 +524,8 @@ def checar_ambiente(raiz: Path, pilha: str, autorizados: list[str], config: dict
         alvo_dotnet(raiz, config)
     else:
         _tsconfig_e_projeto(raiz, pilha, autorizados, config)
+        if pilha == "nx" and not configs_jest(raiz, autorizados, config):
+            raise Ambiente("nenhum jest.config acima dos arquivos autorizados; fixe 'jest_config' em .harness/validacao.json")
 
 
 def build_dotnet(raiz: Path, config: dict) -> list[dict]:
@@ -571,22 +573,54 @@ def build_js(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> li
     return erros_de_build(saida, raiz) or [{"titulo": "tsc falhou sem erro reconhecível — cauda:\n" + cauda(saida)}]
 
 
+CONFIGS_JEST = ("jest.config.ts", "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.cts")
+
+
+def configs_jest(raiz: Path, autorizados: list[str], config: dict) -> list[str]:
+    """jest.config do projeto de cada arquivo autorizado: o mais próximo acima dele, sem sair da raiz."""
+    if config.get("jest_config"):
+        return [config["jest_config"]]
+    raiz, achados = raiz.resolve(), []
+    for rel in autorizados:
+        pasta = (raiz / rel).resolve().parent
+        while pasta != raiz and raiz in pasta.parents:
+            arquivo = next((pasta / n for n in CONFIGS_JEST if (pasta / n).is_file()), None)
+            if arquivo:
+                achados.append(arquivo.relative_to(raiz).as_posix())
+                break
+            pasta = pasta.parent
+    return list(dict.fromkeys(achados))
+
+
 def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp: Path, cobertura: bool):
-    _, projeto = _tsconfig_e_projeto(raiz, pilha, autorizados, config)
-    saida_json = tmp / "jest.json"
-    opcoes = ["--json", f"--outputFile={saida_json}", "--ci"]
-    if cobertura:
-        opcoes += ["--coverage", "--coverageReporters=cobertura", f"--coverageDirectory={tmp / 'cobertura'}"]
-    comando = ["npx", "nx", "test", projeto, "--skip-nx-cache", *opcoes] if pilha == "nx" else ["npx", "jest", *opcoes]
-    codigo, saida = rodar(comando, raiz)
-    if not saida_json.exists():
-        return [{"titulo": "o runner não gerou o relatório JSON — cauda do console:\n" + cauda(saida)}], 0, None
-    falhas, total = falhas_jest(saida_json, raiz)
-    if not falhas and codigo != 0:
-        falhas = [{"titulo": "o runner saiu com erro sem teste reprovado — cauda:\n" + cauda(saida)}]
-    xmls = (sorted(tmp.rglob("cobertura-coverage.xml")) + sorted(tmp.rglob("coverage.cobertura.xml"))
-            if cobertura and not falhas else None)
-    return falhas, total, xmls
+    # Nx: o Jest direto com o jest.config do projeto, não `nx test`. O executor @nx/jest:jest junta
+    # --coverageDirectory com a raiz do workspace (no Linux grava dentro do repo; no Windows vira
+    # "C:\\Repo\\C:\\Users\\...") e o relatório nunca chegava à pasta temporária. O jest.config é o mesmo
+    # que o executor, o plugin inferido e o jest-preset-angular usam.
+    configs = configs_jest(raiz, autorizados, config) if pilha == "nx" else [None]
+    if not configs:
+        raise Ambiente("nenhum jest.config acima dos arquivos autorizados; fixe 'jest_config' em .harness/validacao.json")
+    falhas, total, xmls = [], 0, []
+    for indice, jest_config in enumerate(configs):
+        pasta = tmp / f"jest-{indice}"
+        saida_json = pasta / "jest.json"
+        opcoes = ["--json", f"--outputFile={saida_json}", "--ci"]
+        if jest_config:
+            opcoes += ["--config", jest_config]
+        if cobertura:
+            # coverageThreshold do projeto faria o Jest sair com erro sem teste reprovado; a meta é do validador
+            opcoes += ["--coverage", "--coverageReporters=cobertura", f"--coverageDirectory={pasta / 'cobertura'}",
+                       "--coverageThreshold={}"]
+        codigo, saida = rodar(["npx", "jest", *opcoes], raiz)
+        if not saida_json.exists():
+            return [{"titulo": "o runner não gerou o relatório JSON — cauda do console:\n" + cauda(saida)}], total, None
+        achadas, executados = falhas_jest(saida_json, raiz)
+        if not achadas and codigo != 0:
+            achadas = [{"titulo": "o runner saiu com erro sem teste reprovado — cauda:\n" + cauda(saida)}]
+        falhas += achadas
+        total += executados
+        xmls += sorted(pasta.rglob("cobertura-coverage.xml")) + sorted(pasta.rglob("coverage.cobertura.xml"))
+    return falhas, total, (xmls if cobertura and not falhas else None)
 
 
 # ---------------------------------------------------------------- testes direcionados (antes da bateria completa)

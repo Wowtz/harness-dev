@@ -668,6 +668,15 @@ def executar_simulado() -> None:
         codigo, saida = validar(f"## Arquivos autorizados\n- `{(raiz / h).as_posix()}`\n")
         checar("caminho absoluto é relativizado (tocado, não novo)", codigo == 3 and "reforma: 1 arquivo(s)" in saida,
                saida[-500:])
+        # Nx: o Jest roda com o jest.config do projeto de cada arquivo (o mais próximo acima dele)
+        (raiz / "libs/cadastros/src/lib").mkdir(parents=True)
+        (raiz / "libs/cadastros/jest.config.ts").write_text("export default {};\n", encoding="utf-8")
+        (raiz / "jest.config.ts").write_text("export default {};\n", encoding="utf-8")
+        checar("nx: acha o jest.config do projeto, não o da raiz",
+               v.configs_jest(raiz, ["libs/cadastros/src/lib/a.service.ts", "libs/cadastros/src/lib/a.service.spec.ts"], {})
+               == ["libs/cadastros/jest.config.ts"])
+        checar("nx: jest_config em validacao.json manda",
+               v.configs_jest(raiz, ["libs/cadastros/src/lib/a.ts"], {"jest_config": "x/jest.config.js"}) == ["x/jest.config.js"])
         # Ambiente quebrado (aqui: nenhuma .sln na raiz) sai com 5 sem gastar rodada do teto.
         v.checar_ambiente = checar_ambiente_real
         codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")

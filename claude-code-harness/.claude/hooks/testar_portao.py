@@ -167,6 +167,20 @@ def testar_sessao(raiz: Path) -> int:
     fora = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz)
     checar("detecta escrita fora da lista", fora.returncode == 2 and "Outro.cs" in fora.stderr)
     checar("nomeia o trabalho aprovado", "ajuste-taxa" in fora.stderr)
+
+    print("\n=== fotografia da sessão x compactação")
+    rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "s1"}, raiz)
+    (raiz / "src" / "Compacta.cs").write_text("// alterado antes de compactar\n", encoding="utf-8")
+    compactada = rodar_hook("estado_sessao.py", {"source": "compact", "session_id": "s1"}, raiz)
+    checar("reinjeta o preflight depois de compactar", "reinjetado depois da compactação" in compactada.stdout)
+    depois = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz)
+    checar("compactação não absorve o que a sessão já alterou", depois.returncode == 2 and "Compacta.cs" in depois.stderr)
+    rodar_hook("estado_sessao.py", {"source": "resume", "session_id": "s1"}, raiz)
+    checar("retomada da mesma sessão também mantém a fotografia",
+           "Compacta.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz).stderr)
+    rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "s2"}, raiz)
+    checar("sessão nova refaz a fotografia",
+           "Compacta.cs" not in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz).stderr)
     return falhas
 
 

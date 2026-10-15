@@ -676,12 +676,117 @@ def executar_simulado() -> None:
         shutil.rmtree(raiz, ignore_errors=True)
 
 
+TRX_FALHA = ('<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results>'
+             '<UnitTestResult testName="Loja.Tests.Pedidos.AbrirPedidoHandlerTests.Abre" outcome="Failed"><Output>'
+             '<ErrorInfo><Message>Assert.Equal() Failure: esperado 2, recebido 1</Message><StackTrace>'
+             'at Loja.Tests.Pedidos.AbrirPedidoHandlerTests.Abre() in {arquivo}:line 6</StackTrace></ErrorInfo></Output>'
+             '</UnitTestResult><UnitTestResult testName="Loja.Tests.Pedidos.AbrirPedidoHandlerTests.Fecha" '
+             'outcome="Passed"/></Results></TestRun>')
+
+
+def direcionados() -> None:
+    print("\n=== testes direcionados antes da bateria completa")
+    import argparse
+    import io
+    from contextlib import redirect_stdout
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-direcionado-"))
+    try:
+        teste = "tests/Loja.Tests/Pedidos/AbrirPedidoHandlerTests.cs"
+        (raiz / teste).parent.mkdir(parents=True)
+        (raiz / "tests/Loja.Tests/Loja.Tests.csproj").write_text("<Project />", encoding="utf-8")
+        (raiz / teste).write_text("namespace Loja.Tests.Pedidos;\npublic class AbrirPedidoHandlerTests\n{\n"
+                                  "    [Xunit.Fact] public void Abre() { }\n    public class Interna { }\n}\n",
+                                  encoding="utf-8")
+        alvos = v.alvos_dotnet(raiz, [teste])
+        projeto = (raiz / "tests/Loja.Tests/Loja.Tests.csproj").resolve()
+        checar("alvo: projeto de teste mais próximo e classe qualificada",
+               alvos == {projeto: ["Loja.Tests.Pedidos.AbrirPedidoHandlerTests"]}, str(alvos))
+        (raiz / "solto").mkdir()
+        (raiz / "solto/XTests.cs").write_text("namespace S { public class XTests { } }\n", encoding="utf-8")
+        checar("alvo: teste sem .csproj acima não vira alvo", v.alvos_dotnet(raiz, ["solto/XTests.cs"]) == {})
+        checar("alvo: arquivo de teste inexistente é ignorado", v.alvos_dotnet(raiz, ["tests/Loja.Tests/Nao.cs"]) == {})
+        bloco = "namespace A.B\n{\n    public class C1Tests { }\n}\n"
+        checar("alvo: namespace em bloco também qualifica a classe",
+               v._estrutura().medir(bloco, "cs")["tipos"][0]["namespace"] == "A.B")
+
+        comandos = []
+
+        def rodar_falso(comando, cwd):
+            comandos.append(comando)
+            if "--results-directory" in comando:
+                pasta = Path(comando[comando.index("--results-directory") + 1])
+                pasta.mkdir(parents=True, exist_ok=True)
+                (pasta / "direcionado.trx").write_text(TRX_FALHA.format(arquivo=raiz / teste), encoding="utf-8")
+                return 1, "falhou"
+            saida_json = next(c.split("=", 1)[1] for c in comando if c.startswith("--outputFile="))
+            Path(saida_json).write_text(json.dumps({"numTotalTests": 2, "testResults": []}), encoding="utf-8")
+            return 0, "ok"
+
+        v.rodar = rodar_falso
+        tmp = raiz / "tmp"
+        falhas_d, total_d, descricao = v.testes_direcionados(raiz, "dotnet", [teste], {}, tmp)
+        comando = comandos[-1]
+        checar("direcionado: dotnet test no projeto, sem cobertura, filtrado pela classe",
+               comando[:3] == ["dotnet", "test", str(projeto)] and "--collect" not in comando
+               and comando[comando.index("--filter") + 1] == "FullyQualifiedName~Loja.Tests.Pedidos.AbrirPedidoHandlerTests",
+               str(comando))
+        checar("direcionado: lê o .trx e aponta o teste reprovado",
+               total_d == 2 and len(falhas_d) == 1 and "AbrirPedidoHandlerTests.Abre" in falhas_d[0]["titulo"]
+               and falhas_d[0].get("linha") == 6, str(falhas_d))
+        checar("direcionado: descreve o alcance", descricao == "1 projeto(s), 1 classe(s)", descricao)
+        checar("direcionado: desligável em validacao.json",
+               v.testes_direcionados(raiz, "dotnet", [teste], {"testes_direcionados": False}, tmp) is None)
+        checar("direcionado: Nx fica com a bateria completa", v.testes_direcionados(raiz, "nx", [teste], {}, tmp) is None)
+        checar("direcionado: sem teste na lista, nada a direcionar", v.testes_direcionados(raiz, "dotnet", [], {}, tmp) is None)
+        spec_ts = "src/app/pedido.service.spec.ts"
+        (raiz / spec_ts).parent.mkdir(parents=True)
+        (raiz / spec_ts).write_text("it('x', () => {});\n", encoding="utf-8")
+        _, total_js, _ = v.testes_direcionados(raiz, "jest", [spec_ts, teste], {}, tmp)
+        checar("direcionado: jest recebe só os specs da lista",
+               comandos[-1][:2] == ["npx", "jest"] and comandos[-1][-1] == spec_ts and teste not in comandos[-1]
+               and total_js == 2, str(comandos[-1]))
+
+        # no fluxo: direcionado vermelho para antes da bateria completa; verde segue para ela
+        v.detectar_pilha = lambda *a, **k: "dotnet"
+        v.build_dotnet = lambda *a, **k: []
+        completa = []
+        v.testes_dotnet = lambda *a, **k: (completa.append(1), ([], 7, None))[1]
+        (raiz / ".harness" / "trabalhos").mkdir(parents=True)
+        (raiz / ".harness/trabalhos/t.md").write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{teste}`\n",
+                                                     encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=raiz, check=True, **UTF8)
+
+        def validar() -> tuple[int, str]:
+            (raiz / ".harness/trabalhos/t.rodadas.json").unlink(missing_ok=True)
+            args = argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None,
+                                      sem_cobertura=True, fechamento=False)
+            saida = io.StringIO()
+            with redirect_stdout(saida):
+                codigo = v.executar(args)
+            return codigo, saida.getvalue()
+
+        codigo, saida = validar()
+        checar("fluxo: teste da lista vermelho sai 2 sem rodar a solução inteira",
+               codigo == 2 and not completa and "primeiro os testes da lista passam" in saida, saida[-400:])
+        v.testes_direcionados = lambda *a, **k: ([], 3, "1 projeto(s), 1 classe(s)")
+        codigo, saida = validar()
+        checar("fluxo: teste da lista verde segue para a bateria completa",
+               codigo == 0 and completa and "testes direcionados (1 projeto(s), 1 classe(s)): 3, todos passando" in saida
+               and "7 teste(s), todos passando" in saida, saida[-400:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 if __name__ == "__main__":
     leitores()
     etapa_com_git()
     lista_autorizada()
     codigo_executavel()
     executar_simulado()
+    direcionados()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

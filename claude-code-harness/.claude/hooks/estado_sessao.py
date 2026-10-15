@@ -32,6 +32,22 @@ class GitIndisponivel(Exception):
     pass
 
 
+def fotografia_vale(h: Path, origem: str, sessao: str | None) -> bool:
+    """Compactação e retomada continuam a MESMA sessão: a fotografia dela continua valendo.
+
+    O SessionStart roda também depois de compactar (`source: "compact"`) e ao retomar
+    (`"resume"`). Regravar a fotografia ali absorvia no "já estava sujo" tudo o que a sessão
+    tinha alterado antes, e a detecção pós-escrita deixava de ver justamente isso. Fotografia
+    de outra sessão (ou sem sessão gravada) não vale: refaz.
+    """
+    if origem not in ("compact", "resume") or not sessao:
+        return False
+    try:
+        return json.loads((h / ".sessao-baseline.json").read_text(encoding="utf-8")).get("sessao") == sessao
+    except (OSError, ValueError):
+        return False
+
+
 def git(raiz: Path, *args: str) -> str:
     """Saida do git, ou `GitIndisponivel` — nunca vazio disfarcado de sucesso.
 
@@ -82,8 +98,10 @@ def main() -> int:
     h = raiz / ".harness"
     if not (h / "catalogo.json").exists():
         return 0
+    origem, sessao = entrada.get("source") or "startup", entrada.get("session_id")
 
-    linhas = ["## preflight do harness (injetado pelo hook, não é afirmação do modelo)"]
+    linhas = ["## preflight do harness (injetado pelo hook, não é afirmação do modelo)"
+              + (" — reinjetado depois da compactação" if origem == "compact" else "")]
     try:
         catalogo = json.loads((h / "catalogo.json").read_text(encoding="utf-8-sig"))
         geracao = catalogo.get("geracao") or {}
@@ -130,9 +148,10 @@ def main() -> int:
         linhas.append("- par topológico velho: não afirme relação entre repositórios até refederar")
 
     try:
-        (h / ".sessao-baseline.json").write_text(
-            json.dumps({"sujos": sujos(raiz)}, ensure_ascii=False), encoding="utf-8"
-        )
+        if not fotografia_vale(h, origem, sessao):
+            (h / ".sessao-baseline.json").write_text(
+                json.dumps({"sessao": sessao, "sujos": sujos(raiz)}, ensure_ascii=False), encoding="utf-8"
+            )
     except (GitIndisponivel, Exception):
         # Sem fotografia a deteccao pos-escrita nao roda, e ela e a metade
         # "detecta o que o portao nao previne". Dizer isso e obrigatorio.

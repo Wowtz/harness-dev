@@ -308,6 +308,9 @@ def medir(texto: str, linguagem: str) -> dict:
             return
         for filho in no.children:
             visitar(filho, tipo, profundidade_tipo, namespace)
+            # `namespace X;` (file-scoped) vale para os IRMÃOS seguintes, não para filhos do nó
+            if filho.type == "file_scoped_namespace_declaration":
+                namespace = _texto(filho.child_by_field_name("name"), src)
 
     visitar(raiz, None, 0, "")
     return medida

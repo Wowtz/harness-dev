@@ -29,7 +29,14 @@ Jest e Nx/Jest. Comandos podem ser fixados em `.harness/validacao.json` (dono hu
    "meta_cobertura": 90, "teto_rodadas": 3}
 
 Cascata: build → estrutura (Clean Architecture, SOLID, Clean Code, YAGNI e DRY medidos pelo
-estrutura_codigo.py) → testes → cobertura.
+estrutura_codigo.py) → testes direcionados → bateria completa → cobertura.
+
+Testes direcionados: antes da bateria completa, roda só os testes dos arquivos de teste da lista
+autorizada (.NET: o projeto de teste de cada um, filtrado pelas classes do arquivo; Jest: os
+caminhos). Falhou ali, a rodada para em segundos, sem pagar a solução inteira com cobertura —
+é o caso de toda rodada de correção e do teste de regressão do bugfix. Passou, a bateria completa
+roda como sempre: é ela que acha dependente quebrado e mede a cobertura. Nx não tem direcionado
+(o executor aceita um arquivo só); `"testes_direcionados": false` em validacao.json desliga.
 
 Estrutura: arquivo novo e arquivo TOCADO (diferente do HEAD) cumprem a régua inteira — tocar é
 reformar. A única saída é decisão humana registrada no trabalho, na seção "Exceções estruturais",
@@ -515,15 +522,16 @@ def build_dotnet(raiz: Path, config: dict) -> list[dict]:
 
 def testes_dotnet(raiz: Path, config: dict, tmp: Path, cobertura: bool):
     """(falhas, total de testes, relatórios de cobertura)."""
+    resultados = tmp / "completo"  # separado do direcionado: o .trx de um não pode contar no outro
     comando = ["dotnet", "test", alvo_dotnet(raiz, config), "--no-build", "-nologo", "-v", "q",
-               "--logger", "trx;LogFileName=resultado.trx", "--results-directory", str(tmp)]
+               "--logger", "trx;LogFileName=resultado.trx", "--results-directory", str(resultados)]
     if cobertura:
         comando += ["--collect", "XPlat Code Coverage"]
     codigo, saida = rodar(comando, raiz)
-    falhas, total = falhas_trx(tmp, raiz)
+    falhas, total = falhas_trx(resultados, raiz)
     if codigo != 0 and not falhas:
         falhas = [{"titulo": "dotnet test falhou sem teste reprovado reconhecível — cauda do console:\n" + cauda(saida)}]
-    return falhas, total, (sorted(tmp.rglob("coverage.cobertura.xml")) if cobertura and not falhas else None)
+    return falhas, total, (sorted(resultados.rglob("coverage.cobertura.xml")) if cobertura and not falhas else None)
 
 
 def _tsconfig_e_projeto(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> tuple[str | None, str | None]:
@@ -565,6 +573,89 @@ def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp:
     xmls = (sorted(tmp.rglob("cobertura-coverage.xml")) + sorted(tmp.rglob("coverage.cobertura.xml"))
             if cobertura and not falhas else None)
     return falhas, total, xmls
+
+
+# ---------------------------------------------------------------- testes direcionados (antes da bateria completa)
+def projeto_de_teste(raiz: Path, rel: str) -> Path | None:
+    """O .csproj mais próximo acima do arquivo de teste, sem sair da raiz."""
+    raiz = raiz.resolve()
+    pasta = (raiz / rel).resolve().parent
+    while pasta == raiz or raiz in pasta.parents:
+        projetos = sorted(pasta.glob("*.csproj"))
+        if projetos:
+            return projetos[0]
+        pasta = pasta.parent
+    return None
+
+
+def classes_de_teste(raiz: Path, rel: str) -> list[str]:
+    """Nome qualificado (namespace.Classe) de cada classe de topo do arquivo de teste."""
+    medida = _estrutura().medir((raiz / rel).read_text(encoding="utf-8-sig", errors="replace"), "cs")
+    return [f"{t['namespace']}.{t['nome']}" if t["namespace"] else t["nome"]
+            for t in medida["tipos"] if t["topo"] and t["kind"] in ("class_declaration", "record_declaration")]
+
+
+def alvos_dotnet(raiz: Path, testes: list[str]) -> dict[Path, list[str]]:
+    """{projeto de teste: [classes]} dos arquivos de teste autorizados."""
+    alvos: dict[Path, list[str]] = {}
+    for rel in testes:
+        if not rel.endswith(".cs") or not (raiz / rel).is_file():
+            continue
+        projeto, classes = projeto_de_teste(raiz, rel), classes_de_teste(raiz, rel)
+        if projeto and classes:
+            alvos.setdefault(projeto, [])
+            alvos[projeto] += [c for c in classes if c not in alvos[projeto]]
+    return alvos
+
+
+def direcionados_dotnet(raiz: Path, alvos: dict[Path, list[str]], tmp: Path) -> tuple[list[dict], int]:
+    falhas, total = [], 0
+    for indice, (projeto, classes) in enumerate(alvos.items()):
+        resultados = tmp / "direcionado" / str(indice)
+        # `~` é "contém": pega também classe aninhada (Ns.Classe+Interna) e teoria parametrizada
+        filtro = "|".join(f"FullyQualifiedName~{c}" for c in classes)
+        codigo, saida = rodar(["dotnet", "test", str(projeto), "--no-build", "-nologo", "-v", "q", "--filter", filtro,
+                               "--logger", "trx;LogFileName=direcionado.trx", "--results-directory", str(resultados)], raiz)
+        achadas, executados = falhas_trx(resultados, raiz)
+        if codigo != 0 and not achadas:
+            achadas = [{"titulo": f"dotnet test de {projeto.name} falhou sem teste reprovado reconhecível — cauda:\n"
+                                  + cauda(saida)}]
+        falhas, total = falhas + achadas, total + executados
+    return falhas, total
+
+
+def direcionados_jest(raiz: Path, testes: list[str], tmp: Path) -> tuple[list[dict], int]:
+    pasta = tmp / "direcionado"
+    pasta.mkdir(parents=True, exist_ok=True)
+    saida_json = pasta / "jest.json"
+    codigo, saida = rodar(["npx", "jest", "--json", f"--outputFile={saida_json}", "--ci", *testes], raiz)
+    if not saida_json.exists():
+        return [{"titulo": "o jest não gerou o relatório JSON — cauda do console:\n" + cauda(saida)}], 0
+    falhas, total = falhas_jest(saida_json, raiz)
+    if not falhas and codigo != 0:
+        falhas = [{"titulo": "o jest saiu com erro sem teste reprovado — cauda:\n" + cauda(saida)}]
+    return falhas, total
+
+
+def testes_direcionados(raiz: Path, pilha: str, testes: list[str], config: dict,
+                        tmp: Path) -> tuple[list[dict], int, str] | None:
+    """(falhas, executados, descrição) só dos testes da lista; None quando não há o que direcionar."""
+    if config.get("testes_direcionados") is False or not testes:
+        return None
+    if pilha == "dotnet":
+        alvos = alvos_dotnet(raiz, testes)
+        if not alvos:
+            return None
+        falhas, total = direcionados_dotnet(raiz, alvos, tmp)
+        classes = sum(len(c) for c in alvos.values())
+        return falhas, total, f"{len(alvos)} projeto(s), {classes} classe(s)"
+    if pilha == "jest":
+        specs = [t for t in testes if Path(t).suffix.lower() in (".ts", ".tsx", ".js", ".jsx")]
+        if not specs:
+            return None
+        falhas, total = direcionados_jest(raiz, specs, tmp)
+        return falhas, total, f"{len(specs)} arquivo(s)"
+    return None
 
 
 # ---------------------------------------------------------------- estrutura (Clean Architecture, SOLID, YAGNI, DRY)
@@ -719,6 +810,7 @@ def executar(args) -> int:
     pilha = detectar_pilha(raiz, autorizados, config)
     # o mesmo arquivo citado de duas formas é medido uma vez só
     producao = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and medido(i["caminho"])))
+    testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))
     tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
     try:
         # 1. build
@@ -744,7 +836,18 @@ def executar(args) -> int:
             return SAIDA_ESTRUTURA
         if not any(n.startswith("estrutura:") for n in notas):
             L.append("estrutura ok")
-        # 3. testes
+        # 3. testes: primeiro só os da lista (segundos); passou, a bateria completa (dependentes e cobertura)
+        direcionado = testes_direcionados(raiz, pilha, testes, config, tmp)
+        if direcionado is not None:
+            falhas_d, total_d, descricao = direcionado
+            if falhas_d:
+                L.append(f"testes direcionados ({descricao}): {total_d} executado(s)")
+                L += relatorio_erros("testes falhando", falhas_d, raiz)
+                L.append("\nA bateria completa e a cobertura não rodaram: primeiro os testes da lista passam.")
+                print("\n".join(L))
+                return SAIDA_TESTE
+            L.append(f"testes direcionados ({descricao}): {total_d}, todos passando"
+                     + (" — nenhum teste casou o filtro; confira as classes" if not total_d else ""))
         if pilha == "dotnet":
             falhas, total, xmls = testes_dotnet(raiz, config, tmp, cobertura)
         else:

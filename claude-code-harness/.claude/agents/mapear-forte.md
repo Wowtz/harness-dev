@@ -2,6 +2,9 @@
 name: mapear-forte
 description: "Analisa com Sonnet âncoras semânticas de alto risco, impacto ou ambiguidade e escala ao Opus somente complexidade irredutível."
 model: sonnet
+# Sem isto o subagente herda o esforço da sessão. Ponto de partida por tier;
+# baixar ou subir é decisão medida com /avaliar-mapeamento contra o gabarito, não palpite.
+effort: high
 maxTurns: 200
 tools: Read, Glob, Write, Edit, mcp__harness__harness_repos, mcp__harness__harness_usar, mcp__harness__harness_preflight, mcp__harness__harness_buscar, mcp__harness__harness_no, mcp__harness__harness_fluxo, mcp__harness__harness_impacto, mcp__harness__harness_impacto_federado, mcp__harness__harness_receita, mcp__harness__harness_arquitetura, mcp__harness__harness_saude, mcp__harness__harness_pendentes, mcp__harness__harness_transversais, mcp__harness__harness_topologia, mcp__harness__harness_regras, mcp__harness__harness_trabalhos, mcp__harness__harness_vocabulario, mcp__harness__harness_validar_envelope, mcp__harness__harness_gravar_eventos
 ---

@@ -245,6 +245,42 @@ def executar(raiz: Path) -> int:
     checar("não escreveu no envelope", envelope.read_bytes() == bytes_envelope)
     checar("não escreveu no overlay", len(overlay.read_text(encoding="utf-8").splitlines()) == linhas_overlay)
 
+    print("\n=== hook SubagentStop: o analista não devolve envelope com erro")
+    hook = Path(__file__).resolve().parent / ".claude" / "hooks" / "validar_envelope_analista.py"
+    env_hook = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+    env_hook["PYTHONIOENCODING"] = "utf-8"
+    agente = f"teste-{raiz.name}"
+
+    pasta_transcripts = Path(tempfile.mkdtemp(prefix="harness-transcripts-"))  # fora do repo: não o suja
+
+    def transcript(nome: str, usos: list) -> Path:
+        caminho = pasta_transcripts / f"{nome}.jsonl"
+        linhas_t = [json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": f"t{i}", "name": n, "input": entrada}]}}) for i, (n, entrada) in enumerate(usos)]
+        caminho.write_text("\n".join(linhas_t) + "\n", encoding="utf-8")
+        return caminho
+
+    def parar(caminho_transcript: Path, agente_id: str):
+        entrada = {"hook_event_name": "SubagentStop", "cwd": str(raiz), "agent_id": agente_id,
+                   "agent_type": "mapear-forte", "agent_transcript_path": str(caminho_transcript),
+                   "stop_hook_active": False}
+        return subprocess.run([sys.executable, str(hook)], input=json.dumps(entrada), cwd=raiz, env=env_hook, **UTF8)
+
+    gravou = transcript("analista", [("mcp__harness__harness_gravar_eventos",
+                                      {"envelope": str(envelope.relative_to(raiz)), "agente": "mapear-forte",
+                                       "modelo": "claude-sonnet-5", "eventos": []})])
+    r = parar(gravou, agente)
+    checar("hook segura o analista com envelope errado (2)", r.returncode == 2, r.stdout[-300:] + r.stderr[-300:])
+    checar("hook devolve os 4 erros ao próprio analista", "erros (4)" in r.stderr and envelope.name in r.stderr,
+           r.stderr[:400])
+    checar("segunda tentativa ainda segura", parar(gravou, agente).returncode == 2)
+    checar("terceira libera: nunca prende em laço", parar(gravou, agente).returncode == 0)
+    pelo_write = transcript("analista-write", [("Write", {"file_path": str(envelope), "content": "..."})])
+    checar("envelope gravado por Write também é validado", parar(pelo_write, agente + "-w").returncode == 2)
+    sem_envelope = transcript("analista-sem", [("mcp__harness__harness_no", {"simbolo": "X"})])
+    checar("analista que não gravou envelope sai livre", parar(sem_envelope, agente + "-s").returncode == 0)
+    checar("hook não escreveu no envelope", envelope.read_bytes() == bytes_envelope)
+
     print("\n=== com envelope pendente, planner e extrator recusam")
     r = py("planejar_mapeamento.py")
     checar("planner recusa (2)", r.returncode == 2 and envelope.name in r.stderr, r.stderr[-300:])

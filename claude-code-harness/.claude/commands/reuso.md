@@ -90,7 +90,7 @@ O `validar_entrega.py` mede isso no `/implementar` (saída `6`): arquivo tocado 
 - **Exceções estruturais** (`## Exceções estruturais`): só com decisão humana respondida — `` `arquivo` — reforma-adiada|dry-coincidente — motivo — decisão: quem data``. Vazia é o normal.
 - **Não está no mapa**: termo e investigação; bloqueio impede finalização.
 - **Impacto**: por símbolo, contrato/rota/tópico, dependentes de primeiro nível e limites fora do grafo/federação.
-- **Arquivos autorizados**: lista fechada, já dividida por responsabilidade e incluindo tudo o que a reforma cria ou altera (seção Desenho).
+- **Arquivos autorizados**: lista fechada, já dividida por responsabilidade e incluindo tudo o que a reforma cria, altera ou remove (seção Desenho). **Um caminho completo por linha, relativo à raiz, entre crases** — sem abreviação (só o nome, `…/`, `{A,B}`, "mesma pasta"): o portão e o validador leem esta lista, e entrada abreviada ou ambígua faz o validador acusar ou parar.
 - **Validação**: comando e asserção que comprovam cada critério.
 - **Fotografia técnica**:
   - objeto de geração completo `{id, origem, head, dirty, catalogo_hash}` do catálogo/plano/deriva e estado observado de HEAD/dirty;

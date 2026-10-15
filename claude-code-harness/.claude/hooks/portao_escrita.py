@@ -263,7 +263,10 @@ def julgar_escrita(alvo: Path, raiz: Path) -> None:
         if nome in DO_INSTALADOR or nome.endswith(".py"):
             raise Bloqueio(
                 f"{dentro} vem do instalador e e sobrescrito na proxima publicacao. "
-                "Edite o original em harness-core/ e reinstale."
+                "Defeito do harness nao se conserta de dentro deste repositorio: nao procure o "
+                "harness-core nem grave correcao fora daqui. Registre no trabalho a saida e a "
+                "evidencia como `decisao: aberta` e pare; o conserto e no repositorio do harness, "
+                "seguido de reinstalacao."
             )
         if any(padrao.search(dentro) for padrao in PADROES_LIVRES):
             return
@@ -278,7 +281,10 @@ def julgar_escrita(alvo: Path, raiz: Path) -> None:
             alvo.resolve().relative_to(raiz.resolve())
             onde = str(alvo)
         except (ValueError, OSError):
-            onde = f"{alvo} (fora do repositorio)"
+            # Inclusive pasta temporaria: script gravado fora do repo e executado depois
+            # alteraria o repo sem passar por este portao.
+            onde = (f"{alvo} (fora do repositorio: o portao nao libera escrita fora dele, "
+                    "nem em pasta temporaria)")
         raise Bloqueio(
             f"escrita em {onde} sem trabalho aprovado que autorize este arquivo. "
             f"Raiz do repositorio: {raiz}. "

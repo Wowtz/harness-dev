@@ -38,6 +38,14 @@ uma linha por arquivo com a palavra `decisão` (quem e quando):
   - `src/X/Outro.cs` — dry-coincidente — <motivo> — decisão: <quem> <data>
 `reforma-adiada` volta o arquivo ao regime "não piora"; `dry-coincidente` dispensa o DRY dele.
 
+Lista de arquivos autorizados: cada entrada é resolvida uma vez, e estrutura e cobertura usam o
+resultado. Caminho exato no disco vale; entrada abreviada (só o nome, `…/X.cs`, parte final do
+caminho) vale quando casa com UM arquivo do repositório, e o relatório pede o caminho completo;
+removida (no HEAD, fora do disco) e ainda inexistente (unidade seguinte) não têm o que medir.
+Entrada ambígua para tudo (saída 5). `--fechamento` exige que toda entrada exista ou tenha sido
+removida. Arquivo sem código executável (interface, enum, contrato) e sem dado de cobertura não
+conta como falta de teste.
+
 Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
 6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta).
@@ -96,6 +104,75 @@ def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
         if valor not in vistos:
             vistos.append(valor)
     return vistos
+
+
+RE_ABREVIACAO = re.compile(r"^(?:\.\.\.|…)/*")
+
+
+def _git_lista(raiz: Path, *args: str) -> set[str]:
+    r = subprocess.run(["git", *args, "-z"], cwd=raiz, capture_output=True)
+    if r.returncode != 0:
+        return set()
+    return {c.decode("utf-8", errors="replace") for c in r.stdout.split(b"\0") if c}
+
+
+def classificar_autorizados(raiz: Path, entradas: list[str]) -> list[dict]:
+    """Resolve cada entrada da lista UMA vez: {entrada, caminho, estado, abreviada, candidatos}.
+
+    estado: `presente` (no disco), `removido` (no HEAD, fora do disco), `ausente` (ainda não
+    existe) ou `ambigua` (a abreviação casa com mais de um arquivo). O portão autoriza pelo nome,
+    então entrada abreviada é aceita aqui quando aponta para um arquivo só.
+    """
+    no_head = _git_lista(raiz, "ls-tree", "-r", "--name-only", "HEAD")
+    conhecidos = no_head | _git_lista(raiz, "ls-files", "--cached", "--others", "--exclude-standard")
+    itens = []
+    for entrada in entradas:
+        limpa = RE_ABREVIACAO.sub("", entrada.replace("\\", "/")).removeprefix("./")
+        candidatos = [limpa] if (raiz / limpa).is_file() or limpa in no_head else (
+            sorted(c for c in conhecidos if c.endswith("/" + limpa))
+            or sorted(c for c in conhecidos if c.lower().endswith("/" + limpa.lower())))
+        caminho = candidatos[0] if len(candidatos) == 1 else None
+        if len(candidatos) > 1:
+            estado = "ambigua"
+        elif caminho and (raiz / caminho).is_file():
+            estado = "presente"
+        elif caminho and caminho in no_head:
+            estado = "removido"
+        else:
+            estado = "ausente"
+        itens.append({"entrada": entrada, "caminho": caminho or limpa, "estado": estado,
+                      "abreviada": bool(caminho) and caminho != entrada.replace("\\", "/"),
+                      "candidatos": candidatos})
+    return itens
+
+
+def notas_da_lista(itens: list[dict]) -> list[str]:
+    """O que a resolução decidiu, para o agente ver e corrigir a forma da lista."""
+    notas = []
+    abreviadas = [i for i in itens if i["abreviada"] and i["estado"] != "ambigua"]
+    if abreviadas:
+        notas.append(f"lista: {len(abreviadas)} entrada(s) abreviada(s) resolvida(s) — escreva o caminho completo "
+                     "no trabalho: " + "; ".join(f"{i['entrada']} → {i['caminho']}" for i in abreviadas[:10])
+                     + (" …" if len(abreviadas) > 10 else ""))
+    for estado, rotulo in (("removido", "removido(s) — nada a medir"),
+                           ("ausente", "ainda não existe(m) — medido(s) quando criado(s)")):
+        grupo = [i["caminho"] for i in itens if i["estado"] == estado]
+        if grupo:
+            notas.append(f"lista: {len(grupo)} {rotulo}: " + ", ".join(grupo[:10]) + (" …" if len(grupo) > 10 else ""))
+    return notas
+
+
+def erro_da_lista(itens: list[dict], fechamento: bool) -> str | None:
+    """Entrada ambígua sempre impede; no fechamento, entrada que não existe também."""
+    ambiguas = [i for i in itens if i["estado"] == "ambigua"]
+    if ambiguas:
+        return ("a lista de arquivos autorizados tem entrada ambígua — escreva o caminho completo, relativo à raiz: "
+                + "; ".join(f"{i['entrada']} casa com {', '.join(i['candidatos'][:4])}" for i in ambiguas))
+    ausentes = [i["entrada"] for i in itens if i["estado"] == "ausente"]
+    if fechamento and ausentes:
+        return ("fechamento com arquivo autorizado que não existe nem foi removido: " + ", ".join(ausentes)
+                + " — crie, corrija o caminho ou retire da lista por /reuso --continuar")
+    return None
 
 
 def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[str]], list[str]]:
@@ -434,7 +511,15 @@ def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp:
     return falhas, total, xmls
 
 
-# ---------------------------------------------------------------- estrutura (SRP / clean code medido)
+# ---------------------------------------------------------------- estrutura (Clean Architecture, SOLID, YAGNI, DRY)
+def _estrutura():
+    try:
+        import estrutura_codigo
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import estrutura_codigo
+    return estrutura_codigo
+
 def versao_no_head(raiz: Path, rel: str) -> str | None:
     """Conteúdo do arquivo no HEAD, sem BOM; None = arquivo novo."""
     r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=raiz, capture_output=True,
@@ -459,11 +544,7 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     """Violações de estrutura nos arquivos de produção autorizados, e as notas do que foi avaliado como."""
     if config.get("estrutura") is False:
         return [], ["estrutura: desligada em validacao.json"]
-    try:
-        import estrutura_codigo
-    except ImportError:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import estrutura_codigo
+    estrutura_codigo = _estrutura()
     if subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=raiz, capture_output=True).returncode != 0:
         return [], ["estrutura: não avaliada (sem git não dá para separar arquivo novo, tocado e intocado)"]
     limites = config.get("estrutura") if isinstance(config.get("estrutura"), dict) else {}
@@ -515,6 +596,40 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     return violacoes, notas
 
 
+# ---------------------------------------------------------------- cobertura
+def sem_codigo_executavel(alvo: Path, rel: str) -> bool:
+    """Interface, enum ou contrato sem corpo: a ferramenta de cobertura não tem o que instrumentar."""
+    try:
+        estrutura_codigo = _estrutura()
+        linguagem = estrutura_codigo.linguagem_de(rel)
+        return bool(linguagem) and not estrutura_codigo.tem_codigo_executavel(
+            alvo.read_text(encoding="utf-8-sig", errors="replace"), linguagem)
+    except Exception:  # sem parser, a dúvida conta como falta de teste, como antes
+        return False
+
+
+def relatorio_cobertura(producao: list[str], mapa: dict, raiz: Path, meta: float) -> tuple[list[str], list[str]]:
+    """(linhas do relatório, arquivos abaixo da meta) dos arquivos de produção presentes."""
+    L, abaixo = [f"\n## cobertura dos arquivos autorizados (meta {meta:.0f}% de linhas)"], []
+    for arquivo in producao:
+        alvo = resolver(arquivo, raiz)
+        dados = mapa.get(alvo) or next((v for k, v in mapa.items() if k.as_posix().endswith(arquivo.replace("\\", "/"))), None)
+        if not dados:
+            if sem_codigo_executavel(alvo, arquivo):
+                L.append(f"- {arquivo}: sem código executável (interface, enum ou contrato) — nada a cobrir")
+                continue
+            L.append(f"- {arquivo}: SEM DADOS — nenhum teste executou este arquivo")
+            abaixo.append(arquivo)
+            continue
+        ramos = f" · ramos {dados['ramos']:.0f}%" if dados["ramos"] is not None else ""
+        ok = dados["linhas"] >= meta
+        L.append(f"- {arquivo}: linhas {dados['linhas']:.0f}%{ramos} · {'ok' if ok else 'ABAIXO'}")
+        if not ok:
+            abaixo.append(arquivo)
+            L.append(f"    linhas sem teste: {faixas(dados['descobertas'])}")
+    return L, abaixo
+
+
 # ---------------------------------------------------------------- principal
 def executar(args) -> int:
     raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
@@ -522,8 +637,14 @@ def executar(args) -> int:
     config = carregar_config(pasta)
     meta = float(args.meta if args.meta is not None else config.get("meta_cobertura", 90))
     teto = int(config.get("teto_rodadas", 3))
-    autorizados = arquivos_autorizados(pasta, args.trabalho) if args.trabalho else []
+    itens = classificar_autorizados(raiz, arquivos_autorizados(pasta, args.trabalho)) if args.trabalho else []
+    erro_lista = erro_da_lista(itens, args.fechamento)
+    if erro_lista:
+        raise Ambiente(erro_lista)
+    autorizados = [i["caminho"] for i in itens]
     excecoes, avisos_excecao = excecoes_estruturais(pasta, args.trabalho)
+    excecoes = {tipo: {i["caminho"] for i in classificar_autorizados(raiz, sorted(caminhos))}
+                for tipo, caminhos in excecoes.items()}
     cobertura = not args.sem_cobertura
 
     L: list[str] = []
@@ -538,9 +659,10 @@ def executar(args) -> int:
     else:
         L.append("# validação (sem trabalho: sem contador de rodadas e sem filtro de arquivos autorizados)")
 
+    L += notas_da_lista(itens)
     pilha = detectar_pilha(raiz, autorizados, config)
-    producao = [a for a in autorizados if not RE_TESTE.search(a.replace("\\", "/"))
-                and Path(a).suffix.lower() in (".cs", ".ts", ".tsx", ".js", ".jsx")]
+    producao = [i["caminho"] for i in itens if i["estado"] == "presente" and not RE_TESTE.search(i["caminho"])
+                and Path(i["caminho"]).suffix.lower() in (".cs", ".ts", ".tsx", ".js", ".jsx")]
     tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
     try:
         # 1. build
@@ -593,21 +715,8 @@ def executar(args) -> int:
                      + (" (rode com --trabalho para filtrar pelo dossiê)" if not args.trabalho else ""))
             print("\n".join(L))
             return SAIDA_OK
-        abaixo = []
-        L.append(f"\n## cobertura dos arquivos autorizados (meta {meta:.0f}% de linhas)")
-        for arquivo in producao:
-            alvo = resolver(arquivo, raiz)
-            dados = mapa.get(alvo) or next((v for k, v in mapa.items() if k.as_posix().endswith(arquivo.replace("\\", "/"))), None)
-            if not dados:
-                L.append(f"- {arquivo}: SEM DADOS — nenhum teste executou este arquivo")
-                abaixo.append(arquivo)
-                continue
-            ramos = f" · ramos {dados['ramos']:.0f}%" if dados["ramos"] is not None else ""
-            ok = dados["linhas"] >= meta
-            L.append(f"- {arquivo}: linhas {dados['linhas']:.0f}%{ramos} · {'ok' if ok else 'ABAIXO'}")
-            if not ok:
-                abaixo.append(arquivo)
-                L.append(f"    linhas sem teste: {faixas(dados['descobertas'])}")
+        linhas_cobertura, abaixo = relatorio_cobertura(producao, mapa, raiz, meta)
+        L += linhas_cobertura
         if abaixo:
             L.append(f"\n{len(abaixo)} arquivo(s) abaixo da meta: escreva os testes que faltam para as linhas listadas, "
                      "todos nesta rodada, nos arquivos de teste autorizados.")
@@ -633,6 +742,8 @@ def main() -> int:
     ap.add_argument("--nova-unidade", action="store_true", help="zera o contador: só no início de uma unidade nova")
     ap.add_argument("--meta", type=float, default=None, help="meta de cobertura de linhas por arquivo (padrão 90)")
     ap.add_argument("--sem-cobertura", action="store_true", help="só build e testes")
+    ap.add_argument("--fechamento", action="store_true",
+                    help="validação final: todo arquivo autorizado precisa existir ou ter sido removido")
     args = ap.parse_args()
     try:
         return executar(args)

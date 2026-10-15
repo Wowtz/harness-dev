@@ -313,6 +313,23 @@ def medir(texto: str, linguagem: str) -> dict:
     return medida
 
 
+# Nós que viram instrução executável: corpo de método, acessor, lambda, função, instrução de nível
+# superior (Program.cs sem classe, main.ts). Inicializador de campo/propriedade fica de fora: é dado.
+CORPOS_EXECUTAVEIS = {"block", "arrow_expression_clause", "statement_block", "arrow_function", "function_expression",
+                      "lambda_expression", "anonymous_method_expression", "global_statement", "expression_statement"}
+
+
+def tem_codigo_executavel(texto: str, linguagem: str) -> bool:
+    """False para arquivo só de declarações (interface, enum, record posicional, tipo TS)."""
+    pilha = [_parser(linguagem).parse(texto.encode("utf-8")).root_node]
+    while pilha:
+        no = pilha.pop()
+        if no.type in CORPOS_EXECUTAVEIS:
+            return True
+        pilha.extend(no.children)
+    return False
+
+
 def papel_de(nome_tipo: str, papeis: list[dict]) -> dict | None:
     return next((p for p in papeis if any(nome_tipo.endswith(s) for s in p["sufixos"])), None)
 

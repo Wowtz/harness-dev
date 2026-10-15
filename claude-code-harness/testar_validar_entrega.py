@@ -490,9 +490,96 @@ def etapa_com_git() -> None:
         shutil.rmtree(raiz, ignore_errors=True)
 
 
+def lista_autorizada() -> None:
+    print("\n=== lista de arquivos autorizados (abreviada, removida, inexistente, sem código executável)")
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-lista-"))
+    try:
+        base = "source/Loja.Svc.Application/Pedidos/"
+        arquivos = {
+            base + "AbrirPedidoHandler.cs": "namespace Loja.Svc.Application.Pedidos;\npublic class AbrirPedidoHandler { public int Handle() => 1; }\n",
+            base + "IPedidoLeitura.cs": "namespace Loja.Svc.Application.Pedidos;\npublic interface IPedidoLeitura { int Obter(int id); }\n",
+            base + "Situacao.cs": "namespace Loja.Svc.Application.Pedidos;\npublic enum Situacao { Aberto, Fechado }\n",
+            base + "PedidoDto.cs": "namespace Loja.Svc.Application.Pedidos;\npublic record PedidoDto(int Id, string Nome);\n",
+            base + "Velho.cs": "namespace Loja.Svc.Application.Pedidos;\npublic class Velho { public int Fazer() { return 1; } }\n",
+            "source/Loja.Svc.Application/Notas/Repetido.cs": "namespace X;\npublic class Repetido { }\n",
+            "source/Loja.Svc.Data/Notas/Repetido.cs": "namespace Y;\npublic class Repetido { }\n",
+        }
+        for rel, codigo in arquivos.items():
+            (raiz / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raiz / rel).write_text(codigo, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        (raiz / base / "Velho.cs").unlink()
+        novo = base + "NovoColaborador.cs"
+        (raiz / novo).write_text("namespace Loja.Svc.Application.Pedidos;\npublic class NovoColaborador { }\n", encoding="utf-8")
+        entradas = [base + "AbrirPedidoHandler.cs", "IPedidoLeitura.cs", "…/Pedidos/Situacao.cs", "Pedidos/PedidoDto.cs",
+                    base + "Velho.cs", "NovoColaborador.cs", base + "Futuro.cs", "pedidos/abrirpedidohandler.cs"]
+        itens = {i["entrada"]: i for i in v.classificar_autorizados(raiz, entradas)}
+        checar("lista: caminho exato é presente e não abreviado",
+               itens[entradas[0]]["estado"] == "presente" and not itens[entradas[0]]["abreviada"], str(itens[entradas[0]]))
+        checar("lista: só o nome resolve para o arquivo único",
+               itens["IPedidoLeitura.cs"]["caminho"] == base + "IPedidoLeitura.cs" and itens["IPedidoLeitura.cs"]["abreviada"])
+        checar("lista: …/ e parte final do caminho resolvem",
+               itens["…/Pedidos/Situacao.cs"]["caminho"] == base + "Situacao.cs"
+               and itens["Pedidos/PedidoDto.cs"]["estado"] == "presente")
+        checar("lista: arquivo do HEAD apagado é removido", itens[base + "Velho.cs"]["estado"] == "removido")
+        checar("lista: arquivo novo ainda não commitado resolve pelo nome",
+               itens["NovoColaborador.cs"]["caminho"] == novo and itens["NovoColaborador.cs"]["estado"] == "presente")
+        checar("lista: arquivo de unidade seguinte é ausente", itens[base + "Futuro.cs"]["estado"] == "ausente")
+        checar("lista: caixa diferente ainda resolve", itens["pedidos/abrirpedidohandler.cs"]["caminho"] == base + "AbrirPedidoHandler.cs")
+        ambigua = v.classificar_autorizados(raiz, ["Repetido.cs"])
+        checar("lista: nome repetido em duas pastas é ambíguo", ambigua[0]["estado"] == "ambigua")
+        erro = v.erro_da_lista(ambigua, False) or ""
+        checar("lista: ambígua para com os candidatos", "Repetido.cs casa com" in erro and "Notas/Repetido.cs" in erro, erro)
+        todos = list(itens.values())
+        checar("lista: ausente não impede no meio do trabalho", v.erro_da_lista(todos, False) is None)
+        checar("lista: ausente impede no fechamento", "Futuro.cs" in (v.erro_da_lista(todos, True) or ""))
+        notas = " | ".join(v.notas_da_lista(todos))
+        checar("lista: relatório pede caminho completo e mostra removido e ausente",
+               "abreviada(s) resolvida(s)" in notas and "removido(s)" in notas and "ainda não existe" in notas, notas)
+        # cobertura: interface, enum e record posicional sem dado não são falta de teste; classe com corpo é
+        presentes = [i["caminho"] for i in todos if i["estado"] == "presente"]
+        linhas, abaixo = v.relatorio_cobertura(sorted(set(presentes)), {}, raiz, 90)
+        texto = "\n".join(linhas)
+        checar("cobertura: interface, enum e record sem corpo não contam",
+               sorted(abaixo) == [base + "AbrirPedidoHandler.cs"], f"{abaixo}\n{texto}")
+        checar("cobertura: diz por que não mede", texto.count("sem código executável") == 4, texto)
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
+def codigo_executavel() -> None:
+    print("\n=== código executável (o que a cobertura consegue medir)")
+    spec_e = importlib.util.spec_from_file_location("estrutura_codigo", NUCLEO / "estrutura_codigo.py")
+    e = importlib.util.module_from_spec(spec_e)
+    spec_e.loader.exec_module(e)
+    for descricao, codigo, linguagem, esperado in (
+        ("interface C#", "public interface IA { int B(); string C { get; } }", "cs", False),
+        ("enum C#", "public enum E { A, B }", "cs", False),
+        ("record posicional", "public record R(int A, string B);", "cs", False),
+        ("DTO com auto-propriedades", "public class D { public int A { get; init; } }", "cs", False),
+        ("propriedade com expressão", "public class D { public int A => 1 + 2; }", "cs", True),
+        ("método com corpo", "public class S { public int F() { return 1; } }", "cs", True),
+        ("Program.cs de nível superior", "var app = WebApplication.CreateBuilder(args).Build();\napp.Run();", "cs", True),
+        ("campo com lambda", "public class L { private static readonly System.Func<int, int> F = x => x * 2; }", "cs", True),
+        ("main.ts sem função", "platformBrowserDynamic().bootstrapModule(AppModule);", "ts", True),
+        ("interface TS", "export interface P { id: number; nome: string; }", "ts", False),
+        ("tipo TS", "export type Q = { id: number };", "ts", False),
+        ("classe TS com método", "export class S { f() { return 1; } }", "ts", True),
+        ("função seta TS", "export const f = (x: number) => x * 2;", "ts", True),
+    ):
+        checar(f"executável: {descricao} → {esperado}", e.tem_codigo_executavel(codigo, linguagem) == esperado)
+
+
 if __name__ == "__main__":
     leitores()
     etapa_com_git()
+    lista_autorizada()
+    codigo_executavel()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

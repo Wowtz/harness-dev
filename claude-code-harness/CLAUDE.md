@@ -57,6 +57,7 @@ Rota, verbo, tópico, fila e forma de objeto vêm do mapa ou do código aberto, 
 
 ### 9. Validação em cascata
 Depois de escrever a unidade, `python .harness/validar_entrega.py`: build → estrutura → testes → cobertura numa rodada, saída só com os erros e o trecho. Uma vez por unidade, não a cada trecho; nunca leia o console bruto.
+**Defeito do próprio harness** — saída que contradiz a evidência (cobertura acusando interface sem corpo, portão recusando o que o trabalho autoriza): não edite `.harness/*.py`, não procure o `harness-core` e não grave correção fora do repositório; o portão recusa as três coisas de propósito. Registre no trabalho a saída e a evidência como `decisão: aberta` e pare. O conserto é feito no repositório do harness e chega aqui reinstalando.
 
 ### 10. Invisibilidade
 Não mencione `.harness/` em commits, PRs ou mensagens para o time.

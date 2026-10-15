@@ -160,8 +160,48 @@ def main() -> int:
         cortado = m.cortar("x" * (m.MAX + 500))
         checar("truncamento se anuncia", "cortado:" in cortado and "refine" in cortado)
 
+        print("\n=== anotações e teto do lote, pelo SDK real (o que o cliente recebe no tools/list)")
+        real = anotacoes_reais()
+        if real is None:
+            print("  (pacote mcp ausente neste Python: anotações não verificadas)")
+        else:
+            escritoras = {"harness_gravar_eventos", "harness_curar_aresta", "harness_aprovar_padrao"}
+            de_estado = {"harness_usar", "harness_preflight"}
+            leitura = set(real) - escritoras - de_estado
+            checar("28 ferramentas publicadas", len(real) == 28)
+            checar("leitura pura marcada read-only (paraleliza no cliente)",
+                   all(real[n]["readOnlyHint"] is True for n in leitura))
+            checar("escritoras e as que fixam a raiz ficam sequenciais",
+                   all(real[n]["readOnlyHint"] is False for n in escritoras | de_estado))
+            checar("nenhuma se declara destrutiva", all(v["destructiveHint"] is False for v in real.values()))
+            checar("schema do lote publica maxItems 30", real["harness_gravar_eventos"]["maxItems"] == 30)
+
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
+
+
+def anotacoes_reais() -> dict | None:
+    """{ferramenta: dicas} lidas do tools/list do MCPServer real, num processo à parte (o resto
+    deste teste troca o pacote `mcp` por um falso em sys.modules)."""
+    import subprocess
+    codigo = (
+        "import asyncio, importlib.util, json, sys\n"
+        "spec = importlib.util.spec_from_file_location('mh', sys.argv[1])\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        "saida = {}\n"
+        "for f in asyncio.run(m.srv.list_tools()):\n"
+        "    d = f.model_dump(by_alias=True)\n"
+        "    a = d.get('annotations') or {}\n"
+        "    saida[d['name']] = {'readOnlyHint': a.get('readOnlyHint'), 'destructiveHint': a.get('destructiveHint'),\n"
+        "                        'maxItems': d['inputSchema'].get('properties', {}).get('eventos', {}).get('maxItems')}\n"
+        "print(json.dumps(saida))\n")
+    r = subprocess.run([sys.executable, "-c", codigo, str(ALVO)], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        if "No module named 'mcp'" in r.stderr:
+            return None
+        raise RuntimeError(r.stderr[-800:])
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 if __name__ == "__main__":

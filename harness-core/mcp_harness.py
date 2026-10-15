@@ -28,12 +28,39 @@ try:
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore
 
+try:
+    from mcp.types import ToolAnnotations
+except ImportError:  # SDK antigo ou substituto de teste: o servidor sobe sem anotações
+    ToolAnnotations = None
+
+
+def _anotacoes(**dicas):
+    return ToolAnnotations(**dicas) if ToolAnnotations else None
+
+
+# Dicas para o cliente (não garantia): no Claude Code, ferramenta MCP somente-leitura roda em
+# PARALELO com as outras somente-leitura; sem a dica, tudo roda em fila. Errar para mais cria
+# corrida: harness_usar/harness_preflight fixam a raiz da sessão (_SESSAO) e escritoras gravam
+# em .harness/ — essas ficam sequenciais.
+LEITURA = _anotacoes(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+ESTADO = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+ESCRITA = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+ESCRITA_IDEMPOTENTE = _anotacoes(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+
 srv = MCPServer("harness", instructions=(
     "Mapa local do repositório (harness). Use ANTES de abrir arquivos: harness_preflight → harness_buscar → harness_no / "
     "harness_fluxo / harness_impacto / harness_receita / harness_saude. Tudo é leitura; o mapa afirma presença, nunca ausência: "
     "resultado vazio significa 'não está no mapa', não 'não existe'."))
 
 MAX = 7000
+
+
+def ferramenta(anotacoes=LEITURA):
+    """@srv.tool() com as dicas de comportamento; SDK sem `annotations=` (mcp<1.7) registra sem elas."""
+    try:
+        return srv.tool(annotations=anotacoes)
+    except TypeError:
+        return srv.tool()
 
 
 def casa_harness() -> Path:
@@ -217,7 +244,7 @@ def guard(fn):
         except Exception as e: return f"erro ({type(e).__name__}): {e}"
     return w
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_repos() -> str:
     """Lista os repositórios com harness instalado nesta máquina (para passar como `raiz` quando o workspace não é o repo)."""
@@ -231,7 +258,7 @@ def harness_repos() -> str:
     except Exception: pass
     return "\n".join(out) or "nenhum repo registrado em {REGISTRO} — passe raiz=<caminho>"
 
-@srv.tool()
+@ferramenta(ESTADO)
 @guard
 def harness_usar(raiz: str) -> str:
     """Fixa o repositório padrão desta sessão. Chame UMA vez quando trabalhar com vários repos (ou quando o workspace
@@ -298,7 +325,7 @@ except ImportError:
         Context = None  # type: ignore
 
 
-@srv.tool()
+@ferramenta(ESTADO)
 async def harness_preflight(raiz: Optional[str] = None, ctx: Context = None) -> str:
     """PRIMEIRA chamada de toda tarefa. Estado dos artefatos gerados: existem? de que geração? o catálogo bate com o
     HEAD/dirty do git? há envelope pendente ou falha de pipeline? Sem `raiz`, descobre o repo pela pasta aberta no
@@ -355,7 +382,7 @@ def _preflight(raiz: Optional[str] = None) -> str:
     estado = "obsoleto" if prob else "ok"
     return f"{estado}\n" + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_buscar(termos: str, raiz: Optional[str] = None, limite: int = 20, kinds: str = "") -> str:
     """Busca símbolos no mapa por termos (expandidos pelo vocabulário): casa em id, nome, rota, tópico/fila, anotação e regras.
@@ -388,7 +415,7 @@ def harness_buscar(termos: str, raiz: Optional[str] = None, limite: int = 20, ki
         out.append(f"- `{n['id']}` [{n.get('kind')}] {n.get('arquivo')}:{n.get('linha')} {rota.strip()}{st}{tr}{an}")
     return cortar(f"{len(hits)} acertos (mostrando {min(limite, len(hits))}) · termos: {ts}\n" + "\n".join(out))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_no(simbolo: str, raiz: Optional[str] = None, formato: str = "detalhado") -> str:
     """Tudo que o mapa sabe de UM símbolo (id completo ou sufixo): arquivo:linha, hash, bases, contrato, anotação, regras, transversal, registros,
@@ -449,7 +476,7 @@ def _pendente(item: dict) -> bool:
     if item.get("tier") == "deterministico": return item.get("estado") == "reclassificado-pendente"
     return item.get("estado") not in ESTADOS_RESOLVIDOS
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_simbolo_plano(simbolo: str, raiz: Optional[str] = None) -> str:
     """O que o plano de mapeamento sabe de UM símbolo: tier e o piso técnico que o governa, estado/procedência,
@@ -483,7 +510,7 @@ def harness_simbolo_plano(simbolo: str, raiz: Optional[str] = None) -> str:
                      + (f" — {c['resumo_vizinho']}" if c.get("resumo_vizinho") else ""))
     return cortar("\n".join(L))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_fila(tier: str = "", dominio: str = "", limite: int = 20, raiz: Optional[str] = None) -> str:
     """O que ainda falta mapear, por tier e domínio, do mais relevante para o menos (pontuação do plano).
@@ -504,7 +531,7 @@ def harness_fila(tier: str = "", dominio: str = "", limite: int = 20, raiz: Opti
                  f" · risco {i.get('risco')} · impacto {i.get('impacto')} · domínio {i.get('dominio')}")
     return cortar("\n".join(L))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_cobertura(raiz: Optional[str] = None) -> str:
     """Quanto do mapa afirma o quê, por procedência, e se o marco de suficiência foi atingido.
@@ -527,7 +554,7 @@ def harness_cobertura(raiz: Optional[str] = None) -> str:
         L.append(f"- {tier}: {d.get('resolvido')}/{d.get('total')} resolvidos ({d.get('percentual_resolvido')}%) · pendente {d.get('pendente')}")
     return cortar("\n".join(L))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_taxonomia(raiz: Optional[str] = None) -> str:
     """Valores válidos dos eixos de classificação, lidos do plano vigente: classe, tier, nível e confiança.
@@ -585,7 +612,7 @@ def _render_campanha(raiz: Optional[str]):
     cabecalho, unidades = pm.carregar_handoff_campanha(pasta)
     return pm, pasta, cabecalho, unidades
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_onda(raiz: Optional[str] = None) -> str:
     """Resumo da onda corrente de /mapear: tier, modelo, paralelismo, partições com custo e envelope, orçamentos e checkpoint.
@@ -594,7 +621,7 @@ def harness_onda(raiz: Optional[str] = None) -> str:
     pm, _pasta, cabecalho, _unidades = _render_campanha(raiz)
     return pm.render_cabecalho_onda(cabecalho)
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_particao(indice: int, raiz: Optional[str] = None) -> str:
     """O recorte de UMA partição, pronto para colar no prompt do analista: unidades, símbolos com hash, arquivo:linha,
@@ -607,7 +634,7 @@ def harness_particao(indice: int, raiz: Optional[str] = None) -> str:
     # Partição grande é cara de transportar; partição truncada é dado errado.
     return pm.render_prompt_particao(cabecalho, unidades, indice, pasta)
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_validar_envelope(envelope: str, raiz: Optional[str] = None) -> str:
     """Valida o envelope de uma partição de /mapear SEM aplicar e SEM escrever: lista TODOS os erros de uma vez, com a
@@ -633,8 +660,12 @@ def harness_validar_envelope(envelope: str, raiz: Optional[str] = None) -> str:
 # duplica as tuplas CLASSES/NIVEIS/CONFIANCAS/TIERS do planner de propósito —
 # o schema precisa existir quando o servidor sobe, antes de saber qual repo —,
 # e testar_envelope.py falha se as duas listas divergirem.
-from typing import List, Literal
+from typing import Annotated, List, Literal
 from pydantic import BaseModel, Field
+
+# Teto do lote de harness_gravar_eventos: o contrato pede lotes de ~25; o schema publica maxItems,
+# então o modelo vê o limite antes de chamar, e lote maior volta como erro de validação.
+LOTE_MAXIMO = 30
 
 NivelMapa = Literal["alto", "medio", "baixo"]
 
@@ -665,9 +696,10 @@ def _gravar_atomico(caminho: Path, conteudo: str) -> None:
     os.replace(temporario, caminho)
 
 
-@srv.tool()
+@ferramenta(ESCRITA_IDEMPOTENTE)
 @guard
-def harness_gravar_eventos(envelope: str, agente: str, modelo: str, eventos: List[EventoMapa],
+def harness_gravar_eventos(envelope: str, agente: str, modelo: str,
+                           eventos: Annotated[List[EventoMapa], Field(max_length=LOTE_MAXIMO)],
                            raiz: Optional[str] = None) -> str:
     """Grava eventos de /mapear no envelope da partição, validando CADA um na hora (mesma validação do --aplicar-eventos).
     Só entram os válidos; os recusados voltam com o motivo, para você corrigir e mandar de novo só eles. Use em vez de
@@ -752,7 +784,7 @@ def _curadoria(raiz: Optional[str]):
     return modulo, base / ".harness"
 
 
-@srv.tool()
+@ferramenta(ESCRITA)
 @guard
 def harness_curar_aresta(de: str, para: str, tipo: str, evidencia: str, autor: str, raiz: Optional[str] = None) -> str:
     """Fecha uma lacuna de fluxo que você ACHOU e PROVOU lendo o código: liga `de` → `para` (ids exatos do catálogo).
@@ -768,7 +800,7 @@ def harness_curar_aresta(de: str, para: str, tipo: str, evidencia: str, autor: s
     return f"ligação curada: {item['de']} --{item['tipo']}--> {item['para']} · já vale para harness_fluxo e harness_impacto"
 
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_sugerir_padroes(raiz: Optional[str] = None) -> str:
     """Lacuna que se REPETE: mensagens despachadas sem handler ligado cujos handlers herdam da mesma base genérica.
@@ -782,7 +814,7 @@ def harness_sugerir_padroes(raiz: Optional[str] = None) -> str:
                      f"{', '.join(c['exemplos'])}" for c in candidatos)
 
 
-@srv.tool()
+@ferramenta(ESCRITA)
 @guard
 def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, raiz: Optional[str] = None) -> str:
     """Grava um padrão de fluxo ('classes que herdam de <base> tratam o argumento genérico N') — muda TODOS os fluxos.
@@ -795,7 +827,7 @@ def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, r
         return f"recusado: {exc}"
     return f"padrão gravado: base {p['base']} trata o argumento {p['trata_argumento']} · rode a extração para aplicar"
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_fluxo(porta: str, raiz: Optional[str] = None, profundidade: int = 4) -> str:
     """Fluxo forward de uma porta de entrada ('POST /api/x', só a rota, ou o símbolo): o roteiro de leitura com arquivo:linha de cada passo,
@@ -809,7 +841,7 @@ def harness_fluxo(porta: str, raiz: Optional[str] = None, profundidade: int = 4)
     else: out += "\n\n(sem bloco curado em fluxos-e2e.md para esta porta — confiança é a do roteiro gerado)"
     return cortar(out)
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_impacto(simbolo: str, raiz: Optional[str] = None, profundidade: int = 2) -> str:
     """Quem depende de um símbolo, por peso (1.0 contrato casado, 0.9 injeção/herança, 0.4 nome de método, 0.3 http não casado), profundidade limitada.
@@ -819,7 +851,7 @@ def harness_impacto(simbolo: str, raiz: Optional[str] = None, profundidade: int 
     r = raiz_de(raiz)
     return cortar(rodar(r, "extrair.py", "--impacto", simbolo, "--profundidade", str(profundidade)))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnologia: str = "") -> str:
     """'Como se cria um X aqui?': devolve a receita de arquitetura.md para um papel (endpoint, handler-comando, handler-query, consumer, job,
@@ -849,7 +881,7 @@ def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnolog
         extra.append(f"(filtro tecnologia={tecnologia}: veja a linha '**{tecnologia}**' dentro da receita; se não existir, o repo não usa essa tecnologia neste papel — introduzir exige confirmação humana)")
     return cortar("### " + bloco.strip() + ("\n\n" + "\n".join(extra) if extra else ""))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7") -> str:
     """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas.
@@ -865,7 +897,7 @@ def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7") -
         if m: out.append(m.group(0).strip())
     return cortar("\n\n".join(out) or "seções não encontradas")
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_saude(simbolo: str = "", raiz: Optional[str] = None, top: int = 10) -> str:
     """Tags de risco de saude.json: por símbolo (porta ou método) ou o top N de portas por score, mais hosts externos que mais falham.
@@ -884,7 +916,7 @@ def harness_saude(simbolo: str = "", raiz: Optional[str] = None, top: int = 10) 
     if hosts: L += ["hosts externos:"] + [f"- `{k}` {v.get('saude')} · erros de saída {v.get('erros_saida')} · clientes {', '.join(v.get('clientes', []))}" for k, v in hosts]
     return cortar("\n".join(L))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_pendentes(raiz: Optional[str] = None, secao: str = "") -> str:
     """Cobertura e o que falta (pendentes.md): só o cabeçalho de cobertura e a contagem por seção; passe `secao` (ex.: 'Regras suspeitas', 'Sem anotação', 'Transversais') para listar uma."""
@@ -897,13 +929,13 @@ def harness_pendentes(raiz: Optional[str] = None, secao: str = "") -> str:
         if secao and secao.lower() in hdr.lower(): L.append(corpo[:3000])
     return cortar("\n".join(L))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_transversais(raiz: Optional[str] = None) -> str:
     """transversais.md: middleware, filtros, behaviors, handlers de exceção, jobs, hubs — com registro, escopo, ordem e anotação. Anotar uma vez; nunca abrir ao trabalhar em quem os atravessa."""
     r = raiz_de(raiz); return cortar(txt(r / ".harness" / "transversais.md") or "transversais.md ausente — rode extrair.py")
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_topologia(chave: str = "", raiz: Optional[str] = None) -> str:
     """Quem fala com quem entre os repositórios (topologia-repos.md do --federar). Passe um tópico/fila ou rota para achar o OUTRO lado; vazio devolve o resumo."""
@@ -945,7 +977,7 @@ def _frescura_federacao(local: Path, remotos: list) -> list:
     return velhos
 
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_impacto_federado(chave: str, simbolo: str = "", profundidade: int = 2, raiz: Optional[str] = None) -> str:
     """Travessia entre repositórios numa chamada: dado um tópico, fila ou rota (`chave`), diz quem está do outro lado
@@ -982,7 +1014,7 @@ def harness_impacto_federado(chave: str, simbolo: str = "", profundidade: int = 
     return cortar("\n\n".join(partes))
 
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_regras(termo: str, raiz: Optional[str] = None) -> str:
     """Regras de negócio (regras.md) cujo símbolo ou texto casa com o termo — validação, cálculo, decisão, invariante, com a condição literal. `[inferido]` = hipótese, não confirmada."""
@@ -992,7 +1024,7 @@ def harness_regras(termo: str, raiz: Optional[str] = None) -> str:
     if not hits: return f"nenhuma regra mapeada para {ts} — pode ser encanamento, ou regra ainda não mapeada (/mapear). Não é ausência de regra no código."
     return cortar("\n\n".join(f"## {k}\n{corpo[:1200]}" for k, corpo in hits[:8]))
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_trabalhos(slug: str = "", raiz: Optional[str] = None) -> str:
     """Tarefas do harness (trabalhos/*.md): lista com veredito, ou o conteúdo de uma (bastão entre sessões). Passe o slug para ler."""
@@ -1006,7 +1038,7 @@ def harness_trabalhos(slug: str = "", raiz: Optional[str] = None) -> str:
         out.append(f"- {p.stem} · veredito: {v.group(1).strip() if v else '?'}")
     return "\n".join(out) or "nenhum trabalho"
 
-@srv.tool()
+@ferramenta()
 @guard
 def harness_vocabulario(termo: str = "", raiz: Optional[str] = None) -> str:
     """Expande um termo de negócio pelos sinônimos do vocabulário (ou lista os eixos). Use antes de buscar por texto no código."""

@@ -76,7 +76,10 @@ def sujos(raiz: Path) -> list[str]:
     fazia a detecção acusar — e mandar reverter — arquivo que o humano já tinha alterado; nome com
     acento saía entre aspas com octal; e renomeação vinha como o texto literal `a -> b`.
     """
-    itens = git(raiz, "-c", "core.quotepath=off", "status", "--porcelain=v1", "-z", cru=True).split("\0")
+    # --untracked-files=all: sem ele, pasta nova vira UM item (`?? src/vencimentos/`) que nunca casa
+    # com os arquivos da lista autorizada, e a detecção acusava todos os arquivos novos de uma vez.
+    itens = git(raiz, "-c", "core.quotepath=off", "status", "--porcelain=v1", "--untracked-files=all", "-z",
+                cru=True).split("\0")
     caminhos, i = [], 0
     while i < len(itens):
         entrada, i = itens[i], i + 1

@@ -212,6 +212,21 @@ def testar_sessao(raiz: Path) -> int:
     (repo / "src" / "appsettings.json").write_text("{}\n", encoding="utf-8")
     fora = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
     checar("arquivo só citado FORA da seção alarma", fora.returncode == 2 and "appsettings.json" in fora.stderr)
+    (repo / "src" / "appsettings.json").write_text("// base\n", encoding="utf-8")
+    # pasta nova inteira, com todos os arquivos autorizados: o git a resume num item só sem -uall
+    (repo / "src" / "vencimentos" / "regras").mkdir(parents=True)
+    novos = ["src/vencimentos/Calculadora.cs", "src/vencimentos/regras/Prazo.cs"]
+    for rel in novos:
+        (repo / rel).write_text("// novo\n", encoding="utf-8")
+    (repo / ".harness" / "trabalhos" / "t.md").write_text(
+        "veredito: aprovado\n\n## Arquivos autorizados\n- `src/X.cs`\n"
+        + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
+    checar("pasta nova com todos os arquivos autorizados não alarma",
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+    (repo / "src" / "vencimentos" / "Intruso.cs").write_text("// fora da lista\n", encoding="utf-8")
+    intruso = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
+    checar("arquivo novo fora da lista, dentro da mesma pasta, alarma sozinho",
+           intruso.returncode == 2 and "Intruso.cs" in intruso.stderr and "Calculadora.cs" not in intruso.stderr)
     return falhas
 
 

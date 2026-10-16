@@ -1,6 +1,6 @@
 {
   "nome": "harness-core",
-  "versao": "2.8.2",
+  "versao": "2.8.3",
   "schema": 2,
   "descricao": "Pipeline determinístico e camada MCP do harness. Agnóstico de cliente: consumido pelo Claude Code, pelo Kiro e por qualquer outro que respeite o contrato de .harness/.",
   "pertence_ao_nucleo": [

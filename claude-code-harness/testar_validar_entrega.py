@@ -611,6 +611,9 @@ def executar_simulado() -> None:
         for projeto in ("Loja.Svc.Api", "Loja.Svc.Worker"):
             (raiz / "source" / projeto).mkdir(parents=True)
             (raiz / "source" / projeto / "appsettings.json").write_text("{}", encoding="utf-8")
+        (raiz / ".gitignore").write_text("cov.xml\n", encoding="utf-8")
+        (raiz / teste).parent.mkdir(parents=True)
+        (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
         for comando in (["git", "init", "-q"], ["git", "add", "-A"],
                         ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
             subprocess.run(comando, cwd=raiz, check=True, **UTF8)
@@ -618,8 +621,6 @@ def executar_simulado() -> None:
         (raiz / h).write_text("namespace Loja.Svc.Application.Pedidos;\npublic class AbrirPedidoHandler\n{\n"
                               "    public int Handle(int x, string valor)\n    {\n        var total = 0;\n"
                               + corpo + "\n        return total;\n    }\n}\n", encoding="utf-8")
-        (raiz / teste).parent.mkdir(parents=True)
-        (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
         linhas = "".join(f'<line number="{n}" hits="0"/>' for n in range(5, 22))
         (raiz / "cov.xml").write_text(f'<coverage><sources><source>{raiz}</source></sources><packages><package><classes>'
                                       f'<class filename="{h}"><lines>{linhas}</lines></class></classes></package></packages>'
@@ -677,6 +678,28 @@ def executar_simulado() -> None:
                == ["libs/cadastros/jest.config.ts"])
         checar("nx: jest_config em validacao.json manda",
                v.configs_jest(raiz, ["libs/cadastros/src/lib/a.ts"], {"jest_config": "x/jest.config.js"}) == ["x/jest.config.js"])
+        shutil.rmtree(raiz / "libs")
+        (raiz / "jest.config.ts").unlink()
+        # Escopo: arquivo alterado fora da lista de todo trabalho aprovado para antes de tudo (saída 7)
+        intruso = raiz / "source/Loja.Svc.Api/Intruso.cs"
+        intruso.write_text("namespace Loja.Svc.Api;\npublic class Intruso { }\n", encoding="utf-8")
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("escopo: arquivo alterado fora da lista sai 7, antes de contar rodada",
+               codigo == 7 and "source/Loja.Svc.Api/Intruso.cs" in saida
+               and not (raiz / ".harness/trabalhos/t.rodadas.json").exists(), saida[-300:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n\n## Alterações alheias\n"
+                                "- `source/Loja.Svc.Api/Intruso.cs` — do humano, anterior ao trabalho\n")
+        checar("escopo: declarado em Alterações alheias segue a cascata", codigo == 3, saida[-300:])
+        (raiz / ".harness/trabalhos/outro.md").write_text(
+            "veredito: aprovado\n\n## Arquivos autorizados\n- `source/Loja.Svc.Api/Intruso.cs`\n", encoding="utf-8")
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("escopo: arquivo de outro trabalho aprovado não acusa", codigo == 3, saida[-300:])
+        (raiz / ".harness/trabalhos/outro.md").write_text(
+            "veredito: pendente\n\n## Arquivos autorizados\n- `source/Loja.Svc.Api/Intruso.cs`\n", encoding="utf-8")
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("escopo: trabalho só pendente não autoriza", codigo == 7, saida[-300:])
+        intruso.unlink()
+        (raiz / ".harness/trabalhos/outro.md").unlink()
         # Ambiente quebrado (aqui: nenhuma .sln na raiz) sai com 5 sem gastar rodada do teto.
         v.checar_ambiente = checar_ambiente_real
         codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
@@ -799,6 +822,7 @@ def direcionados() -> None:
         (raiz / ".harness/trabalhos/t.md").write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{teste}`\n",
                                                      encoding="utf-8")
         subprocess.run(["git", "init", "-q"], cwd=raiz, check=True, **UTF8)
+        v.fora_do_escopo = lambda *a, **k: []  # o escopo tem casos próprios em executar_simulado
 
         def validar() -> tuple[int, str]:
             (raiz / ".harness/trabalhos/t.rodadas.json").unlink(missing_ok=True)

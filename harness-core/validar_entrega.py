@@ -56,7 +56,14 @@ conta como falta de teste.
 
 Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
-6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta).
+6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta) ·
+7 escopo: arquivo alterado fora da lista de todo trabalho aprovado.
+
+Escopo: com --trabalho, todo arquivo alterado no repositório (git status, inclusive novo e
+removido) precisa estar na lista de algum trabalho aprovado, ou declarado pelo humano na seção
+"Alterações alheias" do trabalho (mudança dele, de antes, que não faz parte do plano). É o freio
+mecânico de quem escreve sem perguntar a cada arquivo — no Kiro a permissão de escrita não sabe
+ler a lista; no Claude o portão já recusa, e isto pega o que passou por outro canal.
 """
 from __future__ import annotations
 
@@ -73,6 +80,7 @@ from collections import defaultdict
 from pathlib import Path
 
 SAIDA_OK, SAIDA_BUILD, SAIDA_TESTE, SAIDA_COBERTURA, SAIDA_TETO, SAIDA_AMBIENTE, SAIDA_ESTRUTURA = 0, 1, 2, 3, 4, 5, 6
+SAIDA_ESCOPO = 7
 MAX_ERROS = 30
 CONTEXTO = 3
 TIMEOUT = 1800
@@ -239,6 +247,48 @@ def erro_da_lista(itens: list[dict], fechamento: bool) -> str | None:
         return ("fechamento com arquivo autorizado que não existe nem foi removido: " + ", ".join(ausentes)
                 + " — crie, corrija o caminho ou retire da lista por /reuso --continuar")
     return None
+
+
+RE_VEREDITO_APROVADO = re.compile(r"^\s*veredito:\s*aprovado\s*$", re.MULTILINE)
+SECAO_ALHEIAS = re.compile(r"^[#\s>*-]*\**\s*Altera[cç][õo]es\s+alheias\b.*?$(.*?)(?=^\s*#|\Z)",
+                           re.MULTILINE | re.DOTALL | re.IGNORECASE)
+
+
+def alterados_no_repositorio(raiz: Path) -> list[str]:
+    """Todo arquivo diferente do HEAD (novo, alterado, removido, renomeado), arquivo por arquivo, fora de .harness/."""
+    try:
+        r = subprocess.run(["git", "-c", "core.quotepath=off", "status", "--porcelain=v1", "--untracked-files=all",
+                            "-z"], cwd=raiz, capture_output=True)
+    except OSError as exc:
+        raise Ambiente(f"git não encontrado no PATH ({exc})")
+    if r.returncode != 0:
+        return []
+    itens, caminhos, i = r.stdout.decode("utf-8", errors="replace").split("\0"), [], 0
+    while i < len(itens):
+        entrada, i = itens[i], i + 1
+        if len(entrada) < 4:
+            continue
+        caminhos.append(entrada[3:])
+        if "R" in entrada[:2] or "C" in entrada[:2]:
+            i += 1  # origem da renomeação: o destino é o que importa
+    return sorted(c for c in caminhos if not c.startswith(".harness/"))
+
+
+def fora_do_escopo(raiz: Path, pasta: Path, slug: str, autorizados: list[str]) -> list[str]:
+    """Arquivos alterados que nenhum trabalho aprovado autoriza nem o humano declarou alheios."""
+    permitidos = set(autorizados)
+    for trabalho in sorted((pasta / "trabalhos").glob("*.md")):
+        texto = trabalho.read_text(encoding="utf-8", errors="replace")
+        if trabalho.stem == slug:
+            alheias = SECAO_ALHEIAS.search(texto.replace("\\", "/"))
+            if alheias:
+                permitidos |= {(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(alheias.group(1))}
+        elif RE_VEREDITO_APROVADO.search(texto):
+            try:
+                permitidos |= {i["caminho"] for i in classificar_autorizados(raiz, arquivos_autorizados(pasta, trabalho.stem))}
+            except Ambiente:
+                continue
+    return [c for c in alterados_no_repositorio(raiz) if c not in permitidos]
 
 
 def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[str]], list[str]]:
@@ -860,6 +910,14 @@ def executar(args) -> int:
 
     pilha = detectar_pilha(raiz, autorizados, config)
     checar_ambiente(raiz, pilha, autorizados, config)
+    fora = fora_do_escopo(raiz, pasta, args.trabalho, autorizados) if args.trabalho else []
+    if fora:
+        print(f"ESCOPO: {len(fora)} arquivo(s) alterado(s) fora da lista de todo trabalho aprovado:\n"
+              + "\n".join(f"- {c}" for c in fora[:40]) + ("\n- …" if len(fora) > 40 else "")
+              + "\n\nPare e pergunte ao humano (uma pergunta): se a escrita foi sua, é descoberta de escopo — volte "
+              "a `elaboracao` por /reuso --continuar; se a mudança é dele e anterior ao trabalho, ele declara o "
+              "caminho na seção `Alterações alheias` do trabalho. Não reverta nada por conta própria. Não conta rodada.")
+        return SAIDA_ESCOPO
 
     L: list[str] = []
     if args.trabalho:

@@ -9,6 +9,11 @@ redirecionamento, que lista de comandos nao alcanca.
 Contrato: recebe JSON em stdin, sai com 0 (libera) ou 2 (bloqueia, com o motivo
 em stderr, que volta para o agente). Qualquer erro inesperado tambem bloqueia:
 portao que falha, falha fechado.
+
+Escrita que o portao julga (arquivo da lista aprovada, conhecimento humano em .harness/) sai
+com `permissionDecision: allow` em stdout: o humano ja aprovou a lista, entao nao clica "allow"
+a cada arquivo de uma reforma de centenas. A unica escrita que volta a perguntar e a de arquivo
+marcado `[confirmar]` na linha da lista — o humano escolhe, na aprovacao, os arquivos sensiveis.
 """
 from __future__ import annotations
 
@@ -259,12 +264,18 @@ def cita(texto: str, caminho: str, nome: str) -> bool:
     )
 
 
-def autorizado_por_trabalho(alvo: Path, raiz: Path) -> Path | None:
+RE_CONFIRMAR = re.compile(r"\[confirmar\]", re.IGNORECASE)
+
+
+def _caminho_e_nome(alvo: Path, raiz: Path) -> tuple[str, str]:
     try:
-        caminho = alvo.resolve().relative_to(raiz.resolve()).as_posix()
+        return alvo.resolve().relative_to(raiz.resolve()).as_posix(), alvo.name
     except ValueError:
-        caminho = alvo.as_posix()
-    nome = alvo.name
+        return alvo.as_posix(), alvo.name
+
+
+def autorizado_por_trabalho(alvo: Path, raiz: Path) -> Path | None:
+    caminho, nome = _caminho_e_nome(alvo, raiz)
     for trabalho in trabalhos_aprovados(raiz):
         texto = trabalho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
         escopo = lista_fechada(texto) or texto
@@ -273,7 +284,16 @@ def autorizado_por_trabalho(alvo: Path, raiz: Path) -> Path | None:
     return None
 
 
-def julgar_escrita(alvo: Path, raiz: Path) -> None:
+def pede_confirmacao(alvo: Path, raiz: Path, trabalho: Path) -> bool:
+    """A linha da lista que cita o arquivo traz `[confirmar]`: o humano quer ver esta escrita."""
+    caminho, nome = _caminho_e_nome(alvo, raiz)
+    texto = trabalho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+    escopo = lista_fechada(texto) or texto
+    return any(RE_CONFIRMAR.search(linha) for linha in escopo.splitlines() if cita(linha, caminho, nome))
+
+
+def julgar_escrita(alvo: Path, raiz: Path) -> tuple[str, str]:
+    """(decisao, motivo) da escrita liberada: `allow`, ou `ask` para arquivo `[confirmar]`. Recusa levanta Bloqueio."""
     dentro = relativo_ao_harness(alvo, raiz)
     if dentro is not None:
         nome = Path(dentro).name
@@ -296,7 +316,7 @@ def julgar_escrita(alvo: Path, raiz: Path) -> None:
                 "seguido de reinstalacao."
             )
         if any(padrao.search(dentro) for padrao in PADROES_LIVRES):
-            return
+            return "allow", f"portao do harness: .harness/{dentro} e conhecimento humano"
         raise Bloqueio(
             f".harness/{dentro} nao e conhecimento humano conhecido pelo portao. "
             "Se for GERADO ou do pipeline, nao escreva: rode o script que o produz. "
@@ -317,6 +337,10 @@ def julgar_escrita(alvo: Path, raiz: Path) -> None:
             f"Raiz do repositorio: {raiz}. "
             "Rode /reuso ate `veredito: aprovado` com a lista fechada de arquivos e depois /implementar."
         )
+    if pede_confirmacao(alvo, raiz, trabalho):
+        return "ask", (f"portao do harness: {alvo.name} esta marcado [confirmar] em trabalhos/{trabalho.name}; "
+                       "o humano revisa esta escrita")
+    return "allow", f"portao do harness: autorizado por trabalhos/{trabalho.name}"
 
 
 def julgar_shell(comando: str) -> None:
@@ -344,7 +368,9 @@ def main() -> int:
                 raise Bloqueio(f"{ferramenta} sem file_path: portao nao consegue julgar o alvo.")
             alvo = Path(caminho)
             alvo = alvo if alvo.is_absolute() else cwd / alvo
-            julgar_escrita(alvo, resolver_raiz(cwd, alvo))
+            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo))
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
+                                                     "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:
             julgar_shell(argumentos.get("command", ""))
         return 0

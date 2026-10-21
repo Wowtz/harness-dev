@@ -49,7 +49,7 @@ A versão anterior usava allowlist estreita de shell. Errado, e pelo motivo que 
 
 - `shell: allow ["*"]`, com a defesa na lista de **negados** — `rm`, `Remove-Item`, `git reset --hard`, `git clean`, `git checkout -- `, `git restore`, `git push`, `git rebase`, `git commit`, `sudo`. `deny` é irreversível e vence qualquer `allow`; comando composto é dividido em `;` `&&` `||` `|` e cada pedaço é avaliado sozinho.
 - `pip install` / `npm install` / `dotnet add package` ficam em **`ask`**, não `deny`: mudam o contrato do projeto, mas travar seria pior.
-- `fs_write` em código do repositório: **`ask`**. É o portão de escrita como mecânica, não como texto no prompt. Esse popup é proposital.
+- `fs_write` em código do repositório: **`allow`** no `harness-dev`. O popup a cada arquivo não protegia uma reforma de centenas de arquivos; o freio mecânico é o `validar_entrega.py`, que sai `7` com arquivo alterado fora da lista de todo trabalho aprovado, e o agente para antes de escrever arquivo marcado `[confirmar]`.
 - `fs_write` em gerados e no overlay: **`deny`**, irreversível.
 - Documentos humanos do harness (`trabalhos/`, `anotacoes.md`, `regras.md`, `fluxos-e2e.md`, telemetria, panorama): `allow`.
 

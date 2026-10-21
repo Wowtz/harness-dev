@@ -28,7 +28,7 @@ def montar_fixture(raiz: Path) -> None:
     (trabalhos / "ajuste-taxa.md").write_text(
         "veredito: aprovado\naprovação: Walt | 2026-09-17 | portão guiado\n\n"
         "## Decisões\n- NÃO altere `src/Proibido.cs`; ele é de outro time.\n\n"
-        "## Arquivos autorizados\n- `src/Program.cs`\n",
+        "## Arquivos autorizados\n- `src/Program.cs`\n- `src/Startup.cs` [confirmar] — registro de DI de outro time\n",
         encoding="utf-8",
     )
     (trabalhos / "refatorar-fila.md").write_text(
@@ -47,6 +47,25 @@ def rodar(ferramenta: str, argumentos: dict, raiz: Path) -> int:
     payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz)})
     processo = subprocess.run([sys.executable, str(HOOK)], input=payload, **UTF8)
     return processo.returncode
+
+
+def decisao(ferramenta: str, argumentos: dict, raiz: Path) -> str | None:
+    """permissionDecision que o hook devolve em stdout (None quando não decide)."""
+    payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz)})
+    processo = subprocess.run([sys.executable, str(HOOK)], input=payload, **UTF8)
+    try:
+        return json.loads(processo.stdout)["hookSpecificOutput"]["permissionDecision"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+
+DECISOES = [
+    # (descricao, ferramenta, argumentos, decisao esperada): o humano ja aprovou a lista, nao clica a cada arquivo
+    ("arquivo da lista passa sem perguntar", "Write", {"file_path": "src/Program.cs"}, "allow"),
+    ("arquivo marcado [confirmar] pergunta ao humano", "Edit", {"file_path": "src/Startup.cs"}, "ask"),
+    ("conhecimento humano passa sem perguntar", "Edit", {"file_path": ".harness/anotacoes.md"}, "allow"),
+    ("shell nao recebe decisao do portao", "Bash", {"command": "dotnet build"}, None),
+]
 
 
 CASOS = [
@@ -246,6 +265,12 @@ def main() -> int:
             falhas += not ok
             veredito = "bloqueia" if bloqueou else "libera "
             print(f"  [{'ok ' if ok else 'FALHA'}] {veredito} | {descricao}")
+
+        for descricao, ferramenta, argumentos, esperada in DECISOES:
+            obtida = decisao(ferramenta, argumentos, raiz)
+            ok = obtida == esperada
+            falhas += not ok
+            print(f"  [{'ok ' if ok else 'FALHA'}] {obtida or 'sem decisão':10} | {descricao}")
 
         # portao quebrado deve negar, nao liberar
         processo = subprocess.run([sys.executable, str(HOOK)], input="{nao e json", **UTF8)

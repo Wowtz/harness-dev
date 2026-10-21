@@ -151,11 +151,14 @@ permissions:
         - "**/.harness/estado-docs.json"
         - "**/.harness/decisoes-arquitetura.json"
       effect: deny
-    # ---- CÓDIGO DO REPOSITÓRIO: sempre pergunta. É o portão de escrita como mecânica, não como texto no prompt.
+    # ---- CÓDIGO DO REPOSITÓRIO: liberado. Perguntar a cada arquivo não protegia nada numa reforma de
+    # centenas de arquivos: o humano clicava "allow" sem ler. O plano aprovado é a autorização; o freio
+    # mecânico é o validar_entrega.py, que sai 7 com qualquer arquivo alterado fora da lista de todo
+    # trabalho aprovado (a permissão estática do Kiro não sabe ler a lista). Gerados seguem negados acima.
     - capability: fs_write
       match: ["**"]
       exclude: ["**/.harness/**"]
-      effect: ask
+      effect: allow
 welcomeMessage: "harness-dev · mapa por @harness · /reuso → aprovar o trabalhos/<slug>.md → /implementar → /topo"
 ---
 
@@ -170,7 +173,7 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - Não use `grep`/`Select-String` nos JSONs do harness: as ferramentas existem para isso, são estruturadas e não passam por aprovação.
 
 ## Escrever
-- Sem `trabalhos/<slug>.md` com `veredito: aprovado` (ou spec do Kiro cujas tasks o humano mandou executar), você não edita código. A permissão já pergunta; não tente contornar, e não trate o popup como defeito.
+- Sem `trabalhos/<slug>.md` com `veredito: aprovado` (ou spec do Kiro cujas tasks o humano mandou executar), você não edita código. A escrita não pergunta a cada arquivo: o plano aprovado é a autorização, e o `validar_entrega.py` sai `7` se algum arquivo alterado estiver fora da lista. Pare para o humano só em: decisão de arquitetura ou qualquer decisão humana (§4), arquivo marcado `[confirmar]` na lista (antes de escrevê-lo, uma pergunta), descoberta de escopo e saída `7`. Fora disso, siga unidade após unidade sem pedir licença.
 - `/reuso` → `/implementar` → `/topo` conforme os steering. O `/implementar` fecha os documentos humanos no mesmo turno e roda o pipeline.
 - Gerados nunca à mão (a permissão nega). Decisões humanas só por `python .harness/arquitetura.py --canonico|--responder`, depois do sim explícito.
 - Código criado ou tocado sai no padrão do §12 — Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY. Tocar é reformar, com a reforma desenhada no `/reuso`; você recomenda reformar e só o humano adia.

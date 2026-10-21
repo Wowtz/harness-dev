@@ -20,7 +20,7 @@ A primeira chamada de toda tarefa é `harness_preflight`. `obsoleto` ou `ausente
 Não achou: "não está no mapa" e proponha onde investigar; nunca "não existe". Ownership, ordem, nome de repo ou adjacência não provam direção. HTTP é dirigido só com chamada e endpoint ligados (rota e verbo nos dois lados); mensageria, só com `publica-em` + `consome-de` no mesmo canal. Literal isolado é candidato, `direcao=nao-comprovada`.
 
 ### 3. Portão de escrita
-Nenhuma alteração no repositório sem plano apresentado (o que muda, reusa, cria) e aprovado: `trabalhos/<slug>.md` com `veredito: aprovado`, ou spec do Kiro cujas tasks o humano mandou executar (cite antes o exemplar canônico). Vale em modo autônomo.
+Nenhuma alteração no repositório sem plano apresentado (o que muda, reusa, cria) e aprovado: `trabalhos/<slug>.md` com `veredito: aprovado`, ou spec do Kiro cujas tasks o humano mandou executar (cite antes o exemplar canônico). Vale em modo autônomo. Com o plano aprovado, o portão libera cada arquivo da lista sem perguntar; só o marcado `[confirmar]` pede o humano, e o `validar_entrega.py` sai `7` com arquivo alterado fora de toda lista aprovada.
 
 ### 4. Protocolo obrigatório de decisão humana
 Vale em **todos** os comandos. Se a ação depende de uma pendência, pare e coloque o humano no fluxo.

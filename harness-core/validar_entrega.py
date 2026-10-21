@@ -578,12 +578,55 @@ def checar_ambiente(raiz: Path, pilha: str, autorizados: list[str], config: dict
             raise Ambiente("nenhum jest.config acima dos arquivos autorizados; fixe 'jest_config' em .harness/validacao.json")
 
 
-def build_dotnet(raiz: Path, config: dict) -> list[dict]:
-    """Erros de compilação; lista vazia = build ok."""
-    codigo, saida = rodar(["dotnet", "build", alvo_dotnet(raiz, config), "-nologo", "-v", "q", "-clp:ErrorsOnly;NoSummary"], raiz)
-    if codigo == 0:
-        return []
-    return erros_de_build(saida, raiz) or [{"titulo": "build falhou sem erro reconhecível — cauda do console:\n" + cauda(saida)}]
+RE_PROJETO_NA_SOLUCAO = re.compile(r'"([^"]+\.(?:cs|fs|vb)proj)"|Path="([^"]+\.(?:cs|fs|vb)proj)"')
+
+
+def projetos_da_solucao(raiz: Path, solucao: str) -> set[Path]:
+    caminho = raiz / solucao
+    try:
+        texto = caminho.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return set()
+    return {(caminho.parent / (m.group(1) or m.group(2)).replace("\\", "/")).resolve()
+            for m in RE_PROJETO_NA_SOLUCAO.finditer(texto)}
+
+
+def projetos_fora_da_solucao(raiz: Path, solucao: str, autorizados: list[str]) -> tuple[list[Path], list[str]]:
+    """(projetos dos .cs da lista que a solução não compila, .cs da lista que nenhum projeto compila).
+
+    Projeto de teste fora da .sln não era compilado pelo build da solução, e o `dotnet test --no-build`
+    rodava o binário de antes da alteração: arquivo de teste com CS1061 dava verde (D11)."""
+    na_solucao, fora, orfaos = projetos_da_solucao(raiz, solucao), [], []
+    for rel in autorizados:
+        if not rel.endswith(".cs") or not (raiz / rel).is_file():
+            continue
+        projeto = projeto_de_teste(raiz, rel)  # o .csproj mais próximo acima, de teste ou não
+        if projeto is None:
+            orfaos.append(rel)
+        elif projeto.resolve() not in na_solucao and projeto not in fora:
+            fora.append(projeto)
+    return fora, orfaos
+
+
+def build_dotnet(raiz: Path, config: dict, autorizados: list[str] | None = None) -> list[dict]:
+    """Erros de compilação da solução e dos projetos da lista que ela não inclui; lista vazia = build ok."""
+    solucao = alvo_dotnet(raiz, config)
+    fora, orfaos = projetos_fora_da_solucao(raiz, solucao, autorizados or [])
+    erros = [{"arquivo": resolver(rel, raiz), "linha": 1,
+              "titulo": f"{rel} não pertence a nenhum projeto (.csproj acima dele): não compila em lugar nenhum — "
+                        "mova para a pasta do projeto ou corrija a lista"} for rel in orfaos]
+    for alvo in [solucao, *(str(p.relative_to(raiz.resolve())) for p in (x.resolve() for x in fora))]:
+        codigo, saida = rodar(["dotnet", "build", alvo, "-nologo", "-v", "q", "-clp:ErrorsOnly;NoSummary"], raiz)
+        if codigo != 0:
+            erros += erros_de_build(saida, raiz) or [
+                {"titulo": f"build de {alvo} falhou sem erro reconhecível — cauda do console:\n" + cauda(saida)}]
+    vistos, unicos = set(), []
+    for erro in erros:  # o projeto fora da solução recompila o que ela já acusou
+        chave = (str(erro.get("arquivo")), erro.get("linha"), erro["titulo"])
+        if chave not in vistos:
+            vistos.add(chave)
+            unicos.append(erro)
+    return unicos
 
 
 def testes_dotnet(raiz: Path, config: dict, tmp: Path, cobertura: bool):
@@ -788,6 +831,20 @@ def versao_no_head(raiz: Path, rel: str) -> str | None:
     return r.stdout.removeprefix("\ufeff") if r.returncode == 0 else None
 
 
+def padroes_gerados(config: dict) -> list[str] | None:
+    """`gerados` de validacao.json (lista de globs) substitui a lista padrão; ausente, vale a padrão."""
+    valor = config.get("gerados")
+    return list(valor) if isinstance(valor, list) else None
+
+
+def e_gerado(raiz: Path, rel: str, config: dict) -> bool:
+    try:
+        texto = resolver(rel, raiz).read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        texto = ""
+    return _estrutura().gerado(rel, texto, padroes_gerados(config))
+
+
 def nos_do_catalogo(pasta: Path) -> list[dict] | None:
     """Métodos de produção do catálogo, para o DRY; None quando não há catálogo."""
     caminho = pasta / "catalogo.json"
@@ -797,7 +854,11 @@ def nos_do_catalogo(pasta: Path) -> list[dict] | None:
         nos = json.loads(caminho.read_text(encoding="utf-8")).get("nos", [])
     except (json.JSONDecodeError, OSError):
         return None
-    return [n for n in nos if n.get("kind") == "metodo" and not RE_TESTE.search((n.get("arquivo") or "").replace("\\", "/"))]
+    config = carregar_config(pasta) if (pasta / "validacao.json").exists() else {}
+    gerado = _estrutura().gerado
+    return [n for n in nos if n.get("kind") == "metodo"
+            and not RE_TESTE.search((n.get("arquivo") or "").replace("\\", "/"))
+            and not gerado(n.get("arquivo") or "", None, padroes_gerados(config))]
 
 
 def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
@@ -808,7 +869,9 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     estrutura_codigo = _estrutura()
     if subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=raiz, capture_output=True).returncode != 0:
         return [], ["estrutura: não avaliada (sem git não dá para separar arquivo novo, tocado e intocado)"]
-    limites = config.get("estrutura") if isinstance(config.get("estrutura"), dict) else {}
+    limites = dict(config.get("estrutura")) if isinstance(config.get("estrutura"), dict) else {}
+    if "papeis" in config and "papeis" not in limites:  # papel no topo do validacao.json também vale
+        limites["papeis"] = config["papeis"]
     excecoes = excecoes or {}
     normalizar = lambda c: c.replace("\\", "/")
     adiadas = {normalizar(c) for c in excecoes.get("reforma-adiada", set())}
@@ -869,6 +932,29 @@ def sem_codigo_executavel(alvo: Path, rel: str) -> bool:
         return False
 
 
+def excluido_por_atributo(alvo: Path, raiz: Path) -> bool:
+    """[ExcludeFromCodeCoverage] no tipo (ou no assembly); para top-level statements, no `partial class
+    Program` deste arquivo ou de outro do mesmo projeto. O coverlet não reporta o arquivo, e "sem dados"
+    ali não é falta de teste (D35)."""
+    if alvo.suffix.lower() != ".cs":
+        return False
+    try:
+        estrutura_codigo = _estrutura()
+        texto = alvo.read_text(encoding="utf-8-sig", errors="replace")
+        if estrutura_codigo.excluido_da_cobertura(texto):
+            return True
+        if not estrutura_codigo.tem_top_level(texto):
+            return False
+        rel = alvo.resolve().relative_to(raiz.resolve()).as_posix()
+        projeto = projeto_de_teste(raiz, rel)
+        pasta = projeto.parent if projeto else alvo.parent
+        return any(estrutura_codigo.declara_program_excluido(outro.read_text(encoding="utf-8-sig", errors="replace"))
+                   for outro in pasta.rglob("*.cs")
+                   if outro != alvo and "class Program" in outro.read_text(encoding="utf-8-sig", errors="replace"))
+    except Exception:  # sem parser ou fora da raiz: a dúvida conta como falta de teste, como antes
+        return False
+
+
 def relatorio_cobertura(producao: list[str], mapa: dict, raiz: Path, meta: float) -> tuple[list[str], list[str]]:
     """(linhas do relatório, arquivos abaixo da meta) dos arquivos de produção presentes."""
     L, abaixo = [f"\n## cobertura dos arquivos autorizados (meta {meta:.0f}% de linhas)"], []
@@ -878,6 +964,9 @@ def relatorio_cobertura(producao: list[str], mapa: dict, raiz: Path, meta: float
         if not dados:
             if sem_codigo_executavel(alvo, arquivo):
                 L.append(f"- {arquivo}: sem código executável (interface, enum ou contrato) — nada a cobrir")
+                continue
+            if excluido_por_atributo(alvo, raiz):
+                L.append(f"- {arquivo}: excluído por atributo [ExcludeFromCodeCoverage] — fora da meta")
                 continue
             L.append(f"- {arquivo}: SEM DADOS — nenhum teste executou este arquivo")
             abaixo.append(arquivo)
@@ -934,11 +1023,17 @@ def executar(args) -> int:
     L += notas_da_lista(itens)
     # o mesmo arquivo citado de duas formas é medido uma vez só
     producao = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and medido(i["caminho"])))
+    # gerado por ferramenta (EF, T4, NSwag...) não é escrito à mão: fora da estrutura, do DRY e da cobertura
+    gerados = [rel for rel in producao if e_gerado(raiz, rel, config)]
+    producao = [rel for rel in producao if rel not in gerados]
+    if gerados:
+        L.append(f"gerado (fora da estrutura, do DRY e da cobertura): {len(gerados)} arquivo(s) — "
+                 + ", ".join(gerados[:10]) + (" …" if len(gerados) > 10 else ""))
     testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))
     tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
     try:
         # 1. build
-        erros = build_dotnet(raiz, config) if pilha == "dotnet" else build_js(raiz, pilha, autorizados, config)
+        erros = build_dotnet(raiz, config, autorizados) if pilha == "dotnet" else build_js(raiz, pilha, autorizados, config)
         if erros:
             L += relatorio_erros("build quebrado", erros, raiz)
             L.append("\nEstrutura, testes e cobertura não rodaram: o build vem primeiro.")

@@ -891,9 +891,9 @@ def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnolog
 
 @ferramenta()
 @guard
-def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7") -> str:
-    """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas.
-    Padrão 0,1,3,4,7 (~30 linhas). Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
+def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7,8") -> str:
+    """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas · 8 regras de arquitetura decididas pelo humano (com o conserto).
+    Padrão 0,1,3,4,7,8. Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
     r = raiz_de(raiz); arq = txt(r / ".harness" / "arquitetura.md")
     if not arq: return "arquitetura.md ausente — rode `python .harness/arquitetura.py`"
     quer = {s.strip() for s in secoes.split(",")}
@@ -904,6 +904,22 @@ def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7") -
         m = re.search(r"^## Decisões humanas.*?(?=^## |\Z)", arq, flags=re.M | re.S)
         if m: out.append(m.group(0).strip())
     return cortar("\n\n".join(out) or "seções não encontradas")
+
+@ferramenta()
+@guard
+def harness_regras_arquitetura(raiz: Optional[str] = None, inventario: bool = False) -> str:
+    """Regras de arquitetura decididas pelo humano (decisoes-arquitetura.json → regras): id, título, detector, escopo e conserto.
+    `inventario=true`: por regra, os arquivos de produção que a violam HOJE (só relatório, não reprova nada) — para
+    dimensionar reforma. Registrar regra é decisão humana: `python .harness/arquitetura.py --regra ... --quem <nome>`."""
+    r = raiz_de(raiz)
+    if inventario:
+        return cortar(rodar(r, "estrutura_codigo.py", "--regras", "--inventario", timeout=600))
+    regras = [x for x in ((js(r / ".harness" / "decisoes-arquitetura.json") or {}).get("regras") or {}).values()
+              if x.get("ativa", True)]
+    if not regras:
+        return "nenhuma regra de arquitetura registrada"
+    return "\n".join(f"- {x['id']}: {x['titulo']} · detector {x['detector']} · escopo {x.get('escopo', '**/*.cs')} · "
+                     f"{x.get('quem', '?')} {x.get('data', '?')}\n  conserto: {x['conserto']}" for x in regras)
 
 @ferramenta()
 @guard

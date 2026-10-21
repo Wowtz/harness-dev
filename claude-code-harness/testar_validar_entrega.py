@@ -136,7 +136,7 @@ def montar_solucao(raiz: Path, versoes: dict) -> tuple[bool, str]:
             return False, f"{' '.join(comando)}: {(r.stdout + r.stderr)[-600:]}"
     h = raiz / ".harness"
     (h / "trabalhos").mkdir(parents=True)
-    for script in ("validar_entrega.py", "estrutura_codigo.py"):
+    for script in ("validar_entrega.py", "estrutura_codigo.py", "regras_codigo.py"):
         shutil.copy2(NUCLEO / script, h / script)
     (h / "trabalhos" / "calc.md").write_text(TRABALHO_PADRAO, encoding="utf-8")
     return True, ""
@@ -963,6 +963,167 @@ def direcionados() -> None:
         shutil.rmtree(raiz, ignore_errors=True)
 
 
+def regras_arquitetura() -> None:
+    print("\n=== regras de arquitetura decididas pelo humano: detectores, registro, regime, /reuso, inventário")
+    sys.path.insert(0, str(NUCLEO))
+    import regras_codigo as rc
+    import estrutura_codigo as e
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+
+    # (detector, positivo, negativo) — o negativo traz a forma parecida que NÃO é violação
+    casos = [
+        ("service-locator", "public class A(IServiceProvider sp) { void F() { var x = sp.GetRequiredService<IFoo>(); } }",
+         'public class A(IFoo f) { void F() { var s = "GetRequiredService"; /* sp.GetService<X>() */ } }'),
+        ("concreto-instanciado", "class A { void F() { var s = new PedidoService(); var r = new PedidoRepository(); } }",
+         "class A { void F() { var p = new Pedido(); var h = new HttpClient(); } }"),
+        ("sync-over-async", "class A { void F() { var t = BuscarAsync(); var r = t.Result; BuscarAsync().Wait(); "
+                            "X().GetAwaiter().GetResult(); } }",
+         "class A { async Task F() { var r = resposta.Result; lista.Wait(); var x = await BuscarAsync(); } }"),
+        ("httpclient-direto", "class A { void F() { var h = new HttpClient(); HttpClient h2 = new(); } }",
+         "class A { void F(IHttpClientFactory f) { var h = f.CreateClient(); } }"),
+        ("catch-silencioso", "class A { void F() { try { X(); } catch (Exception) { /* nada */ } try { X(); } catch { } } }",
+         "class A { void F() { try { X(); } catch (Exception e) { log.Erro(e); throw; } } }"),
+        ("fire-and-forget", "class A { void F() { Task.Run(() => X()); } }",
+         "class A { async Task F() { await Task.Run(() => X()); var t = Task.Run(() => 1); } }"),
+        ("hora-local", "class A { void F() { var d = DateTime.Now; } }",
+         "class A { void F() { var d = DateTime.UtcNow; var o = DateTimeOffset.Now; } }"),
+        ("dynamic", "class A { dynamic d; void F(dynamic y) { var l = new List<dynamic>(); } }",
+         "class A { void F() { var dynamico = 1; } }"),
+        ("region", "class A {\n#region Coisas\nvoid F() {}\n#endregion\n}", "class A { // #region só no comentário\n void F() {} }"),
+        ("mensageria-tecnologia", "using RabbitMQ.Client;\nclass A { void F() { var c = new Confluent.Kafka.ProducerConfig(); } }",
+         "using Empresa.Mensageria;\nclass A { }"),
+    ]
+    checar("um caso por detector do catálogo", {c[0] for c in casos} == set(rc.DETECTORES))
+    for detector, positivo, negativo in casos:
+        checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, "src/App/A.cs", detector)))
+        checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, "src/App/A.cs", detector) == [],
+               str(rc.detectar(negativo, "src/App/A.cs", detector)))
+    positivo_sl, positivo_ci = casos[0][1], casos[1][1]
+    for detector, codigo in (("service-locator", positivo_sl), ("concreto-instanciado", positivo_ci)):
+        checar(f"detector {detector}: composition root (Program.cs) isento",
+               rc.detectar(codigo, "src/Api/Program.cs", detector) == [])
+        checar(f"detector {detector}: *Module.cs isento", rc.detectar(codigo, "src/Infra/InfraModule.cs", detector) == [])
+    registro = ("public static class R { public static IServiceCollection AddInfra(this IServiceCollection s) "
+                "{ s.AddScoped<IX>(sp => sp.GetRequiredService<X>()); var p = new PedidoService(); return s; } }")
+    checar("detector service-locator: método Add* de registro isento", rc.detectar(registro, "src/Infra/R.cs", "service-locator") == [])
+    checar("detector concreto-instanciado: método Add* de registro isento",
+           rc.detectar(registro, "src/Infra/R.cs", "concreto-instanciado") == [])
+    checar("detector concreto-instanciado: classe que não é da solução (catálogo) não conta",
+           rc.detectar(positivo_ci, "a.cs", "concreto-instanciado", None, {"Outra"}) == [])
+    cfg_pacote = {**rc.config_regras(None), "mensageria_pacote": ["**/Empresa.Mensageria/**"]}
+    checar("detector mensageria-tecnologia: dentro do pacote escolhido não conta",
+           rc.detectar(casos[-1][1], "src/Empresa.Mensageria/Rabbit.cs", "mensageria-tecnologia", cfg_pacote) == [])
+    checar("detector conta duas ocorrências na mesma linha",
+           len(rc.detectar("class A { bool F() => DateTime.Now > DateTime.Now; }", "a.cs", "hora-local")) == 2)
+    checar("detector concreto-instanciado: sufixos vêm de validacao.json → regras",
+           rc.detectar("class A { void F() { var g = new PedidoGateway(); } }", "a.cs", "concreto-instanciado",
+                       rc.config_regras({"regras": {"concreto_sufixos": ["Gateway"]}})) != [])
+
+    raiz = Path(tempfile.mkdtemp(prefix="validar-regras-"))
+    try:
+        pasta = raiz / ".harness"
+        (pasta / "trabalhos").mkdir(parents=True)
+        for detector, quem in (("hora-local", None), ("hora-local", "humano"), ("hora-local", "agente:claude"),
+                               ("inventado", "Walter")):
+            try:
+                rc.registrar(pasta, "utc", detector, "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", quem)
+                recusou = False
+            except rc.RegraInvalida:
+                recusou = True
+            checar(f"registro recusado: detector {detector}, quem {quem!r}", recusou)
+        checar("nada gravado com registro recusado", not (pasta / "decisoes-arquitetura.json").exists())
+        regra = rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter")
+        gravada = json.loads((pasta / "decisoes-arquitetura.json").read_text(encoding="utf-8"))["regras"]["utc"]
+        checar("registro grava id, titulo, escopo, detector, conserto, quem, data, ativa",
+               set(gravada) == {"id", "titulo", "escopo", "detector", "conserto", "quem", "data", "ativa"}
+               and gravada["quem"] == "Walter" and gravada["ativa"] is True, str(gravada))
+        cli = subprocess.run([sys.executable, str(NUCLEO / "arquitetura.py"), "--regra", "sem-region", "--detector", "region",
+                              "--titulo", "Sem #region", "--conserto", "divida a classe"], cwd=raiz, env={**os.environ},
+                             **UTF8)
+        checar("arquitetura.py --regra sem --quem é recusado (2)", cli.returncode == 2 and "recusado" in cli.stdout,
+               cli.stdout[-300:] + cli.stderr[-300:])
+
+        # regime: intocado não é medido; tocado é medido inteiro; regra-adiada com decisão só não piora
+        servico = raiz / "src" / "Loja.Svc.Application" / "Pedidos" / "PrazoService.cs"
+        servico.parent.mkdir(parents=True)
+        base = ("namespace Loja.Svc.Application.Pedidos;\n\npublic class PrazoService\n{\n"
+                "    public System.DateTime Agora() => System.DateTime.Now;\n}\n")
+        servico.write_text(base, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        rel = "src/Loja.Svc.Application/Pedidos/PrazoService.cs"
+        shutil.copy2(NUCLEO / "regras_codigo.py", pasta / "regras_codigo.py")
+
+        def medir(excecoes=None):
+            violacoes, notas = v.etapa_estrutura(raiz, [rel], {}, excecoes or {})
+            return [x["titulo"] for x in violacoes], notas
+
+        titulos, _ = medir()
+        checar("regime: arquivo intocado não é medido", titulos == [], str(titulos))
+        servico.write_text(base.replace("public class", "// prazo em dias corridos\npublic class"), encoding="utf-8")
+        titulos, notas = medir()
+        checar("regime: tocado é medido inteiro (a ocorrência antiga reprova)",
+               any(t.startswith("regra utc (Hora em UTC)") and "conserto: use DateTime.UtcNow" in t for t in titulos),
+               str(titulos))
+        checar("regime: nota das regras medidas", any("regras de arquitetura: 1 ativa" in n for n in notas), str(notas))
+        trabalho = pasta / "trabalhos" / "t.md"
+        trabalho.write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{rel}`\n\n## Exceções estruturais\n"
+                            f"- `{rel}` — regra-adiada:utc — fora do escopo — decisão: Walter 2026-10-21\n", encoding="utf-8")
+        excecoes, _ = v.excecoes_estruturais(pasta, "t")
+        checar("exceção regra-adiada:<id> lida do trabalho", excecoes.get("regra-adiada:utc") == {rel}, str(excecoes))
+        titulos, notas = medir(excecoes)
+        checar("regime: regra-adiada com decisão passa em não piora", titulos == []
+               and any("regra adiada, não piora" in n for n in notas), str(titulos) + str(notas))
+        servico.write_text(base.replace("public class", "// prazo em dias corridos\npublic class")
+                           .replace("System.DateTime.Now;", "System.DateTime.Now.Date > System.DateTime.Now ? default : default;"),
+                           encoding="utf-8")
+        titulos, _ = medir(excecoes)
+        checar("regime: regra-adiada que piora reprova", any("adiada por decisão humana piorou: 1 → 2" in t for t in titulos),
+               str(titulos))
+        trabalho.write_text(trabalho.read_text(encoding="utf-8").replace("decisão: Walter 2026-10-21", "sem resposta"),
+                            encoding="utf-8")
+        excecoes, avisos = v.excecoes_estruturais(pasta, "t")
+        checar("regime: regra-adiada sem decisão humana não vale", not excecoes.get("regra-adiada:utc") and avisos)
+        novo = raiz / "src" / "Loja.Svc.Application" / "Pedidos" / "Relogio.cs"
+        novo.write_text("namespace Loja.Svc.Application.Pedidos;\n\npublic class Relogio\n{\n"
+                        "    public System.DateTime Agora() => System.DateTime.Now;\n}\n", encoding="utf-8")
+        titulos, _ = v.etapa_estrutura(raiz, ["src/Loja.Svc.Application/Pedidos/Relogio.cs"], {}, {})
+        checar("regime: arquivo novo é medido", any("regra utc" in x["titulo"] for x in titulos))
+        rc.desativar(pasta, "utc", "Walter")
+        titulos, _ = medir()
+        checar("regra desativada não é medida", not any("regra utc" in t for t in titulos), str(titulos))
+        rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter")
+
+        # /reuso → Reforma: o diagnóstico lista a regra violada e o conserto, por arquivo da lista
+        diag = subprocess.run([sys.executable, str(NUCLEO / "estrutura_codigo.py"), "--raiz", str(raiz), rel],
+                              cwd=raiz, **UTF8)
+        checar("/reuso (Reforma): diagnóstico mostra a regra violada e o conserto",
+               "regra utc (Hora em UTC)" in diag.stdout and "conserto: use DateTime.UtcNow" in diag.stdout,
+               diag.stdout[-500:] + diag.stderr[-300:])
+        inv = subprocess.run([sys.executable, str(NUCLEO / "estrutura_codigo.py"), "--raiz", str(raiz), "--regras",
+                              "--inventario"], cwd=raiz, **UTF8)
+        checar("inventário: lista por regra os arquivos que a violam hoje, sem reprovar",
+               inv.returncode == 0 and "## utc — Hora em UTC · 2 arquivo(s)" in inv.stdout
+               and "PrazoService.cs: 2 ocorrência(s) — linhas 6" in inv.stdout, inv.stdout[-600:] + inv.stderr[-300:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+    # limites_por_papel: o papel decide linhas por arquivo e por tipo; padrão segue 300/250 e ninguém vem isento
+    metodos = "".join(f"    public int M{i}(int x)\n    {{\n        return x + {i};\n    }}\n\n" for i in range(64))
+    repo = f"namespace A;\n\npublic class PedidoRepository\n{{\n{metodos}}}\n"
+    cfg_repo = {"limites_por_papel": {"multiplo": {"arquivo_linhas": 400, "tipo_linhas": 350}}}
+    titulos = lambda nome, cfg: [x["titulo"] for x in e.avaliar(f"A/{nome}.cs", repo.replace("PedidoRepository", nome), None, cfg)]
+    checar("limites_por_papel: padrão continua 300/250", any("limite 300" in t for t in titulos("PedidoRepository", {}))
+           and any("limite 250" in t for t in titulos("PedidoRepository", {})))
+    checar("limites_por_papel: o papel configurado ganha o próprio limite",
+           not any("linhas (limite" in t for t in titulos("PedidoRepository", cfg_repo)), str(titulos("PedidoRepository", cfg_repo)))
+    checar("limites_por_papel: outro papel segue no padrão",
+           any("limite 300" in t for t in titulos("PedidoHelper", cfg_repo)))
+
+
 if __name__ == "__main__":
     leitores()
     etapa_com_git()
@@ -970,6 +1131,7 @@ if __name__ == "__main__":
     codigo_executavel()
     executar_simulado()
     direcionados()
+    regras_arquitetura()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

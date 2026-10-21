@@ -6,7 +6,7 @@ description: Como se faz aqui, com decisao humana registrada
 
 Fonte: `.harness/arquitetura.md`, GERADO por `python .harness/arquitetura.py` a partir do código real. Antes de usá-lo, execute o preflight comum de `CLAUDE.md`. Se faltar, estiver em outra geração completa ou o catálogo for mais novo, rode o script e repita o preflight.
 
-**Consulte pela MCP primeiro.** `harness_preflight` decide se o gerado vale; `harness_arquitetura` devolve as seções pedidas (`secoes=0,1,3,4,7`) e `harness_receita <papel>` devolve a receita com exemplar, esqueleto e checklist, já recortados no servidor. O arquivo tem 486 KB: lê-lo inteiro para responder uma pergunta de 12 linhas é transporte puro. Escrita continua exclusivamente por `arquitetura.py --responder`/`--canonico`, que é onde a decisão humana fica registrada. Alternativa declarada, para sessão sem a MCP do harness: diga isso em uma linha e leia o Markdown gerado.
+**Consulte pela MCP primeiro.** `harness_preflight` decide se o gerado vale; `harness_arquitetura` devolve as seções pedidas (`secoes=0,1,3,4,7,8`; a 8 são as regras de arquitetura decididas) e `harness_receita <papel>` devolve a receita com exemplar, esqueleto e checklist, já recortados no servidor. O arquivo tem 486 KB: lê-lo inteiro para responder uma pergunta de 12 linhas é transporte puro. Escrita continua exclusivamente por `arquitetura.py --responder`/`--canonico`/`--regra`, que é onde a decisão humana fica registrada. Alternativa declarada, para sessão sem a MCP do harness: diga isso em uma linha e leia o Markdown gerado.
 
 Topologia e saúde são opcionais. Topologia só vale como o par indivisível `topologia-repos.json` + `topologia-repos.md`, com JSON `schema_version=2` e geração local completa `{id, origem, head, dirty, catalogo_hash}` coincidente com a atual; o Markdown é resumo derivado da mesma publicação. Saúde só vale quando seu JSON traz a geração local completa atual; seu Markdown é resumo. Par topológico ausente/parcial/obsoleto não sustenta identidade multi-repo, ownership ou direção. Saúde ausente/obsoleta é `sem dados` e nunca escolhe pattern, tecnologia ou canônico.
 
@@ -46,6 +46,14 @@ Quando o humano disser "usa Foo como exemplar":
 Se o corpo do exemplar mudou (`STALE`), pergunte se reconfirma o mesmo; se foi removido (`REMOVIDO`), pergunte qual ação tomar. Nunca troque sozinho.
 
 O argumento `<símbolo>` deve preferencialmente ser o ID exato assinado. `id_base` ou `nome` são atalhos aceitos somente quando identificam um único membro daquele papel. Se o comando reportar ambiguidade, mostre os IDs exatos candidatos, peça que o humano escolha um deles e encerre o turno; nunca selecione o primeiro.
+
+### 4. Registrar regra de arquitetura do time
+Quando o humano decidir uma regra para valer em todo arquivo de produção tocado ("nada de service locator", "hora sempre em UTC"):
+1. mapeie para **um** detector do catálogo — `service-locator`, `concreto-instanciado`, `sync-over-async`, `httpclient-direto`, `catch-silencioso`, `fire-and-forget`, `hora-local`, `dynamic`, `region`, `mensageria-tecnologia` (`python .harness/arquitetura.py --regras` lista). Regra que nenhum detector mede não se registra: diga isso; nunca invente detector nem regra além da lista;
+2. mostre id, título, detector, escopo (padrão `**/*.cs`), o conserto que o agente aplicará e o inventário de quem viola hoje (`harness_regras_arquitetura` com `inventario=true`, ou `python .harness/estrutura_codigo.py --regras --inventario`); pergunte se confirma e encerre o turno;
+3. somente após `sim` explícito: `python .harness/arquitetura.py --regra <id> --detector <d> --titulo "<título>" --conserto "<conserto>" [--escopo "<globs>"] --quem <nome>`. Sem `--quem` com o nome da pessoa, o script recusa. Desativar é `--desativar-regra <id> --quem <nome>`, também só com resposta humana.
+
+A regra aparece na seção 8 do `arquitetura.md`, em `harness_arquitetura` e na seção Reforma do `/reuso`, e o `validar_entrega.py` a mede (saída `6`) em todo arquivo novo ou tocado. Exceção por arquivo é `regra-adiada:<id>` em `Exceções estruturais`, com decisão humana. Listas dos detectores (`concreto_sufixos`, `mensageria_sdks`, `mensageria_pacote`) ficam em `validacao.json` → `"regras"`; mudar é decisão humana.
 
 ## Regras
 - Idioma `pt`: tudo novo em português; `misto`: siga a pasta/namespace de destino. Nunca renomeie existente.

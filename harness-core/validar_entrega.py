@@ -44,7 +44,9 @@ reformar. A única saída é decisão humana registrada no trabalho, na seção 
 uma linha por arquivo com a palavra `decisão` (quem e quando):
   - `src/X/Legado.cs` — reforma-adiada — <motivo> — decisão: <quem> <data>
   - `src/X/Outro.cs` — dry-coincidente — <motivo> — decisão: <quem> <data>
-`reforma-adiada` volta o arquivo ao regime "não piora"; `dry-coincidente` dispensa o DRY dele.
+`reforma-adiada` volta o arquivo ao regime "não piora"; `dry-coincidente` dispensa o DRY dele;
+`regra-adiada:<id>` deixa a regra de arquitetura <id> (decisoes-arquitetura.json → regras) só sem
+piorar naquele arquivo. As regras ativas são medidas na mesma etapa (saída 6), no arquivo inteiro.
 
 Lista de arquivos autorizados: cada entrada é resolvida uma vez, e estrutura e cobertura usam o
 resultado. Caminho exato no disco vale; entrada abreviada (só o nome, `…/X.cs`, parte final do
@@ -133,6 +135,8 @@ RE_CAMINHO = re.compile(r"`([^`\s]+\.[A-Za-z0-9]{1,8})`|(?:^|\s)((?:[\w.\-]+[\\/
 SECAO_EXCECOES = re.compile(r"^[#\s>*-]*\**\s*Exce[cç][õo]es\s+estruturais\b.*?$(.*?)(?=^\s*#|\Z)",
                             re.MULTILINE | re.DOTALL | re.IGNORECASE)
 EXCECOES = ("reforma-adiada", "dry-coincidente")
+# regra de arquitetura adiada para um arquivo: `regra-adiada:<id>` → nesse arquivo, a regra só não piora
+RE_REGRA_ADIADA = re.compile(r"regra-adiada:([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
 
 
 def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
@@ -302,6 +306,7 @@ def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[s
     avisos = []
     for linha in (secao.group(1).splitlines() if secao else []):
         tipos = [e for e in EXCECOES if e in linha.lower()]
+        tipos += [f"regra-adiada:{m.group(1).lower()}" for m in RE_REGRA_ADIADA.finditer(linha)]
         caminhos = [(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(linha)]
         if not tipos or not caminhos:
             continue
@@ -309,7 +314,7 @@ def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[s
             avisos.append(f"exceção ignorada, sem decisão humana registrada: {linha.strip()}")
             continue
         for tipo in tipos:
-            achadas[tipo].update(caminhos)
+            achadas.setdefault(tipo, set()).update(caminhos)
     return achadas, avisos
 
 
@@ -824,6 +829,16 @@ def _estrutura():
         import estrutura_codigo
     return estrutura_codigo
 
+def _regras():
+    _estrutura()  # põe a pasta do núcleo no sys.path quando precisa
+    try:
+        import regras_codigo
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import regras_codigo
+    return regras_codigo
+
+
 def versao_no_head(raiz: Path, rel: str) -> str | None:
     """Conteúdo do arquivo no HEAD, sem BOM; None = arquivo novo."""
     r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=raiz, capture_output=True,
@@ -879,6 +894,16 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     reformar_repo = estrutura_codigo.reformar_por_padrao(limites)
     violacoes, entregas, reforma, nao_piora = [], [], [], []
     try:
+        regras_codigo = _regras()
+        regras_ativas = regras_codigo.regras(raiz / ".harness")
+    except ImportError:  # instalação incompleta: a régua segue, as regras ficam de fora e o relatório diz
+        regras_codigo, regras_ativas = None, []
+    cfg_regras = regras_codigo.config_regras(config) if regras_codigo else {}
+    tipos_solucao = regras_codigo.tipos_do_catalogo(raiz / ".harness") if regras_ativas else None
+    adiadas_regra = {tipo.split(":", 1)[1]: {normalizar(c) for c in caminhos}
+                     for tipo, caminhos in excecoes.items() if tipo.startswith("regra-adiada:")}
+    regras_nao_piora: list[str] = []
+    try:
         for rel in producao:
             alvo = resolver(rel, raiz)
             linguagem = estrutura_codigo.linguagem_de(rel)
@@ -898,6 +923,27 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
             entregas.append({"rel": rel, "agora": agora, "antes": antes, "reformar": reformar,
                              "isento": normalizar(rel) in isentos_dry})
             violacoes += [{"arquivo": alvo, "linha": v["linha"], "titulo": v["titulo"]} for v in achadas]
+            # regras de arquitetura decididas pelo humano: mesmo regime — novo ou tocado, o arquivo inteiro
+            por_regra = (regras_codigo.violacoes(atual, rel, regras_ativas, cfg_regras, tipos_solucao)
+                         if regras_ativas else {})
+            antes_por_regra = (regras_codigo.violacoes(anterior, rel, regras_ativas, cfg_regras, tipos_solucao)
+                               if anterior is not None and any(normalizar(rel) in a for a in adiadas_regra.values())
+                               else {})
+            por_id = {r["id"]: r for r in regras_ativas}
+            for id_regra, ocorrencias in por_regra.items():
+                regra = por_id[id_regra]
+                if normalizar(rel) in adiadas_regra.get(id_regra, set()):
+                    regras_nao_piora.append(f"{rel} ({id_regra})")
+                    antes_n = len(antes_por_regra.get(id_regra, []))
+                    if len(ocorrencias) > antes_n:
+                        violacoes.append({"arquivo": alvo, "linha": ocorrencias[-1][0],
+                                          "titulo": f"regra {id_regra} adiada por decisão humana piorou: {antes_n} → "
+                                                    f"{len(ocorrencias)} ocorrência(s) ({regra['titulo']}) — conserto: "
+                                                    f"{regra['conserto']}"})
+                    continue
+                violacoes += [{"arquivo": alvo, "linha": linha,
+                               "titulo": f"regra {id_regra} ({regra['titulo']}): {trecho} — conserto: {regra['conserto']}"}
+                              for linha, trecho in ocorrencias]
     except estrutura_codigo.SemParser as exc:
         return [], [f"estrutura: não avaliada ({exc})"]
     notas = []
@@ -915,6 +961,13 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
         notas.append(f"não piora, por decisão humana: {', '.join(nao_piora)}")
     if isentos_dry:
         notas.append(f"DRY dispensado por decisão humana: {', '.join(sorted(isentos_dry))}")
+    if regras_codigo is None:
+        notas.append("regras de arquitetura: não medidas (regras_codigo.py ausente em .harness/ — reinstale o harness)")
+    if regras_ativas and entregas:
+        notas.append(f"regras de arquitetura: {len(regras_ativas)} ativa(s) medida(s) "
+                     f"({', '.join(r['id'] for r in regras_ativas)})")
+    if regras_nao_piora:
+        notas.append(f"regra adiada, não piora, por decisão humana: {', '.join(sorted(set(regras_nao_piora)))}")
     if catalogo is None:
         notas.append("DRY: sem catalogo.json, só entre os arquivos entregues")
     return violacoes, notas

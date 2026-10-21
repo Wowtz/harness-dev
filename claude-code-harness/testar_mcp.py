@@ -168,7 +168,7 @@ def main() -> int:
             escritoras = {"harness_gravar_eventos", "harness_curar_aresta", "harness_aprovar_padrao"}
             de_estado = {"harness_usar", "harness_preflight"}
             leitura = set(real) - escritoras - de_estado
-            checar("28 ferramentas publicadas", len(real) == 28)
+            checar("29 ferramentas publicadas", len(real) == 29)
             checar("leitura pura marcada read-only (paraleliza no cliente)",
                    all(real[n]["readOnlyHint"] is True for n in leitura))
             checar("escritoras e as que fixam a raiz ficam sequenciais",

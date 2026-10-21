@@ -6,6 +6,11 @@ arquitetura.py — "como se faz AQUI": receitas geradas do código real, por pap
   python .harness/arquitetura.py --canonico handler-comando Laqus.App.Handlers.CriarOrdemHandler
                                                 # decisão HUMANA: fixa o exemplar de um papel (grava em decisoes-arquitetura.json)
   python .harness/arquitetura.py --papeis       # lista os papéis reconhecidos e quantos membros cada um tem
+  python .harness/arquitetura.py --regra sem-service-locator --detector service-locator \
+      --titulo "Nada de service locator" --conserto "receba a interface no construtor" --quem Walter
+                                                # decisão HUMANA: regra de arquitetura medida pelo validar_entrega.py
+  python .harness/arquitetura.py --desativar-regra <id> --quem <nome>
+  python .harness/arquitetura.py --regras       # lista as regras registradas e os detectores que existem
 
 O que sai em arquitetura.md (GERADO — não editar):
   1. Idioma dos identificadores (pt / en / misto) com contagem e exemplos — "métodos ficam em português"
@@ -15,6 +20,8 @@ O que sai em arquitetura.md (GERADO — não editar):
   5. RECEITAS por papel: endpoint, handler de comando, handler de query, consumer, job, repositório, cliente HTTP, serviço, Angular service/component.
      Cada receita = exemplar real (arquivo:linha) + esqueleto em nível de assinatura (sem corpo) + pasta/sufixo/nomes + onde registra + checklist "para criar um novo".
   6. Quando NÃO existe: intenção da task → receita que encaixa.
+
+  8. Regras de arquitetura decididas pelo humano (decisoes-arquitetura.json → regras), com o conserto de cada uma.
 
 Decisão humana (decisoes-arquitetura.json) manda sobre a heurística: exemplar canônico fixado pelo humano é usado até que seu hash mude (vira stale, nunca sobrescrito).
 """
@@ -1431,6 +1438,19 @@ def render(
         else:
             L.append(f"- ❓ `{q['chave']}` — {q['pergunta']}" + (" · **evidência mudou desde a resposta anterior, reconfirme**" if q["obsoleta"] else ""))
             L.append(f"  opções: {' | '.join(q['opcoes'])} · evidência: {q['evidencia'][:160]}")
+    L += ["", "## 8. Regras de arquitetura (decisão humana; medidas pelo validar_entrega.py em todo arquivo novo ou tocado)", ""]
+    ativas = [r for r in (decisoes.get("regras") or {}).values() if r.get("ativa", True)]
+    if ativas:
+        for r in sorted(ativas, key=lambda x: x["id"]):
+            L.append(f"- `{r['id']}` — **{r['titulo']}** · detector `{r['detector']}` · escopo `{r.get('escopo', '**/*.cs')}` "
+                     f"· {r.get('quem', '?')} em {r.get('data', '?')}")
+            L.append(f"  conserto: {r['conserto']}")
+        L.append("- exceção por arquivo: `regra-adiada:<id>` em `Exceções estruturais` do trabalho, com decisão humana "
+                 "(o arquivo só não pode piorar naquela regra). Inventário de quem viola hoje: "
+                 "`python .harness/estrutura_codigo.py --regras --inventario`.")
+    else:
+        L.append("- nenhuma. Regra decidida pelo time entra por `python .harness/arquitetura.py --regra <id> --detector <d> "
+                 "--titulo \"...\" --conserto \"...\" --quem <nome>`, só depois da resposta humana explícita.")
     L += ["", "## Decisões humanas", ""]
     if decisoes.get("canonicos"):
         for papel, d in decisoes["canonicos"].items():
@@ -1453,8 +1473,38 @@ def main():
     ap.add_argument("--quem", default="humano")
     ap.add_argument("--papeis", action="store_true")
     ap.add_argument("--responder", nargs=2, metavar=("CHAVE", "VALOR"))
+    ap.add_argument("--regra", metavar="ID", help="registra regra de arquitetura (decisão humana; exige --quem)")
+    ap.add_argument("--detector", help="um dos detectores de regras_codigo.DETECTORES")
+    ap.add_argument("--titulo")
+    ap.add_argument("--conserto")
+    ap.add_argument("--escopo", default=None, help="globs separados por vírgula (padrão **/*.cs)")
+    ap.add_argument("--desativar-regra", metavar="ID")
+    ap.add_argument("--regras", action="store_true", help="lista regras registradas e detectores disponíveis")
     a = ap.parse_args()
     raiz = AQUI.parent
+    import regras_codigo
+    if a.regras:
+        for r in regras_codigo.regras(AQUI, so_ativas=False):
+            print(f"{r['id']}: {r['titulo']} · detector {r['detector']} · escopo {r.get('escopo')} · "
+                  f"{'ativa' if r.get('ativa', True) else 'desativada'} · {r.get('quem')} {r.get('data')}")
+        print("detectores: " + "; ".join(f"{k} ({v})" for k, v in regras_codigo.DETECTORES.items()))
+        return
+    if a.regra or a.desativar_regra:
+        # --quem tem padrão "humano" nas outras decisões; regra exige o nome explícito de quem decidiu
+        quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None
+        try:
+            if a.regra:
+                r = regras_codigo.registrar(AQUI, a.regra, a.detector, a.titulo, a.conserto, quem, a.escopo)
+                print(f"regra {r['id']} gravada em decisoes-arquitetura.json ({r['detector']}, {r['quem']} {r['data']})")
+            else:
+                regras_codigo.desativar(AQUI, a.desativar_regra, quem)
+                print(f"regra {a.desativar_regra} desativada")
+        except regras_codigo.RegraInvalida as exc:
+            print(f"recusado: {exc}")
+            sys.exit(2)
+        if not (AQUI / "catalogo.json").exists():
+            print("arquitetura.md sai com a regra na próxima geração (sem catalogo.json agora); o validador já a mede")
+            return
     caminho_catalogo = AQUI / "catalogo.json"
     if not caminho_catalogo.exists():
         print("sem catalogo.json — rode python .harness/extrair.py antes")

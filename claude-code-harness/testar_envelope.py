@@ -453,6 +453,32 @@ def executar(raiz: Path) -> int:
     saida = m.harness_aprovar_padrao("Outra", 1, "agente:teste", raiz=str(raiz))
     checar("MCP: agente não aprova padrão", saida.startswith("recusado"), saida)
 
+    print("\n=== regras de arquitetura: registro, arquitetura.md (seção 8) e MCP")
+    py("planejar_mapeamento.py")
+    regra = ["--regra", "utc", "--detector", "hora-local", "--titulo", "Hora em UTC", "--conserto", "use DateTime.UtcNow"]
+    r = py("arquitetura.py", *regra)
+    checar("regra sem --quem é recusada", r.returncode == 2 and "recusado" in r.stdout, r.stdout[-300:] + r.stderr[-300:])
+    r = py("arquitetura.py", *regra[:3], "inventado", *regra[4:], "--quem", "Walter")
+    checar("detector fora do catálogo é recusado", r.returncode == 2 and "não existe" in r.stdout, r.stdout[-300:])
+    r = py("arquitetura.py", *regra, "--quem", "Walter")
+    checar("regra com quem humano grava e regenera arquitetura.md", "regra utc gravada" in r.stdout,
+           r.stdout[-400:] + r.stderr[-400:])
+    md = (pasta / "arquitetura.md").read_text(encoding="utf-8")
+    checar("arquitetura.md traz a regra na seção 8, com o conserto", "## 8. Regras de arquitetura" in md
+           and "`utc` — **Hora em UTC**" in md and "conserto: use DateTime.UtcNow" in md, md[-800:])
+    saida = m.harness_arquitetura(raiz=str(raiz))
+    checar("harness_arquitetura mostra as regras sem pedir a seção", "Hora em UTC" in saida, saida[-400:])
+    saida = m.harness_regras_arquitetura(raiz=str(raiz))
+    checar("harness_regras_arquitetura lista a regra e o conserto", "utc: Hora em UTC" in saida
+           and "conserto: use DateTime.UtcNow" in saida, saida)
+    relogio = raiz / "src" / "Loja" / "Relogio.cs"
+    relogio.write_text("namespace Loja;\n\npublic class Relogio\n{\n    public System.DateTime Agora() => System.DateTime.Now;\n}\n",
+                       encoding="utf-8")
+    saida = m.harness_regras_arquitetura(raiz=str(raiz), inventario=True)
+    checar("harness_regras_arquitetura(inventario) lista quem viola hoje", "src/Loja/Relogio.cs: 1 ocorrência(s)" in saida,
+           saida[-500:])
+    relogio.unlink()
+
     print("\n=== power: servidor fora do repo descobre a raiz pela pasta aberta")
     resultados = asyncio.run(sessao_power(pasta / "mcp_harness.py", raiz))
     checar("sem raiz, a busca ensina o caminho em vez de mandar ler à mão",

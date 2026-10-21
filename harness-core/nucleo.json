@@ -1,6 +1,6 @@
 {
   "nome": "harness-core",
-  "versao": "2.8.3",
+  "versao": "2.9.0",
   "schema": 2,
   "descricao": "Pipeline determinístico e camada MCP do harness. Agnóstico de cliente: consumido pelo Claude Code, pelo Kiro e por qualquer outro que respeite o contrato de .harness/.",
   "pertence_ao_nucleo": [
@@ -13,6 +13,7 @@
     "validar_entrega.py",
     "curar_fluxo.py",
     "estrutura_codigo.py",
+    "regras_codigo.py",
     "referencia-harness.md",
     "coletar_cloudwatch.py",
     "adaptadores/",

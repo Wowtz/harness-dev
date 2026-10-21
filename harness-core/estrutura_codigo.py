@@ -511,21 +511,34 @@ def avaliar(caminho: str, atual: str, anterior: str | None, limites: dict,
     def excede(atual_valor: int, anterior_valor: int | None, limite: int) -> bool:
         return atual_valor > limite and (anterior_valor is None or atual_valor > anterior_valor)
 
+    # validacao.json → estrutura.limites_por_papel: linhas por arquivo e por tipo de um papel; o resto é o padrão
+    por_papel = cfg.get("limites_por_papel") or {}
+
+    def limite_do_papel(chave: str, nome_tipo: str | None) -> int:
+        papel = papel_de(nome_tipo, papeis) if (cs and nome_tipo) else None
+        valor = (por_papel.get(papel["papel"]) or {}).get(chave) if papel else None
+        return int(valor) if chave in ("arquivo_linhas", "tipo_linhas") and valor is not None else L[chave]
+
+    topo = [t for t in agora["tipos"] if t["topo"]]
+    principal = next((t for t in topo if t["nome"] == Path(caminho).stem), topo[0] if topo else None)
+    limite_arquivo = limite_do_papel("arquivo_linhas", principal["nome"] if principal else None)
+
     # ---- arquivo
-    if base is None and agora["linhas"] > L["arquivo_linhas"]:
-        violar(1, f"arquivo {estado} com {agora['linhas']} linhas (limite {L['arquivo_linhas']}): divida por responsabilidade")
-    elif base is not None and agora["linhas"] > L["arquivo_linhas"] and agora["linhas"] > base["linhas"]:
+    if base is None and agora["linhas"] > limite_arquivo:
+        violar(1, f"arquivo {estado} com {agora['linhas']} linhas (limite {limite_arquivo}): divida por responsabilidade")
+    elif base is not None and agora["linhas"] > limite_arquivo and agora["linhas"] > base["linhas"]:
         violar(1, f"arquivo acima do limite cresceu: {base['linhas']} → {agora['linhas']} linhas (limite "
-                  f"{L['arquivo_linhas']}); o que é novo vai para um arquivo próprio")
+                  f"{limite_arquivo}); o que é novo vai para um arquivo próprio")
 
     # ---- tipos e papéis
     tipos_antes = {t["nome"]: t for t in (base or {}).get("tipos", [])}
     for t in agora["tipos"]:
         velho = tipos_antes.get(t["nome"])
-        if excede(t["linhas"], velho["linhas"] if velho else None, L["tipo_linhas"]):
+        limite_tipo = limite_do_papel("tipo_linhas", t["nome"])
+        if excede(t["linhas"], velho["linhas"] if velho else None, limite_tipo):
             violar(t["linha"], (f"tipo {t['nome']} acima do limite cresceu: {velho['linhas']} → {t['linhas']} linhas"
                                 if velho else f"tipo {t['nome']} com {t['linhas']} linhas")
-                   + f" (limite {L['tipo_linhas']}): responsabilidade demais — o novo vai para um colaborador")
+                   + f" (limite {limite_tipo}): responsabilidade demais — o novo vai para um colaborador")
         if cs and t["kind"] == "interface_declaration":
             if excede(t["membros"], velho["membros"] if velho else None, L["interface_membros"]):
                 violar(t["linha"], f"interface {t['nome']} com {t['membros']} membros (limite {L['interface_membros']}): "
@@ -694,6 +707,49 @@ def duplicacoes(entregas: list[dict], catalogo_nos: list[dict], limites: dict) -
     return v
 
 
+def violacoes_de_regras(pasta: Path, config: dict, rel: str, texto: str, ativas: list[dict] | None = None,
+                        tipos: set[str] | None | bool = False) -> list[dict]:
+    """Regras de arquitetura decididas pelo humano (decisoes-arquitetura.json) que o arquivo viola hoje."""
+    import regras_codigo as rc
+    ativas = rc.regras(pasta) if ativas is None else ativas
+    if not ativas:
+        return []
+    por_id = {r["id"]: r for r in ativas}
+    tipos = rc.tipos_do_catalogo(pasta) if tipos is False else tipos
+    return [{"arquivo_rel": rel, "linha": linha, "regra": id_regra,
+             "titulo": f"regra {id_regra} ({por_id[id_regra]['titulo']}): {trecho} — conserto: "
+                       f"{por_id[id_regra]['conserto']}"}
+            for id_regra, achados in rc.violacoes(texto, rel, ativas, rc.config_regras(config), tipos).items()
+            for linha, trecho in achados]
+
+
+def inventario_de_regras(raiz: Path) -> list[str]:
+    """Por regra ativa, os arquivos de produção que a violam hoje. Só relatório: não reprova nada."""
+    import subprocess
+    import regras_codigo as rc
+    from validar_entrega import RE_TESTE, e_gerado
+    pasta = raiz / ".harness"
+    try:
+        config = json.loads((pasta / "validacao.json").read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        config = {}
+    ativas = rc.regras(pasta)
+    if not ativas:
+        return ["nenhuma regra de arquitetura ativa (registre com `python .harness/arquitetura.py --regra ...`)"]
+    saida = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.cs"],
+                           cwd=raiz, capture_output=True).stdout.decode("utf-8", errors="replace")
+    arquivos = sorted(c for c in saida.split("\0") if c and not c.startswith(".harness/") and not RE_TESTE.search(c)
+                      and not e_gerado(raiz, c, config))
+    achado = rc.inventario(raiz, arquivos, ativas, rc.config_regras(config), rc.tipos_do_catalogo(pasta))
+    linhas = [f"# inventário das regras de arquitetura · {len(arquivos)} arquivo(s) de produção .cs"]
+    for regra in ativas:
+        violadores = achado[regra["id"]]
+        linhas.append(f"\n## {regra['id']} — {regra['titulo']} · {len(violadores)} arquivo(s) · detector {regra['detector']}")
+        linhas += [f"- {rel}: {len(ls)} ocorrência(s) — linhas {', '.join(map(str, sorted(set(ls))[:12]))}"
+                   f"{' …' if len(set(ls)) > 12 else ''}" for rel, ls in violadores]
+    return linhas
+
+
 def diagnosticar(raiz: Path, arquivos: list[str]) -> list[str]:
     """Relatório de reforma: o que cada arquivo existente precisa para sair no padrão."""
     pasta = raiz / ".harness"
@@ -701,7 +757,9 @@ def diagnosticar(raiz: Path, arquivos: list[str]) -> list[str]:
         config = json.loads((pasta / "validacao.json").read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         config = {}
-    limites = config.get("estrutura") if isinstance(config.get("estrutura"), dict) else {}
+    limites = dict(config.get("estrutura")) if isinstance(config.get("estrutura"), dict) else {}
+    if "papeis" in config and "papeis" not in limites:
+        limites["papeis"] = config["papeis"]
     entregas, por_arquivo, linhas = [], {}, []
     for rel in arquivos:
         alvo = raiz / rel
@@ -713,6 +771,7 @@ def diagnosticar(raiz: Path, arquivos: list[str]) -> list[str]:
         agora, vazio = medir(texto, linguagem), medir("", linguagem)
         # anterior vazio e não None: tocado (régua inteira), mas namespace existente é contrato
         por_arquivo[rel] = avaliar(rel, texto, "", limites, reformar=True, agora=agora, antes=vazio)
+        por_arquivo[rel] += violacoes_de_regras(pasta, config, rel, texto)
         entregas.append({"rel": rel, "agora": agora, "antes": None, "reformar": True, "isento": False})
     try:
         from validar_entrega import nos_do_catalogo
@@ -738,12 +797,20 @@ def main() -> int:
             pass
     ap = argparse.ArgumentParser(description="Diagnóstico de reforma: o que cada arquivo existente precisa para "
                                              "sair no padrão (a mesma régua do /implementar, saída 6).")
-    ap.add_argument("arquivos", nargs="+", help="caminhos relativos à raiz do repositório")
+    ap.add_argument("arquivos", nargs="*", help="caminhos relativos à raiz do repositório")
     ap.add_argument("--raiz", default=None)
+    ap.add_argument("--regras", action="store_true", help="com --inventario: regras de arquitetura decididas")
+    ap.add_argument("--inventario", action="store_true",
+                    help="com --regras: por regra, os arquivos de produção que a violam hoje (não reprova nada)")
     args = ap.parse_args()
     raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if args.regras != args.inventario or (not args.arquivos and not args.regras):
+        ap.error("use <arquivos> (diagnóstico de reforma) ou --regras --inventario")
     try:
+        if args.regras:
+            print("\n".join(inventario_de_regras(raiz)))
+            return 0
         print("\n".join(diagnosticar(raiz, [a.replace("\\", "/") for a in args.arquivos])))
     except SemParser as exc:
         print(f"não foi possível medir: {exc}")

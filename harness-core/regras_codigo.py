@@ -21,6 +21,13 @@ modelo semântico do compilador, o tipo de uma expressão não é conhecido; ond
 tipo (Task, IServiceProvider, classe da solução), o detector usa o que a sintaxe prova — nome do
 método, declaração local, catálogo do repositório — e o limite está anotado em cada um.
 
+Contrato por papel (detector `contrato-papel`): o tipo cujo nome termina no sufixo do papel
+(`Handler`, `Command`, `Repository`…) implementa uma das bases do contrato e é `sealed`/`record`
+quando o contrato pede. O `arquitetura.py` PROPÕE o contrato pela convenção dominante do próprio
+repositório (`propor_contratos`) e só o humano o ratifica (`--contrato <Sufixo> --quem <nome>`);
+daí em diante ele é medido como qualquer regra. Sufixos sobrepostos (`CommandHandler` e `Handler`)
+não se somam: vale o contrato do sufixo mais longo que casar com o nome.
+
 Listas configuráveis em validacao.json → "regras" (mudar é decisão humana):
   "concreto_sufixos": sufixos de classe que não se instancia com `new` fora do composition root;
   "mensageria_sdks": namespaces de SDK de broker;
@@ -45,7 +52,20 @@ DETECTORES = {
     "dynamic": "tipo dynamic",
     "region": "#region",
     "mensageria-tecnologia": "using ou chamada de SDK de broker fora do pacote de mensageria escolhido",
+    "contrato-papel": "tipo do papel (pelo sufixo) sem a base, o sealed ou o record do contrato ratificado",
 }
+# Sufixos de papel que a inferência agrupa; o mais longo que casar decide (CommandHandler antes de Handler).
+SUFIXOS_PAPEL = ["CommandHandler", "QueryHandler", "DomainEventHandler", "IntegrationEventHandler", "EventHandler",
+                 "NotificationHandler", "Handler", "Command", "Query", "DomainEvent", "IntegrationEvent", "Event",
+                 "Notification", "Consumer", "Producer", "Publisher", "Worker", "Job", "Validator", "Repository",
+                 "Service", "Controller", "Endpoint", "Endpoints", "Behavior", "Behaviour", "Middleware", "Filter",
+                 "Specification", "Mapper", "Profile", "Client", "Gateway", "Adapter", "Options", "Settings", "Dto",
+                 "Request", "Response", "ViewModel", "Hub", "HealthCheck", "Factory", "Policy", "Configuration",
+                 "Interceptor", "Seeder", "Module"]
+MIN_MEMBROS_CONTRATO = 5
+MIN_COBERTURA_CONTRATO = 0.7
+BASE_DO_NOME = "I{Nome}"  # a classe implementa a interface com o próprio nome: PedidoService : IPedidoService
+RE_TESTE_ARQUIVO = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|(?-i:Tests?\.cs)$", re.I)
 CONFIG_PADRAO = {
     "concreto_sufixos": ["Service", "Repository", "Query", "Client", "Adapter", "Provider"],
     "mensageria_sdks": ["RabbitMQ.Client", "Amazon.SimpleNotificationService", "Amazon.SQS", "Confluent.Kafka"],
@@ -89,9 +109,15 @@ def _quem_humano(quem: str | None) -> str:
 
 
 def registrar(pasta: Path, id_regra: str, detector: str, titulo: str, conserto: str, quem: str | None,
-              escopo: str | None = None, data: str | None = None) -> dict:
+              escopo: str | None = None, data: str | None = None, parametros: dict | None = None) -> dict:
     """Grava (ou substitui) a regra `id_regra`. Recusa detector fora do catálogo e regra sem `quem` humano."""
     quem = _quem_humano(quem)
+    parametros = dict(parametros or {})
+    if detector == "contrato-papel":
+        if not parametros.get("sufixos"):
+            raise RegraInvalida("contrato de papel precisa do sufixo do papel (ex.: Handler)")
+        if not (parametros.get("bases") or parametros.get("sealed") or parametros.get("record")):
+            raise RegraInvalida("contrato de papel precisa de ao menos uma exigência: bases, sealed ou record")
     if not RE_ID.match(id_regra or ""):
         raise RegraInvalida("id da regra: minúsculas, dígitos e hífen (ex.: sem-service-locator)")
     if detector not in DETECTORES:
@@ -100,7 +126,7 @@ def registrar(pasta: Path, id_regra: str, detector: str, titulo: str, conserto: 
         raise RegraInvalida("título e conserto são obrigatórios: o conserto é o que o agente aplica ao reformar")
     regra = {"id": id_regra, "titulo": titulo.strip(), "escopo": (escopo or ESCOPO_PADRAO).strip(),
              "detector": detector, "conserto": conserto.strip(), "quem": quem,
-             "data": data or datetime.now(timezone.utc).strftime("%Y-%m-%d"), "ativa": True}
+             "data": data or datetime.now(timezone.utc).strftime("%Y-%m-%d"), "ativa": True, **parametros}
     decisoes = _decisoes(pasta)
     decisoes.setdefault("regras", {})[id_regra] = regra
     _gravar(pasta, decisoes)
@@ -148,6 +174,114 @@ def aplica(regra: dict, caminho: str) -> bool:
     return caminho.lower().endswith(".cs") and any(_casa(caminho, e) for e in escopos)
 
 
+# ---------------------------------------------------------------- contrato por papel
+def forma_base(texto: str) -> str:
+    """`Ns.IRequestHandler<CriarPedido, Result<Guid>>` → `IRequestHandler<,>`: nome simples e aridade genérica."""
+    t = re.sub(r"\s+", "", texto or "").removeprefix("global::")
+    if "<" not in t:
+        return t.split(".")[-1]
+    nome, argumentos = t.split("<", 1)
+    profundidade, virgulas = 0, 0
+    for c in argumentos[:-1]:
+        profundidade += c == "<"
+        profundidade -= c == ">"
+        virgulas += c == "," and profundidade == 0
+    return f"{nome.split('.')[-1]}<{',' * virgulas}>"
+
+
+def sufixo_do_papel(nome: str, sufixos: list[str] | None = None) -> str | None:
+    """O sufixo de papel mais longo que termina o nome (sem ser o nome inteiro)."""
+    candidatos = [s for s in (sufixos or SUFIXOS_PAPEL) if nome.endswith(s) and nome != s]
+    return max(candidatos, key=len) if candidatos else None
+
+
+def _formas_das_bases(nome: str, bases: list[str]) -> set[str]:
+    formas = {forma_base(b) for b in bases}
+    if f"I{nome}" in formas:
+        formas = (formas - {f"I{nome}"}) | {BASE_DO_NOME}
+    return formas
+
+
+def cumpre_contrato(nome: str, bases: list[str], declaracao: str, modificadores: list[str], contrato: dict) -> list[str]:
+    """O que falta ao tipo para cumprir o contrato; vazio quando cumpre."""
+    faltas = []
+    exigidas = contrato.get("bases") or []
+    if exigidas and not (_formas_das_bases(nome, bases) & set(exigidas)):
+        faltas.append("base " + " ou ".join(b.replace(BASE_DO_NOME, f"I{nome}") for b in exigidas))
+    if contrato.get("record") and declaracao != "record_declaration":
+        faltas.append("record")
+    if contrato.get("sealed") and declaracao == "class_declaration" and "sealed" not in modificadores:
+        faltas.append("sealed")
+    return faltas
+
+
+def propor_contratos(nos: list[dict]) -> list[dict]:
+    """Convenção dominante de cada papel no próprio repositório — proposta para o humano ratificar.
+
+    Papel = sufixo do nome. Entra o tipo de produção C# de topo (classe, record, struct), nem abstrato
+    nem estático, fora de teste e de código gerado. Proposta só com ≥5 membros e exigência que cobre
+    ≥70% deles. Bases: toda forma presente em ≥10% dos membros (mínimo 2, até 4 alternativas) — um
+    sufixo pode juntar papéis (`*Handler` de comando, de query e de evento) e cada um traz a sua base."""
+    from estrutura_codigo import gerado
+    tipos_por_id = {n["id"] for n in nos if n.get("tipo_declaracao_cs")}
+    grupos: dict[str, list[dict]] = {}
+    for n in nos:
+        arquivo = (n.get("arquivo") or "").replace("\\", "/")
+        if (n.get("lang") != "cs" or n.get("tipo_declaracao_cs") not in ("class_declaration", "record_declaration",
+                                                                           "struct_declaration")
+                or n.get("dono") in tipos_por_id or {"abstract", "static"} & set(n.get("modifiers") or [])
+                or RE_TESTE_ARQUIVO.search(arquivo) or gerado(arquivo)):
+            continue
+        nome = re.sub(r"<.*$", "", n.get("nome") or n["id"].split(".")[-1])
+        sufixo = sufixo_do_papel(nome)
+        if sufixo:
+            grupos.setdefault(sufixo, []).append({"nome": nome, "bases": n.get("bases") or [],
+                                                  "declaracao": n["tipo_declaracao_cs"],
+                                                  "modificadores": n.get("modifiers") or []})
+    propostas = []
+    for sufixo, membros in sorted(grupos.items()):
+        if len(membros) < MIN_MEMBROS_CONTRATO:
+            continue
+        total = len(membros)
+        formas = [_formas_das_bases(m["nome"], m["bases"]) for m in membros]
+        contagem: dict[str, int] = {}
+        for conjunto in formas:
+            for forma in conjunto:
+                contagem[forma] = contagem.get(forma, 0) + 1
+        escolhidas, cobertos = [], set()
+        for forma, quantos in sorted(contagem.items(), key=lambda x: (-x[1], x[0])):
+            if quantos < max(2, total * 0.1) or len(escolhidas) == 4:
+                break
+            escolhidas.append(forma)
+            cobertos |= {i for i, conjunto in enumerate(formas) if forma in conjunto}
+        contrato: dict = {"sufixos": [sufixo]}
+        if escolhidas and len(cobertos) / total >= MIN_COBERTURA_CONTRATO:
+            contrato["bases"] = escolhidas
+            contrato["cobertura_bases"] = round(len(cobertos) / total, 2)
+        classes = [m for m in membros if m["declaracao"] == "class_declaration"]
+        if classes and sum("sealed" in m["modificadores"] for m in classes) / len(classes) >= MIN_COBERTURA_CONTRATO:
+            contrato["sealed"] = True
+        if sum(m["declaracao"] == "record_declaration" for m in membros) / total >= MIN_COBERTURA_CONTRATO:
+            contrato["record"] = True
+        if not (contrato.get("bases") or contrato.get("sealed") or contrato.get("record")):
+            continue
+        fora = list(dict.fromkeys(m["nome"] for m in membros
+                                  if cumpre_contrato(m["nome"], m["bases"], m["declaracao"], m["modificadores"], contrato)))
+        propostas.append({**contrato, "sufixo": sufixo, "membros": total, "fora": fora})
+    return propostas
+
+
+def descrever_contrato(contrato: dict) -> str:
+    partes = []
+    if contrato.get("bases"):
+        partes.append("implementa " + " ou ".join(f"`{b}`" for b in contrato["bases"]))
+    if contrato.get("sealed"):
+        partes.append("`sealed`")
+    if contrato.get("record"):
+        partes.append("`record`")
+    return ", ".join(partes)
+
+
 # ---------------------------------------------------------------- detectores
 def _texto(no, src: bytes) -> str:
     return src[no.start_byte:no.end_byte].decode("utf-8", errors="replace") if no is not None else ""
@@ -157,6 +291,13 @@ def _nos(no):
     yield no
     for filho in no.children:
         yield from _nos(filho)
+
+
+def _ancestrais(no):
+    pai = no.parent
+    while pai is not None:
+        yield pai
+        pai = pai.parent
 
 
 def _metodo_que_contem(no):
@@ -212,7 +353,7 @@ def _e_tarefa(no, src: bytes, locais: set[str]) -> bool:
 
 
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
-             tipos_da_solucao: set[str] | None = None) -> list[tuple[int, str]]:
+             tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
     from estrutura_codigo import _parser
     cfg = cfg or config_regras(None)
@@ -289,6 +430,20 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
                 achar(no, f"dynamic em {_texto(pai, src)[:80]}")
         elif detector == "region" and t == "preproc_region":
             achar(no, _texto(no, src).strip())
+        elif detector == "contrato-papel" and t in ("class_declaration", "record_declaration", "struct_declaration"):
+            if regra is None or any(a.type in ("class_declaration", "record_declaration", "struct_declaration",
+                                               "interface_declaration") for a in _ancestrais(no)):
+                continue
+            modificadores = [_texto(c, src).strip() for c in no.children if c.type == "modifier"]
+            nome = _texto(no.child_by_field_name("name"), src)
+            todos_sufixos = cfg.get("_sufixos_contratos") or regra.get("sufixos") or []
+            if {"abstract", "static"} & set(modificadores) or sufixo_do_papel(nome, todos_sufixos) not in regra["sufixos"]:
+                continue
+            bases = [_texto(c, src) for lista in no.children if lista.type == "base_list"
+                     for c in lista.children if c.type not in (":", ",")]
+            faltas = cumpre_contrato(nome, bases, t, modificadores, regra)
+            if faltas:
+                achar(no.child_by_field_name("name") or no, f"{nome} sem {', '.join(faltas)}")
         elif detector == "mensageria-tecnologia" and t in ("using_directive", "qualified_name"):
             if t == "qualified_name" and no.parent is not None and no.parent.type in ("using_directive", "qualified_name"):
                 continue  # o using e o nome qualificado mais externo já respondem
@@ -303,9 +458,11 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
 def violacoes(texto: str, caminho: str, lista_regras: list[dict], cfg: dict | None = None,
               tipos_da_solucao: set[str] | None = None) -> dict[str, list[tuple[int, str]]]:
     """{id da regra: [(linha, trecho)]} das regras que se aplicam ao arquivo."""
-    cfg = cfg or config_regras(None)
+    cfg = dict(cfg or config_regras(None))
+    cfg["_sufixos_contratos"] = sorted({s for r in lista_regras if r.get("detector") == "contrato-papel"
+                                        for s in r.get("sufixos") or []})
     return {r["id"]: achados for r in lista_regras if aplica(r, caminho)
-            and (achados := detectar(texto, caminho, r["detector"], cfg, tipos_da_solucao))}
+            and (achados := detectar(texto, caminho, r["detector"], cfg, tipos_da_solucao, r))}
 
 
 def tipos_do_catalogo(pasta: Path) -> set[str] | None:

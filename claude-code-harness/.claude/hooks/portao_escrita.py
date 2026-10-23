@@ -81,6 +81,7 @@ DO_INSTALADOR = {
     "modelos-mapeamento.json",
     "dominio-mapeamento.json",
     "referencia-harness.md",
+    "exemplos-padrao.md",
     "checklist-sessao.md",
     "telemetria.md",
     "requirements.txt",

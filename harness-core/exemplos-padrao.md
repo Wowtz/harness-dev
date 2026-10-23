@@ -1,0 +1,1028 @@
+# Exemplos por papel — o norte em código (few-shot)
+
+Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
+
+1. o **exemplar canônico do repositório** (`harness_receita <papel>`) diz ONDE fica, COMO se registra e o idioma dos nomes;
+2. os **contratos ratificados** (`harness_arquitetura`, seção 8) dizem o que é obrigatório;
+3. este arquivo é o norte quando o repositório não tem o papel, ou quando o exemplar está fora do §12.
+
+Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial: por isso os marcadores `ICommand`/`IQuery` ficam no seu código, e a biblioteca de despacho vira detalhe.
+
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · configuracao-ef · consultas · evento-de-integracao · producer · consumer · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · angular-service · angular-component
+
+## marcadores (ICommand, IQuery e os handlers)
+
+Marcador próprio separa comando de consulta: o behavior de transação vale só para `ICommand`, o de cache só para `IQuery`, e a régua/contrato do harness reconhece o papel pelo tipo.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface ICommand<out TResposta> : IRequest<TResposta>
+{
+}
+```
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IQuery<out TResposta> : IRequest<TResposta>
+{
+}
+```
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface ICommandHandler<in TCommand, TResposta> : IRequestHandler<TCommand, TResposta>
+    where TCommand : ICommand<TResposta>
+{
+}
+```
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IQueryHandler<in TQuery, TResposta> : IRequestHandler<TQuery, TResposta>
+    where TQuery : IQuery<TResposta>
+{
+}
+```
+
+Não faça: handler que implementa `IRequestHandler` direto quando o repositório tem os marcadores; comando e consulta no mesmo tipo.
+
+## command
+
+Dado imutável, sem comportamento, um por intenção de mudança. Nome no imperativo + `Command`.
+
+```csharp
+namespace Loja.Application.Pedidos.AprovarPedido;
+
+public sealed record AprovarPedidoCommand(Guid PedidoId, Guid AprovadorId) : ICommand<Resultado>;
+```
+
+Não faça: `set` público; método no command; command que carrega a entidade inteira em vez dos ids.
+
+## query
+
+Dado imutável que pede uma leitura; responde com DTO de leitura, nunca com a entidade.
+
+```csharp
+namespace Loja.Application.Pedidos.ListarPedidosDoCliente;
+
+public sealed record ListarPedidosDoClienteQuery(Guid ClienteId, int Pagina = 1, int Tamanho = 20)
+    : IQuery<IReadOnlyList<PedidoResumo>>;
+```
+
+Não faça: query que devolve a entidade ou `IQueryable`; query com efeito colateral (gravar, publicar); paginação sem tamanho máximo.
+
+## handler-comando
+
+Uma responsabilidade: carrega o agregado, chama o método de intenção dele, salva uma vez. Regra de negócio fica na entidade; o handler orquestra.
+
+```csharp
+namespace Loja.Application.Pedidos.AprovarPedido;
+
+public sealed class AprovarPedidoCommandHandler(IPedidoRepository pedidos, IUnitOfWork unidadeDeTrabalho, TimeProvider relogio)
+    : ICommandHandler<AprovarPedidoCommand, Resultado>
+{
+    public async Task<Resultado> Handle(AprovarPedidoCommand comando, CancellationToken cancellationToken)
+    {
+        var pedido = await pedidos.ObterAsync(comando.PedidoId, cancellationToken);
+        if (pedido is null)
+        {
+            return Resultado.Falha($"Pedido {comando.PedidoId} não encontrado.");
+        }
+
+        pedido.Aprovar(comando.AprovadorId, relogio.GetUtcNow());
+        await unidadeDeTrabalho.SalvarAsync(cancellationToken);
+        return Resultado.Ok();
+    }
+}
+```
+
+Não faça: `if (pedido.Status == ...) pedido.Status = ...` no handler (regra fora da entidade); `SaveChanges` mais de uma vez; chamar outro handler pelo mediator de dentro de um handler.
+
+## handler-query
+
+Lê por uma abstração de consulta (ou projeção direta no banco), sem carregar agregado e sem rastreamento.
+
+```csharp
+namespace Loja.Application.Pedidos.ListarPedidosDoCliente;
+
+public sealed class ListarPedidosDoClienteQueryHandler(IPedidoConsultas consultas)
+    : IQueryHandler<ListarPedidosDoClienteQuery, IReadOnlyList<PedidoResumo>>
+{
+    public Task<IReadOnlyList<PedidoResumo>> Handle(ListarPedidosDoClienteQuery query, CancellationToken cancellationToken) =>
+        consultas.ListarPorClienteAsync(query.ClienteId, query.Pagina, query.Tamanho, cancellationToken);
+}
+```
+
+Não faça: carregar o agregado pelo repositório só para ler; `Include` e mapeamento em memória (projete com `Select`); `ToListAsync` antes do filtro; despachar outro handler pelo mediator de dentro do handler.
+
+## resultado
+
+Falha esperada de negócio volta como valor, não como exceção; exceção fica para o que é excepcional.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public sealed record Resultado(bool Sucesso, string? Erro)
+{
+    public static Resultado Ok() => new(true, null);
+
+    public static Resultado Falha(string erro) => new(false, erro);
+}
+```
+
+Não faça: `throw` para falha de negócio esperada (não encontrado, estado inválido); `null` como sinal de falha; `Resultado<object>` ou `dynamic`.
+
+## validator
+
+Um por command, só formato e obrigatoriedade; regra de negócio (estado do agregado) fica na entidade.
+
+```csharp
+namespace Loja.Application.Pedidos.AprovarPedido;
+
+public sealed class AprovarPedidoCommandValidator : AbstractValidator<AprovarPedidoCommand>
+{
+    public AprovarPedidoCommandValidator()
+    {
+        RuleFor(c => c.PedidoId).NotEmpty();
+        RuleFor(c => c.AprovadorId).NotEmpty();
+    }
+}
+```
+
+Não faça: consultar o banco no validator para regra de negócio (unicidade fica no índice único e no handler); validator que altera o command; a mesma validação repetida no controller.
+
+## behavior
+
+Transversal do pipeline: roda em todo despacho, antes do handler. Este interrompe com `ValidationException` (o tratador de exceções devolve 400) e o handler nem roda. Behavior de transação usa `where TRequest : ICommand<TResponse>` para envolver só comandos.
+
+```csharp
+namespace Loja.Application.Comportamentos;
+
+public sealed class ValidacaoBehavior<TRequest, TResponse>(IEnumerable<IValidator<TRequest>> validadores)
+    : IPipelineBehavior<TRequest, TResponse>
+    where TRequest : notnull
+{
+    public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+    {
+        var resultados = await Task.WhenAll(validadores.Select(v => v.ValidateAsync(request, cancellationToken)));
+        var falhas = resultados.SelectMany(r => r.Errors).ToList();
+        if (falhas.Count > 0)
+        {
+            throw new ValidationException(falhas);
+        }
+
+        return await next();
+    }
+}
+```
+
+Não faça: regra de negócio no behavior; `catch` que engole a exceção; transação aberta para query; ordem de registro ao acaso (a ordem do `AddOpenBehavior` é a ordem de execução).
+
+## entidade
+
+Raiz de agregado: identidade, comportamento e invariantes protegidas. Sem `set` público; mudança por método de intenção; criação por fábrica que entrega objeto válido; evento de domínio levantado aqui.
+
+```csharp
+namespace Loja.Domain.Pedidos;
+
+public sealed class Pedido : Entidade, IRaizDeAgregado
+{
+    private readonly List<ItemPedido> _itens = [];
+
+    private Pedido()
+    {
+    }
+
+    public Guid ClienteId { get; private set; }
+
+    public StatusPedido Status { get; private set; }
+
+    public DateTimeOffset CriadoEm { get; private set; }
+
+    public IReadOnlyList<ItemPedido> Itens => _itens;
+
+    public static Pedido Abrir(Guid clienteId, DateTimeOffset agora)
+    {
+        var pedido = new Pedido { Id = Guid.NewGuid(), ClienteId = clienteId, Status = StatusPedido.Aberto, CriadoEm = agora };
+        pedido.AdicionarEvento(new PedidoAberto(pedido.Id));
+        return pedido;
+    }
+
+    public void Aprovar(Guid aprovadorId, DateTimeOffset agora)
+    {
+        if (Status != StatusPedido.Aberto)
+        {
+            throw new RegraDeNegocioException($"Só pedido aberto pode ser aprovado; este está {Status}.");
+        }
+
+        Status = StatusPedido.Aprovado;
+        AdicionarEvento(new PedidoAprovado(Id, aprovadorId, agora));
+    }
+}
+```
+
+Base comum das entidades (no Domain):
+
+```csharp
+namespace Loja.Domain.Abstracoes;
+
+public abstract class Entidade
+{
+    private readonly List<IEventoDeDominio> _eventos = [];
+
+    public Guid Id { get; protected set; }
+
+    public IReadOnlyList<IEventoDeDominio> Eventos => _eventos;
+
+    public void LimparEventos() => _eventos.Clear();
+
+    protected void AdicionarEvento(IEventoDeDominio evento) => _eventos.Add(evento);
+}
+```
+
+```csharp
+namespace Loja.Domain.Abstracoes;
+
+public interface IRaizDeAgregado
+{
+}
+```
+
+Não faça: `pedido.Status = StatusPedido.Aprovado` fora da entidade; coleção exposta como `List<T>` mutável; referência de objeto para outro agregado (use o Id); entidade que conhece DbContext, HTTP ou configuração.
+
+## objeto-de-valor
+
+Imutável, igualdade por valor, válido desde a criação. Substitui primitivo solto para conceito de negócio.
+
+```csharp
+namespace Loja.Domain.Clientes;
+
+public sealed record Cpf
+{
+    private Cpf(string numero) => Numero = numero;
+
+    public string Numero { get; }
+
+    public static Cpf Criar(string valor)
+    {
+        var numero = new string(valor.Where(char.IsDigit).ToArray());
+        if (numero.Length != 11)
+        {
+            throw new ArgumentException("CPF deve ter 11 dígitos.", nameof(valor));
+        }
+
+        return new Cpf(numero);
+    }
+
+    public override string ToString() => Numero;
+}
+```
+
+Não faça: `set` público ou construtor público sem validação; igualdade por referência (`class` sem `record`); objeto de valor com Id; `string`/`decimal` solto onde o conceito tem regra (CPF, dinheiro, e-mail).
+
+## evento-de-dominio
+
+Fato no passado, levantado pelo agregado, publicado pela unidade de trabalho no commit. Nome no particípio, sem sufixo técnico.
+
+```csharp
+namespace Loja.Domain.Pedidos;
+
+public sealed record PedidoAprovado(Guid PedidoId, Guid AprovadorId, DateTimeOffset AprovadoEm) : IEventoDeDominio;
+```
+
+```csharp
+namespace Loja.Domain.Abstracoes;
+
+public interface IEventoDeDominio : INotification
+{
+}
+```
+
+O despacho: a unidade de trabalho lê `Eventos` das entidades rastreadas, limpa a lista, salva e publica cada evento pelo mediator. Decida (e registre como decisão de arquitetura) se publica antes do commit, na mesma transação — o eShop faz assim —, ou depois dele com outbox.
+
+Não faça: evento no imperativo (`AprovarPedido`) — isso é command; evento que carrega a entidade inteira (leve os ids e os valores do fato); publicar direto do handler em vez de levantar no agregado.
+
+## handler-evento
+
+Reage a um evento de domínio; um efeito por handler; nome diz a reação.
+
+```csharp
+namespace Loja.Application.Pedidos.Eventos;
+
+public sealed class AoAprovarPedidoNotificarCliente(INotificador notificador) : INotificationHandler<PedidoAprovado>
+{
+    public Task Handle(PedidoAprovado evento, CancellationToken cancellationToken) =>
+        notificador.PedidoAprovadoAsync(evento.PedidoId, cancellationToken);
+}
+```
+
+Não faça: um handler com vários efeitos; depender da ordem entre handlers do mesmo evento; alterar outro agregado na mesma transação sem decisão de arquitetura registrada.
+
+## servico-de-dominio
+
+Só quando a regra envolve mais de um agregado e não pertence a nenhum; sem estado, sem I/O.
+
+```csharp
+namespace Loja.Domain.Precos;
+
+public sealed class CalculadoraDeFrete
+{
+    public decimal Calcular(Endereco destino, decimal pesoKg) =>
+        destino.Estado == "SP" ? 10m + pesoKg * 0.5m : 20m + pesoKg * 0.8m;
+}
+```
+
+Não faça: repositório, `HttpClient` ou `DbContext` no serviço de domínio; mover para serviço regra que cabe numa entidade (domínio anêmico); sufixo `Manager`/`Helper`/`Util`.
+
+## repositorio
+
+Um por raiz de agregado; interface no Domain, implementação na Infrastructure; devolve o agregado, nunca `IQueryable`.
+
+```csharp
+namespace Loja.Domain.Pedidos;
+
+public interface IPedidoRepository
+{
+    Task<Pedido?> ObterAsync(Guid id, CancellationToken cancellationToken);
+
+    void Adicionar(Pedido pedido);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Pedidos;
+
+public sealed class PedidoRepository(LojaDbContext contexto) : IPedidoRepository
+{
+    public Task<Pedido?> ObterAsync(Guid id, CancellationToken cancellationToken) =>
+        contexto.Pedidos.Include(p => p.Itens).FirstOrDefaultAsync(p => p.Id == id, cancellationToken);
+
+    public void Adicionar(Pedido pedido) => contexto.Pedidos.Add(pedido);
+}
+```
+
+Não faça: repositório genérico exposto à aplicação; método `Salvar` no repositório (é da unidade de trabalho); repositório para entidade que não é raiz.
+
+## unidade-de-trabalho
+
+Um commit por comando. O próprio DbContext implementa.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IUnitOfWork
+{
+    Task SalvarAsync(CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure;
+
+public sealed class LojaDbContext(DbContextOptions<LojaDbContext> options) : DbContext(options), IUnitOfWork
+{
+    public DbSet<Pedido> Pedidos => Set<Pedido>();
+
+    public async Task SalvarAsync(CancellationToken cancellationToken) => await SaveChangesAsync(cancellationToken);
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+        modelBuilder.ApplyConfigurationsFromAssembly(typeof(LojaDbContext).Assembly);
+}
+```
+
+Não faça: `SaveChanges` dentro do repositório ou em laço; dois commits no mesmo comando; transação manual quando um `SaveChanges` basta.
+
+## configuracao-ef
+
+Uma por entidade, fora da entidade (o domínio não conhece EF).
+
+```csharp
+namespace Loja.Infrastructure.Pedidos;
+
+public sealed class PedidoConfiguration : IEntityTypeConfiguration<Pedido>
+{
+    public void Configure(EntityTypeBuilder<Pedido> builder)
+    {
+        builder.ToTable("Pedidos");
+        builder.HasKey(p => p.Id);
+        builder.Property(p => p.Status).HasConversion<string>().HasMaxLength(20);
+        builder.HasMany(p => p.Itens).WithOne().HasForeignKey("PedidoId");
+        builder.Navigation(p => p.Itens).UsePropertyAccessMode(PropertyAccessMode.Field);
+    }
+}
+```
+
+`HasQueryFilter` aqui filtra TODA consulta da entidade (soft delete, tenant): é armadilha — o harness a lista em `transversais.md`.
+
+Não faça: atributo de EF (`[Table]`, `[Column]`) na entidade de domínio; `HasQueryFilter` sem a decisão registrada; `HasConversion` em coluna usada em filtro sem conferir o SQL gerado.
+
+## consultas
+
+Lado de leitura do CQRS: interface na Application, implementação na Infrastructure com `AsNoTracking`, projeção para DTO, filtro e paginação no banco.
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public interface IPedidoConsultas
+{
+    Task<IReadOnlyList<PedidoResumo>> ListarPorClienteAsync(Guid clienteId, int pagina, int tamanho, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public sealed record PedidoResumo(Guid Id, decimal Total, StatusPedido Status);
+```
+
+```csharp
+namespace Loja.Infrastructure.Pedidos;
+
+public sealed class PedidoConsultas(LojaDbContext contexto) : IPedidoConsultas
+{
+    public async Task<IReadOnlyList<PedidoResumo>> ListarPorClienteAsync(
+        Guid clienteId, int pagina, int tamanho, CancellationToken cancellationToken) =>
+        await contexto.Pedidos
+            .AsNoTracking()
+            .Where(p => p.ClienteId == clienteId)
+            .OrderByDescending(p => p.CriadoEm)
+            .Skip((pagina - 1) * tamanho)
+            .Take(tamanho)
+            .Select(p => new PedidoResumo(p.Id, p.Itens.Sum(i => i.Preco * i.Quantidade), p.Status))
+            .ToListAsync(cancellationToken);
+}
+```
+
+Não faça: `ToListAsync()` antes do `Where`; `Include` em leitura (projete); consulta dentro de laço (N+1); método C# próprio dentro do `Where` (não traduz para SQL); `Count() > 0` (use `AnyAsync`). Tabela grande: pagine por chave, não por `Skip` profundo. Otimize só com o SQL gerado (`ToQueryString()`) e o plano medidos.
+
+## evento-de-integracao
+
+Contrato público entre serviços: `record` imutável, só dados primitivos/serializáveis, versionado por nome (`PedidoAprovadoV2`), publicado por outbox para não perder mensagem quando o commit passa e o broker falha.
+
+```csharp
+namespace Loja.Contratos.Pedidos;
+
+public sealed record PedidoAprovadoIntegrationEvent(Guid PedidoId, Guid ClienteId, DateTimeOffset AprovadoEm);
+```
+
+Não faça: reaproveitar o evento de domínio como evento de integração; entidade ou objeto de valor dentro do contrato; alterar campo existente (crie a versão nova); publicar depois do commit sem outbox.
+
+## producer
+
+Publicação atrás de uma interface da Application; a tecnologia do broker fica na Infrastructure.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IPublicadorDeEventos
+{
+    Task PublicarAsync<TEvento>(TEvento evento, CancellationToken cancellationToken)
+        where TEvento : class;
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Mensageria;
+
+public sealed class PublicadorMassTransit(IPublishEndpoint publicador) : IPublicadorDeEventos
+{
+    public Task PublicarAsync<TEvento>(TEvento evento, CancellationToken cancellationToken)
+        where TEvento : class =>
+        publicador.Publish(evento, cancellationToken);
+}
+```
+
+Uso no handler de evento de domínio: `await publicador.PublicarAsync(new PedidoAprovadoIntegrationEvent(...), cancellationToken);`. Não faça: SDK do broker (RabbitMQ.Client, Confluent.Kafka) fora do pacote de mensageria.
+
+## consumer
+
+Fino e idempotente: traduz a mensagem num command e despacha. A regra fica no handler.
+
+```csharp
+namespace Loja.Infrastructure.Mensageria;
+
+public sealed class PagamentoConfirmadoConsumer(ISender sender) : IConsumer<PagamentoConfirmadoIntegrationEvent>
+{
+    public Task Consume(ConsumeContext<PagamentoConfirmadoIntegrationEvent> context) =>
+        sender.Send(new ConfirmarPagamentoCommand(context.Message.PedidoId, context.Message.PagamentoId), context.CancellationToken);
+}
+```
+
+Idempotência: o handler ignora mensagem já processada (id da mensagem guardado, ou estado do agregado que já reflete o efeito). Não faça: lógica de negócio no consumer; `catch` que engole e confirma a mensagem.
+
+## worker
+
+Laço em segundo plano (`BackgroundService`): é singleton, então abre um escopo por iteração; espera com `PeriodicTimer`; respeita o `stoppingToken`; uma falha numa iteração é logada e não derruba o laço.
+
+```csharp
+namespace Loja.Infrastructure.Trabalhos;
+
+public sealed class ExpirarPedidosWorker(
+    IServiceScopeFactory fabricaDeEscopo, TimeProvider relogio, ILogger<ExpirarPedidosWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var intervalo = new PeriodicTimer(TimeSpan.FromMinutes(5), relogio);
+        while (await intervalo.WaitForNextTickAsync(stoppingToken))
+        {
+            await ExecutarIteracaoAsync(stoppingToken);
+        }
+    }
+
+    private async Task ExecutarIteracaoAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await using var escopo = fabricaDeEscopo.CreateAsyncScope();
+            var sender = escopo.ServiceProvider.GetRequiredService<ISender>();
+            await sender.Send(new ExpirarPedidosVencidosCommand(relogio.GetUtcNow()), stoppingToken);
+        }
+        catch (Exception excecao) when (excecao is not OperationCanceledException)
+        {
+            logger.LogError(excecao, "Falha ao expirar pedidos vencidos");
+        }
+    }
+}
+```
+
+Registro: `services.AddHostedService<ExpirarPedidosWorker>();`. O `GetRequiredService` no escopo do worker é o uso que a própria Microsoft documenta para serviço scoped dentro de `BackgroundService`; com a regra `service-locator` ativa, registre `regra-adiada:<id>` para o arquivo.
+
+Não faça: serviço scoped no construtor do worker (ele é singleton); `while (true)` com `Task.Delay` sem o token; exceção escapando do `ExecuteAsync` (desde o .NET 6 derruba o host); regra de negócio dentro do laço.
+
+## job
+
+Tarefa agendada (cron) com biblioteca de agendamento: o job só despacha o command.
+
+```csharp
+namespace Loja.Infrastructure.Trabalhos;
+
+[DisallowConcurrentExecution]
+public sealed class FecharCaixaDiarioJob(ISender sender) : IJob
+{
+    public Task Execute(IJobExecutionContext context) =>
+        sender.Send(new FecharCaixaDiarioCommand(), context.CancellationToken);
+}
+```
+
+Não faça: regra de negócio no job; job sem `[DisallowConcurrentExecution]` quando duas execuções juntas corrompem dado; `DateTime.Now` no cálculo (use `TimeProvider`).
+
+## controller
+
+Só despacha: recebe, monta o command, manda, traduz o resultado em HTTP. Sem regra, sem repositório.
+
+```csharp
+namespace Loja.Api.Pedidos;
+
+[ApiController]
+[Route("api/pedidos")]
+public sealed class PedidosController(ISender sender) : ControllerBase
+{
+    [HttpPost("{id:guid}/aprovacao")]
+    public async Task<IActionResult> Aprovar(Guid id, AprovarPedidoRequest corpo, CancellationToken cancellationToken)
+    {
+        var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
+        return resultado.Sucesso ? NoContent() : Problem(resultado.Erro, statusCode: StatusCodes.Status422UnprocessableEntity);
+    }
+}
+```
+
+Não faça: repositório, `DbContext` ou regra no controller; `try/catch` por ação (o tratador de exceções decide); devolver a entidade; rota ou verbo fora do padrão dos vizinhos.
+
+## endpoint
+
+API mínima agrupada por recurso, com `TypedResults` (o tipo da resposta vai para o OpenAPI).
+
+```csharp
+namespace Loja.Api.Pedidos;
+
+public static class PedidosEndpoints
+{
+    public static RouteGroupBuilder MapPedidos(this IEndpointRouteBuilder app)
+    {
+        var grupo = app.MapGroup("/api/pedidos");
+        grupo.MapPost("/{id:guid}/aprovacao", AprovarAsync);
+        return grupo;
+    }
+
+    private static async Task<Results<NoContent, ProblemHttpResult>> AprovarAsync(
+        Guid id, AprovarPedidoRequest corpo, ISender sender, CancellationToken cancellationToken)
+    {
+        var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
+        return resultado.Sucesso
+            ? TypedResults.NoContent()
+            : TypedResults.Problem(resultado.Erro, statusCode: StatusCodes.Status422UnprocessableEntity);
+    }
+}
+```
+
+Não faça: lambda longa dentro do `MapPost` (extraia para método estático); `Results` sem tipo; endpoint do recurso fora do grupo dele.
+
+## middleware
+
+Roda em toda requisição, na ordem do `Program.cs`. `IMiddleware` precisa de registro no DI.
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public sealed class CorrelacaoMiddleware : IMiddleware
+{
+    public Task InvokeAsync(HttpContext context, RequestDelegate next)
+    {
+        var correlacao = context.Request.Headers["X-Correlation-Id"].FirstOrDefault() ?? Guid.NewGuid().ToString("N");
+        context.Response.Headers["X-Correlation-Id"] = correlacao;
+        return next(context);
+    }
+}
+```
+
+Registro: `services.AddTransient<CorrelacaoMiddleware>();` e `app.UseMiddleware<CorrelacaoMiddleware>();`.
+
+Não faça: regra de negócio no middleware; ler o corpo sem `EnableBuffering`; serviço scoped no construtor de middleware por convenção (use `IMiddleware` ou parâmetro do `InvokeAsync`).
+
+## filtro-endpoint
+
+Envolve endpoint mínimo: pode curto-circuitar (aqui, 400 de validação antes do endpoint).
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public sealed class ValidacaoFiltro<T>(IValidator<T> validador) : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var argumento = context.Arguments.OfType<T>().FirstOrDefault();
+        if (argumento is not null)
+        {
+            var resultado = await validador.ValidateAsync(argumento, context.HttpContext.RequestAborted);
+            if (!resultado.IsValid)
+            {
+                return TypedResults.ValidationProblem(resultado.ToDictionary());
+            }
+        }
+
+        return await next(context);
+    }
+}
+```
+
+Não faça: regra de negócio no filtro; a mesma validação no filtro e no endpoint.
+
+## tratador-de-excecao
+
+Um lugar decide status e corpo de todo erro (`ProblemDetails`); nunca devolva 200 para erro, nunca vaze detalhe interno no 500.
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public sealed class TratadorDeExcecoes(ILogger<TratadorDeExcecoes> logger) : IExceptionHandler
+{
+    public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
+    {
+        var (status, titulo) = exception switch
+        {
+            ValidationException => (StatusCodes.Status400BadRequest, "Requisição inválida"),
+            RegraDeNegocioException => (StatusCodes.Status422UnprocessableEntity, "Regra de negócio violada"),
+            _ => (StatusCodes.Status500InternalServerError, "Erro inesperado"),
+        };
+        if (status == StatusCodes.Status500InternalServerError)
+        {
+            logger.LogError(exception, "Erro não tratado em {Caminho}", httpContext.Request.Path);
+        }
+
+        httpContext.Response.StatusCode = status;
+        var detalhe = status == StatusCodes.Status500InternalServerError ? null : exception.Message;
+        await httpContext.Response.WriteAsJsonAsync(new ProblemDetails { Status = status, Title = titulo, Detail = detalhe }, cancellationToken);
+        return true;
+    }
+}
+```
+
+Registro: `services.AddExceptionHandler<TratadorDeExcecoes>(); services.AddProblemDetails();` e `app.UseExceptionHandler();`.
+
+Não faça: `try/catch` no controller para montar resposta; `ex.Message` ou stack trace no corpo do 500; `catch (Exception)` que engole e devolve 200.
+
+## cliente-http
+
+Cliente tipado atrás de interface da Application; `HttpClient` vem do `IHttpClientFactory` (nunca `new HttpClient()`); resiliência no registro.
+
+```csharp
+namespace Loja.Application.Pagamentos;
+
+public interface IPagamentoClient
+{
+    Task<PagamentoDto?> ObterAsync(Guid pagamentoId, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Pagamentos;
+
+public sealed class PagamentoClient(HttpClient http) : IPagamentoClient
+{
+    public Task<PagamentoDto?> ObterAsync(Guid pagamentoId, CancellationToken cancellationToken) =>
+        http.GetFromJsonAsync<PagamentoDto>($"pagamentos/{pagamentoId}", cancellationToken);
+}
+```
+
+Registro (no `AddInfrastructure`):
+
+```csharp
+services.AddHttpClient<IPagamentoClient, PagamentoClient>((provedor, http) =>
+    {
+        var opcoes = provedor.GetRequiredService<IOptions<PagamentoOptions>>().Value;
+        http.BaseAddress = new Uri(opcoes.UrlBase);
+    })
+    .AddStandardResilienceHandler();
+```
+
+Retry repete a chamada: para POST/PUT não idempotente, desligue o retry de métodos inseguros na configuração de resiliência ou mande chave de idempotência.
+
+Não faça: `new HttpClient()` ou `HttpClient` estático; URL fixa no código (vai em options); `.Result`/`.Wait()`; retry em POST não idempotente.
+
+## options
+
+Configuração tipada, validada na subida (falha cedo, não na primeira requisição).
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+
+namespace Loja.Infrastructure.Pagamentos;
+
+public sealed class PagamentoOptions
+{
+    [Required]
+    [Url]
+    public required string UrlBase { get; init; }
+
+    [Range(1, 60)]
+    public int TimeoutSegundos { get; init; } = 10;
+}
+```
+
+Registro: `services.AddOptions<PagamentoOptions>().BindConfiguration("Pagamento").ValidateDataAnnotations().ValidateOnStart();`. Segredo nunca em `appsettings.json` versionado.
+
+Não faça: `configuration["chave"]` espalhado no código; options sem validação na subida; `IOptionsSnapshot` injetado em singleton.
+
+## health-check
+
+Verifica a dependência de verdade (banco, broker), barato e com timeout; liveness separado de readiness.
+
+```csharp
+namespace Loja.Infrastructure.Saude;
+
+public sealed class BancoHealthCheck(LojaDbContext contexto) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default) =>
+        await contexto.Database.CanConnectAsync(cancellationToken)
+            ? HealthCheckResult.Healthy()
+            : HealthCheckResult.Unhealthy("Banco inacessível");
+}
+```
+
+Não faça: health check que faz trabalho pesado ou grava; a mesma rota para liveness e readiness quando o orquestrador distingue os dois; detalhe interno exposto sem autenticação.
+
+## autorizacao
+
+Regra de acesso por recurso num handler de autorização, não espalhada em `if` no controller.
+
+```csharp
+namespace Loja.Api.Autorizacao;
+
+public sealed class DonoDoPedidoRequirement : IAuthorizationRequirement
+{
+}
+```
+
+```csharp
+namespace Loja.Api.Autorizacao;
+
+public sealed class DonoDoPedidoHandler : AuthorizationHandler<DonoDoPedidoRequirement, Pedido>
+{
+    protected override Task HandleRequirementAsync(
+        AuthorizationHandlerContext context, DonoDoPedidoRequirement requirement, Pedido pedido)
+    {
+        if (context.User.FindFirstValue(ClaimTypes.NameIdentifier) == pedido.ClienteId.ToString())
+        {
+            context.Succeed(requirement);
+        }
+
+        return Task.CompletedTask;
+    }
+}
+```
+
+Não faça: `if` de dono do recurso no controller ou no handler; papel comparado por string espalhada (use política com nome); confiar no id que vem no corpo da requisição em vez da claim.
+
+## hub
+
+SignalR tipado: o contrato do cliente é uma interface, nada de nome de método em string.
+
+```csharp
+namespace Loja.Api.TempoReal;
+
+public interface IPedidosCliente
+{
+    Task PedidoAtualizado(Guid pedidoId, string status);
+}
+```
+
+```csharp
+namespace Loja.Api.TempoReal;
+
+public sealed class PedidosHub : Hub<IPedidosCliente>
+{
+}
+```
+
+Envio de fora do hub: `IHubContext<PedidosHub, IPedidosCliente>` injetado → `hub.Clients.Group($"pedido-{id}").PedidoAtualizado(id, status)`.
+
+Não faça: `Clients.All.SendAsync("NomeEmString", ...)`; regra de negócio no hub; estado em campo do hub (a instância é descartada a cada chamada).
+
+## mapeamento
+
+Mapeamento explícito (método de extensão): campo novo não vaza nem some em silêncio, e o compilador acusa.
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public static class PedidoMapeamento
+{
+    public static PedidoDto ParaDto(this Pedido pedido) =>
+        new(pedido.Id, pedido.Status.ToString(), pedido.Itens.Count);
+}
+```
+
+Não faça: mapeador por convenção que esconde campo novo (e o AutoMapper agora tem licença comercial); mapeamento dentro do controller; carregar o agregado para mapear em memória o que a consulta podia projetar.
+
+## usuario-atual
+
+Quem está logado é abstração da Application; a Web implementa com o `HttpContext`.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IUsuarioAtual
+{
+    Guid? Id { get; }
+}
+```
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public sealed class UsuarioAtual(IHttpContextAccessor acessor) : IUsuarioAtual
+{
+    public Guid? Id =>
+        Guid.TryParse(acessor.HttpContext?.User.FindFirstValue(ClaimTypes.NameIdentifier), out var id) ? id : null;
+}
+```
+
+Não faça: `IHttpContextAccessor` na Application ou no domínio; claim lida em vários lugares; id do usuário vindo do corpo da requisição.
+
+## relogio
+
+`TimeProvider` (já vem no .NET) é a abstração do relógio: `relogio.GetUtcNow()`; registro `services.AddSingleton(TimeProvider.System)`; no teste, `FakeTimeProvider`. Não faça: `DateTime.Now`/`DateTime.UtcNow` direto no código; uma interface `IRelogio` própria.
+
+## registro-di
+
+Um método de extensão por camada; o `Program.cs` só chama os três.
+
+```csharp
+namespace Microsoft.Extensions.DependencyInjection;
+
+public static class DependencyInjection
+{
+    public static IServiceCollection AddApplication(this IServiceCollection services)
+    {
+        var assembly = typeof(DependencyInjection).Assembly;
+        services.AddMediatR(configuracao => configuracao.RegisterServicesFromAssembly(assembly));
+        services.AddValidatorsFromAssembly(assembly);
+        services.AddTransient(typeof(IPipelineBehavior<,>), typeof(ValidacaoBehavior<,>));
+        return services;
+    }
+}
+```
+
+```csharp
+var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddApplication();
+builder.Services.AddInfrastructure(builder.Configuration);
+builder.Services.AddApi();
+var app = builder.Build();
+app.UseExceptionHandler();
+app.MapPedidos();
+app.Run();
+```
+
+Não faça: registro espalhado no `Program.cs`; projeto "IoC" à parte; `BuildServiceProvider()` dentro do registro; scoped injetado em singleton.
+
+## teste-unitario
+
+Nome `Metodo_Cenario_Resultado`, Arrange/Act/Assert separados por linha em branco, um comportamento por teste, critério do trabalho no `Trait` (o `--fechamento` confere).
+
+```csharp
+namespace Loja.Application.Tests.Pedidos;
+
+public sealed class AprovarPedidoCommandHandlerTests
+{
+    [Fact]
+    [Trait("Criterio", "C1")]
+    public async Task Handle_PedidoAberto_AprovaELevantaEvento()
+    {
+        var relogio = new FakeTimeProvider(new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero));
+        var pedido = Pedido.Abrir(Guid.NewGuid(), relogio.GetUtcNow());
+        var repositorio = new PedidoRepositoryEmMemoria(pedido);
+        var handler = new AprovarPedidoCommandHandler(repositorio, repositorio, relogio);
+
+        var resultado = await handler.Handle(new AprovarPedidoCommand(pedido.Id, Guid.NewGuid()), CancellationToken.None);
+
+        Assert.True(resultado.Sucesso);
+        Assert.Equal(StatusPedido.Aprovado, pedido.Status);
+        Assert.Contains(pedido.Eventos, e => e is PedidoAprovado);
+    }
+}
+```
+
+Dublê de teste: classe pequena em memória que implementa a interface (ou a biblioteca de mock que o repositório já usa). Não faça: teste que só confere que o mock foi chamado; `Thread.Sleep`; teste dependente de ordem.
+
+## teste-integracao
+
+API de verdade em memória (`WebApplicationFactory`), banco de teste (Testcontainers ou o que o repositório usa), só pela fronteira HTTP.
+
+```csharp
+namespace Loja.Api.Tests;
+
+public sealed class PedidosApiTests(WebApplicationFactory<Program> fabrica) : IClassFixture<WebApplicationFactory<Program>>
+{
+    [Fact]
+    [Trait("Criterio", "C2")]
+    public async Task Aprovar_PedidoInexistente_Retorna422()
+    {
+        var cliente = fabrica.CreateClient();
+
+        var resposta = await cliente.PostAsJsonAsync($"/api/pedidos/{Guid.NewGuid()}/aprovacao", new { AprovadorId = Guid.NewGuid() });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, resposta.StatusCode);
+    }
+}
+```
+
+Com top-level statements, a API expõe `public partial class Program` para a fábrica; marque-a com `[ExcludeFromCodeCoverage]` (o validador entende).
+
+Não faça: provedor em memória do EF para testar consulta (traduz diferente do banco real); teste que depende da ordem de outro; chamar o handler direto (isso é teste unitário).
+
+## angular-service
+
+HTTP e regra ficam no service; devolve `Observable` tipado; quem assina é o template.
+
+```ts
+@Injectable({ providedIn: 'root' })
+export class PedidosService {
+  private readonly http = inject(HttpClient);
+
+  listarDoCliente(clienteId: string, pagina = 1): Observable<PedidoResumo[]> {
+    return this.http.get<PedidoResumo[]>(`/api/clientes/${clienteId}/pedidos`, { params: { pagina } });
+  }
+}
+```
+
+Não faça: `subscribe` dentro do service (devolva o `Observable`); `any` no retorno; URL base fixa no código (vai no `environment` ou num interceptor); `HttpClient` usado direto pelo componente.
+
+## angular-component
+
+Componente apresenta: `OnPush`, `async` pipe (sem `subscribe` manual), controle de fluxo novo do template, nada de `any`.
+
+```ts
+@Component({
+  selector: 'app-pedidos-do-cliente',
+  standalone: true,
+  imports: [AsyncPipe, CurrencyPipe],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    @if (pedidos$ | async; as pedidos) {
+      @for (pedido of pedidos; track pedido.id) {
+        <p>{{ pedido.total | currency: 'BRL' }} — {{ pedido.status }}</p>
+      } @empty {
+        <p>Nenhum pedido.</p>
+      }
+    }
+  `,
+})
+export class PedidosDoClienteComponent implements OnInit {
+  @Input({ required: true }) clienteId!: string;
+
+  private readonly pedidosService = inject(PedidosService);
+
+  pedidos$!: Observable<PedidoResumo[]>;
+
+  ngOnInit(): void {
+    this.pedidos$ = this.pedidosService.listarDoCliente(this.clienteId);
+  }
+}
+```
+
+Não faça: `subscribe` no componente sem `takeUntilDestroyed`; regra de negócio ou URL no componente; estado mutável compartilhado sem signal/serviço.

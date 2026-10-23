@@ -168,7 +168,7 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - `harness_preflight` no início de toda tarefa. `obsoleto` → diga o motivo e peça o pipeline; não conclua sobre gerado velho. Envelope pendente vem antes de tudo.
 - Vários repositórios abertos, ou workspace que não é o repo: `harness_usar <caminho>` uma vez, e as demais ferramentas seguem sem `raiz`.
 - Localize com `harness_buscar` (2–6 termos de negócio; o vocabulário expande). Aprofunde com `harness_no`. Abra código só nos `arquivo:linha` devolvidos.
-- "Como se cria X aqui": `harness_receita`. "Como funciona X": `harness_fluxo` + `harness_regras`. "O que quebra": `harness_impacto`. Risco: `harness_saude`. Outro repo: `harness_topologia`.
+- "Como se cria X aqui": `harness_receita` (com `nome=` sai o esqueleto do novo tipo) e, para a forma de referência do papel, `harness_exemplo`. "Como funciona X": `harness_fluxo` + `harness_regras`. "O que quebra": `harness_impacto`. Risco: `harness_saude`. Outro repo: `harness_topologia`.
 - Procedência antes de afirmar comportamento: `harness_simbolo_plano` (`estado`, `tier`, `piso_tier`, evidências) e `harness_cobertura` (os cinco buckets, o marco de suficiência). `estado=revisado` é o bucket `lido`; `estado=lido` não existe. O que falta ler sai de `harness_fila`, e o domínio dos eixos de `harness_taxonomia`. O dossiê vem de `harness_trabalhos <slug>`.
 - Não use `grep`/`Select-String` nos JSONs do harness: as ferramentas existem para isso, são estruturadas e não passam por aprovação.
 

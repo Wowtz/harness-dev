@@ -859,17 +859,115 @@ def harness_impacto(simbolo: str, raiz: Optional[str] = None, profundidade: int 
     r = raiz_de(raiz)
     return cortar(rodar(r, "extrair.py", "--impacto", simbolo, "--profundidade", str(profundidade)))
 
+SUFIXOS_RADICAL = ("IntegrationEventHandler", "DomainEventHandler", "NotificationHandler", "CommandHandler", "QueryHandler",
+                   "EventHandler", "IntegrationEvent", "DomainEvent", "Notification", "Controller", "Endpoints", "Endpoint",
+                   "Repository", "Repositorio", "Consumer", "Producer", "Publisher", "Validator", "Behavior", "Behaviour",
+                   "Middleware", "Service", "Servico", "Handler", "Command", "Comando", "Query", "Consulta", "Worker", "Job",
+                   "Client", "Cliente", "Gateway", "Adapter", "Component", "Hub", "Event", "Options", "Mapper", "Profile")
+
+
+def _radical(nome: str) -> tuple[str, str]:
+    sufixo = next((s for s in sorted(SUFIXOS_RADICAL, key=len, reverse=True) if nome.endswith(s) and nome != s), "")
+    return nome[:len(nome) - len(sufixo)], sufixo
+
+
+def _formas(radical: str) -> list[str]:
+    """PascalCase, camelCase e kebab-case: o mesmo radical no tipo, no campo e no arquivo Angular."""
+    kebab = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", radical).lower()
+    return [radical, radical[:1].lower() + radical[1:], kebab]
+
+
+def _trocar_radical(texto: str, velho: str, novo: str) -> str:
+    """Troca o radical só onde ele é palavra inteira do identificador: `Order` troca em `IOrderRepository`,
+    `OrderId` e `_order`, e não em `OrderingContext`, `Orders` nem `CreateOrder`."""
+    for a, b in zip(_formas(velho), _formas(novo)):
+        if a:
+            texto = re.sub(r"(?<![a-z\-])" + re.escape(a) + r"(?![a-z])", lambda _m, b=b: b, texto)
+    return texto
+
+
+def _contratos_ratificados(h: Path) -> list[dict]:
+    regras = ((js(h / "decisoes-arquitetura.json") or {}).get("regras") or {}).values()
+    return [r for r in regras if r.get("detector") == "contrato-papel" and r.get("ativa", True)]
+
+
+def _descrever_contrato(c: dict, nome: str) -> str:
+    partes = []
+    if c.get("bases"):
+        partes.append("implementa " + " ou ".join(f"`{b.replace('{Nome}', nome)}`" for b in c["bases"]))
+    if c.get("sealed"):
+        partes.append("`sealed`")
+    if c.get("record"):
+        partes.append("`record`")
+    return ", ".join(partes)
+
+
+def _esqueleto_com_nome(bloco: str, nome: str, h: Path) -> list:
+    m = re.search(r"^- exemplar: `([^`]+)` · id `[^`]+` — ([^\n]+?):(\d+)", bloco, re.M)
+    if not m:
+        return ["", "esqueleto com nome: a receita não tem exemplar — não há forma para copiar; pergunte ao time."]
+    nome_ex, arquivo_ex = m.group(1), m.group(2)
+    radical_ex, sufixo = _radical(nome_ex)
+    radical_novo, _ = _radical(nome.strip())
+    completo = radical_novo + sufixo
+    L = ["", f"## Esqueleto para `{completo}` (forma do exemplar `{nome_ex}`)"]
+    if not radical_ex or radical_ex == radical_novo:
+        L.append(f"- radical do exemplar `{radical_ex or nome_ex}` não serve para troca: copie a forma à mão.")
+    pasta_ex, _, arquivo_nome = arquivo_ex.rpartition("/")
+    alvo = _trocar_radical(arquivo_ex, radical_ex, radical_novo) if radical_ex else arquivo_ex
+    if alvo == arquivo_ex or not alvo.rpartition("/")[2].startswith((completo, _formas(radical_novo)[2])):
+        extensao = arquivo_nome[arquivo_nome.find("."):] if "." in arquivo_nome else ".cs"
+        alvo = (alvo.rpartition("/")[0] or pasta_ex) + "/" + completo + extensao
+    L.append(f"- arquivo: `{alvo}` (um tipo por arquivo, nome do arquivo = nome do tipo — §12)")
+    fonte = txt(h.parent / arquivo_ex)
+    tipos_no_arquivo = re.findall(r"^\s*(?:public|internal)\s+(?:[a-z]+\s+)*(?:class|record|interface|struct|enum)\s+(\w+)", fonte, re.M)
+    if len(tipos_no_arquivo) > 1:
+        L.append(f"- o exemplar junta {len(tipos_no_arquivo)} tipos em `{arquivo_nome}` ({', '.join(tipos_no_arquivo[:4])}): "
+                 "copie a forma, não o agrupamento — cada tipo novo no seu arquivo")
+    ns = arquivo_ex.endswith(".cs") and (re.search(r"^\s*namespace\s+([\w.]+)", fonte, re.M)
+                                         or re.search(r"namespace: `([^`]+)`", bloco))
+    if ns:
+        L.append(f"- namespace: `{_trocar_radical(ns.group(1), radical_ex, radical_novo) if radical_ex else ns.group(1)}`")
+    contratos = [c for c in _contratos_ratificados(h) if any(completo.endswith(s) for s in c.get("sufixos") or [])]
+    contrato = max(contratos, key=lambda x: max(len(s) for s in x.get("sufixos") or [""])) if contratos else None
+    sk = re.search(r"- esqueleto \(assinaturas do exemplar\):\n\s*```\n(.*?)\n\s*```", bloco, re.S)
+    if sk:
+        linhas = [x[2:] if x.startswith("  ") else x for x in sk.group(1).splitlines()]
+        if contrato and contrato.get("sealed"):
+            linhas = [re.sub(r"\b(?<!sealed )(?<!static )(?<!abstract )class\b", "sealed class", x, count=1)
+                      if i == 0 and "sealed" not in x else x for i, x in enumerate(linhas)]
+        corpo = "\n".join(linhas)
+        if radical_ex:
+            corpo = _trocar_radical(corpo, radical_ex, radical_novo)
+        L += ["- assinaturas (troca do radical `" + radical_ex + "` → `" + radical_novo + "`; dependência que não se aplica ao novo, troque):",
+              "```", corpo, "```"]
+    if contrato:
+        L.append(f"- contrato ratificado `{contrato['id']}` ({contrato.get('quem', '?')} {contrato.get('data', '?')}): "
+                 f"{_descrever_contrato(contrato, completo)} — a régua reprova sem isso")
+    elif sufixo:
+        L.append(f"- sem contrato ratificado para `*{sufixo}`: siga o exemplar; a proposta está em harness_arquitetura seção 9")
+    existentes = [n for n in ((js(h / "catalogo.json") or {}).get("nos") or [])
+                  if (n.get("nome") or str(n.get("id", "")).split(".")[-1]) == completo]
+    for n in existentes[:3]:
+        L.append(f"- **já existe** `{completo}` em {n.get('arquivo')}:{n.get('linha')} — é reuso, não criação")
+    L.append(f"- forma de referência do papel: harness_exemplo `{_exemplo_do_sufixo(sufixo) or 'índice'}`")
+    return L
+
+
 @ferramenta()
 @guard
-def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnologia: str = "") -> str:
+def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnologia: str = "", nome: str = "") -> str:
     """'Como se cria um X aqui?': devolve a receita de arquitetura.md para um papel (endpoint, handler-comando, handler-query, consumer, job,
     repositorio, cliente-http, servico, angular-service, angular-component) ou uma intenção (criar, consultar, mensagem, background, persistir, externo, tela).
-    Inclui exemplar real (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/registro, checklist, variantes por tecnologia e a decisão humana (canônico/preferida) se houver."""
+    Inclui exemplar real (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/registro, checklist, variantes por tecnologia e a decisão humana (canônico/preferida) se houver.
+    `nome` (ex.: CancelarPedido ou CancelarPedidoCommandHandler): acrescenta o esqueleto do NOVO tipo a partir do exemplar — arquivo e namespace
+    com o radical trocado, assinaturas com o nome novo, contrato ratificado do papel e aviso se o tipo já existe."""
     r = raiz_de(raiz); h = r / ".harness"; arq = txt(h / "arquitetura.md")
     if not arq: return "arquitetura.md ausente — rode `python .harness/arquitetura.py`"
     mapa_int = {"criar": "handler-comando", "alterar": "handler-comando", "remover": "handler-comando", "consultar": "handler-query", "listar": "handler-query",
                 "mensagem": "consumer", "fila": "consumer", "topico": "consumer", "tópico": "consumer", "background": "job", "agendado": "job",
-                "persistir": "repositorio", "banco": "repositorio", "externo": "cliente-http", "terceiro": "cliente-http", "tela": "angular-component", "front": "angular-service"}
+                "worker": "job", "persistir": "repositorio", "banco": "repositorio", "externo": "cliente-http", "terceiro": "cliente-http",
+                "tela": "angular-component", "front": "angular-service"}
     chave = papel_ou_intencao.strip().lower()
     papel = mapa_int.get(chave, chave)
     sec5 = arq.split("## 5.")[1].split("\n## 6.")[0] if "## 5." in arq else ""
@@ -884,16 +982,126 @@ def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnolog
     if not bloco:
         sec6 = arq.split("## 6.")[1].split("\n## 7.")[0] if "## 6." in arq else ""
         return cortar(f"sem receita para '{papel}' neste repo. Papéis disponíveis: " + ", ".join(p.split(" ")[0] for p in partes[1:]) +
-                      "\n\nSeção 6 (intenção → receita):\n" + sec6.strip() + "\n\nPapel sem receita: pergunte ao time / veja outros repos (topologia); não invente o padrão.")
+                      "\n\nSeção 6 (intenção → receita):\n" + sec6.strip() + "\n\nPapel sem receita: pergunte ao time / veja outros repos (topologia); não invente o padrão."
+                      f"\nForma de referência fora do repo: harness_exemplo `{_papel_exemplo(papel) or papel}` — vale só com o sim do humano para introduzir o papel.")
     if tecnologia:
         extra.append(f"(filtro tecnologia={tecnologia}: veja a linha '**{tecnologia}**' dentro da receita; se não existir, o repo não usa essa tecnologia neste papel — introduzir exige confirmação humana)")
+    if nome.strip():
+        extra += _esqueleto_com_nome(bloco, nome, h)
     return cortar("### " + bloco.strip() + ("\n\n" + "\n".join(extra) if extra else ""))
+
+
+APELIDOS_EXEMPLO = {
+    "marcador": "marcadores", "icommand": "marcadores", "iquery": "marcadores", "icommandhandler": "marcadores", "iqueryhandler": "marcadores",
+    "comando": "command", "consulta": "query", "commandhandler": "handler-comando", "handler-command": "handler-comando",
+    "handler": "handler-comando", "queryhandler": "handler-query", "result": "resultado", "validador": "validator",
+    "validacao": "validator", "pipeline": "behavior", "behaviour": "behavior", "pipelinebehavior": "behavior",
+    "entity": "entidade", "agregado": "entidade", "aggregate": "entidade", "raiz-de-agregado": "entidade",
+    "value-object": "objeto-de-valor", "valueobject": "objeto-de-valor", "vo": "objeto-de-valor",
+    "domain-event": "evento-de-dominio", "domainevent": "evento-de-dominio", "evento": "evento-de-dominio",
+    "event-handler": "handler-evento", "eventhandler": "handler-evento", "notification-handler": "handler-evento",
+    "notificationhandler": "handler-evento", "domaineventhandler": "handler-evento", "domain-service": "servico-de-dominio",
+    "servico": "servico-de-dominio", "service": "servico-de-dominio", "repository": "repositorio", "irepository": "repositorio",
+    "unit-of-work": "unidade-de-trabalho", "unitofwork": "unidade-de-trabalho", "iunitofwork": "unidade-de-trabalho", "uow": "unidade-de-trabalho",
+    "configuration": "configuracao-ef", "entitytypeconfiguration": "configuracao-ef", "ef": "configuracao-ef", "dbcontext": "configuracao-ef",
+    "leitura": "consultas", "read-model": "consultas", "integration-event": "evento-de-integracao", "integrationevent": "evento-de-integracao",
+    "iproducer": "producer", "publisher": "producer", "publicador": "producer", "ipublisher": "producer", "outbox": "producer",
+    "iconsumer": "consumer", "listener": "consumer", "subscriber": "consumer", "integrationeventhandler": "consumer",
+    "iworker": "worker", "backgroundservice": "worker", "hostedservice": "worker", "ihostedservice": "worker", "background": "worker",
+    "ijob": "job", "quartz": "job", "hangfire": "job", "agendado": "job", "scheduled": "job",
+    "api": "controller", "minimal-api": "endpoint", "endpoints": "endpoint", "iendpointfilter": "filtro-endpoint", "filter": "filtro-endpoint",
+    "imiddleware": "middleware", "exception-handler": "tratador-de-excecao", "iexceptionhandler": "tratador-de-excecao",
+    "http-client": "cliente-http", "httpclient": "cliente-http", "client": "cliente-http", "gateway": "cliente-http",
+    "adapter": "cliente-http", "externo": "cliente-http", "settings": "options", "opcoes": "options", "ioptions": "options",
+    "healthcheck": "health-check", "ihealthcheck": "health-check", "authorization": "autorizacao", "policy": "autorizacao",
+    "requirement": "autorizacao", "signalr": "hub", "mapper": "mapeamento", "mapping": "mapeamento", "profile": "mapeamento",
+    "automapper": "mapeamento", "current-user": "usuario-atual", "icurrentuser": "usuario-atual", "iusuarioatual": "usuario-atual",
+    "clock": "relogio", "timeprovider": "relogio", "datetime": "relogio", "di": "registro-di", "dependency-injection": "registro-di",
+    "program": "registro-di", "registro": "registro-di", "teste": "teste-unitario", "unit-test": "teste-unitario",
+    "integration-test": "teste-integracao", "component": "angular-component", "angular": "angular-component",
+}
+SUFIXO_EXEMPLO = {
+    "IntegrationEventHandler": "consumer", "DomainEventHandler": "handler-evento", "NotificationHandler": "handler-evento",
+    "EventHandler": "handler-evento", "CommandHandler": "handler-comando", "QueryHandler": "handler-query", "Handler": "handler-comando",
+    "IntegrationEvent": "evento-de-integracao", "DomainEvent": "evento-de-dominio", "Event": "evento-de-dominio",
+    "Notification": "evento-de-dominio", "Command": "command", "Comando": "command", "Query": "query", "Consulta": "query",
+    "Validator": "validator", "Behavior": "behavior", "Behaviour": "behavior", "Repository": "repositorio",
+    "Repositorio": "repositorio", "Service": "servico-de-dominio", "Servico": "servico-de-dominio", "Consumer": "consumer",
+    "Producer": "producer", "Publisher": "producer", "Worker": "worker", "Job": "job", "Controller": "controller",
+    "Endpoints": "endpoint", "Endpoint": "endpoint", "Middleware": "middleware", "Client": "cliente-http",
+    "Cliente": "cliente-http", "Gateway": "cliente-http", "Adapter": "cliente-http", "Options": "options",
+    "Hub": "hub", "Mapper": "mapeamento", "Profile": "mapeamento", "Component": "angular-component",
+}
+PAPEL_RECEITA_EXEMPLO = {"servico": "servico-de-dominio"}
+
+
+def _exemplo_do_sufixo(sufixo: str) -> str:
+    return SUFIXO_EXEMPLO.get(sufixo, "")
+
+
+def _papel_exemplo(papel: str) -> str:
+    return PAPEL_RECEITA_EXEMPLO.get(papel, papel)
+
+
+def _arquivo_exemplos(raiz: Optional[str]) -> Optional[Path]:
+    candidatos = []
+    try:
+        candidatos.append(H(raiz) / "exemplos-padrao.md")
+    except ValueError:
+        pass
+    candidatos.append(Path(__file__).resolve().parent / "exemplos-padrao.md")
+    return next((c for c in candidatos if c.exists()), None)
+
+
+def _secoes_exemplos(texto: str) -> dict:
+    secoes = {}
+    for m in re.finditer(r"^## (\S+)[^\n]*\n(.*?)(?=^## |\Z)", texto, flags=re.M | re.S):
+        secoes[m.group(1).lower()] = m.group(0).strip()
+    return secoes
+
+
+def _resolver_papel_exemplo(pedido: str, secoes: dict) -> Optional[str]:
+    bruto = pedido.strip()
+    chave = re.sub(r"[\s_]+", "-", bruto.lower())
+    kebab = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", bruto).lower()
+    for candidata in (chave, kebab):
+        if candidata in secoes:
+            return candidata
+    if chave in APELIDOS_EXEMPLO:
+        return APELIDOS_EXEMPLO[chave]
+    if chave.replace("-", "") in APELIDOS_EXEMPLO:
+        return APELIDOS_EXEMPLO[chave.replace("-", "")]
+    _, sufixo = _radical(bruto[:1].upper() + bruto[1:])
+    if sufixo in SUFIXO_EXEMPLO:
+        return SUFIXO_EXEMPLO[sufixo]
+    return next((s for s in secoes if s.startswith(chave) or chave.startswith(s)), None)
+
 
 @ferramenta()
 @guard
-def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7,8") -> str:
-    """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas · 8 regras de arquitetura decididas pelo humano (com o conserto).
-    Padrão 0,1,3,4,7,8. Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
+def harness_exemplo(papel: str = "", raiz: Optional[str] = None) -> str:
+    """Forma de referência (few-shot) de UM papel: código curto e correto + 'Não faça', de exemplos-padrao.md.
+    Aceita o papel (handler-comando, worker, producer, consumer, job, entidade, objeto-de-valor, repositorio, options...), um apelido
+    (IWorker, IProducer, BackgroundService, Quartz, Profile...) ou um nome de tipo (CancelarPedidoCommandHandler → handler-comando).
+    Sem papel: o índice. Autoridade: o exemplar canônico do repo (harness_receita) e o contrato ratificado vêm antes deste exemplo."""
+    arquivo = _arquivo_exemplos(raiz)
+    if not arquivo:
+        return "exemplos-padrao.md ausente — reinstale o harness (vem com o núcleo)"
+    texto = txt(arquivo)
+    secoes = _secoes_exemplos(texto)
+    if not papel.strip():
+        return cortar(texto.split("\n## ")[0].strip())
+    alvo = _resolver_papel_exemplo(papel, secoes)
+    if not alvo or alvo not in secoes:
+        return f"sem exemplo para '{papel}'. Papéis: " + ", ".join(secoes)
+    return cortar(secoes[alvo] + "\n\n(se o repositório já tem o papel, a forma dele vence: harness_receita "
+                  + f"<papel> nome=<Novo>; contrato ratificado: harness_arquitetura seção 8)")
+
+@ferramenta()
+@guard
+def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7,8,9") -> str:
+    """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas · 8 regras de arquitetura e contratos ratificados (com o conserto) · 9 contratos por papel propostos pela convenção dominante do repo.
+    Padrão 0,1,3,4,7,8,9. Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
     r = raiz_de(raiz); arq = txt(r / ".harness" / "arquitetura.md")
     if not arq: return "arquitetura.md ausente — rode `python .harness/arquitetura.py`"
     quer = {s.strip() for s in secoes.split(",")}

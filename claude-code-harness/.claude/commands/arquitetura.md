@@ -30,11 +30,11 @@ Nunca grave sem resposta explícita e nunca responda pelo humano. Resposta grava
 A seção 0 responde "esta aplicação é o quê": linguagens, unidades implantáveis neste repo, portas de entrada e empacotamento. Monolito × microserviço não se decide num repo só: use somente o par topológico schema 2 atual gerado por `extrair.py --federar`. Se essa classificação for necessária e o par estiver ausente, parcial ou obsoleto, pergunte se o humano quer federar, trabalhar somente com a identidade local ou pular; encerre o turno.
 
 ### 2. "Como se cria um X aqui?"
-Devolva a receita daquele papel: exemplar (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/namespace, registro e checklist.
+Devolva a receita daquele papel: exemplar (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/namespace, registro e checklist. Com o nome do tipo novo, `harness_receita <papel> nome=<Novo>` devolve o esqueleto dele já com arquivo, namespace e o contrato ratificado do papel.
 - Se o humano pedir o corpo, abra somente o exemplar.
 - Mais de uma tecnologia e nenhuma preferência humana válida: aplique o portão, uma pergunta por turno. Não escolha pela heurística ou pela saúde.
 - Tecnologia pedida que o repo não possui: mostre exemplar próximo e diferenças (pacote, composition root, contrato, retry), recomende reuso da tecnologia existente e pergunte se é para introduzir mesmo. Encerre o turno.
-- Papel sem receita: diga "não há exemplar deste papel neste repo" e pergunte, com alternativas, se deve federar/procurar em outro repo, consultar o time ou pular. Encerre o turno.
+- Papel sem receita: diga "não há exemplar deste papel neste repo", mostre a forma de referência (`harness_exemplo <papel>`) como norte, nunca como autorização, e pergunte, com alternativas, se deve federar/procurar em outro repo, consultar o time ou pular. Encerre o turno.
 - Pattern com `sinais parciais`, canônico `STALE` ou `REMOVIDO`: nunca avance como se estivesse resolvido; faça a pergunta correspondente e pare.
 
 ### 3. Fixar o canônico
@@ -54,6 +54,14 @@ Quando o humano decidir uma regra para valer em todo arquivo de produção tocad
 3. somente após `sim` explícito: `python .harness/arquitetura.py --regra <id> --detector <d> --titulo "<título>" --conserto "<conserto>" [--escopo "<globs>"] --quem <nome>`. Sem `--quem` com o nome da pessoa, o script recusa. Desativar é `--desativar-regra <id> --quem <nome>`, também só com resposta humana.
 
 A regra aparece na seção 8 do `arquitetura.md`, em `harness_arquitetura` e na seção Reforma do `/reuso`, e o `validar_entrega.py` a mede (saída `6`) em todo arquivo novo ou tocado. Exceção por arquivo é `regra-adiada:<id>` em `Exceções estruturais`, com decisão humana. Listas dos detectores (`concreto_sufixos`, `mensageria_sdks`, `mensageria_pacote`) ficam em `validacao.json` → `"regras"`; mudar é decisão humana.
+
+### 5. Ratificar contrato por papel
+A seção 9 do `arquitetura.md` propõe, pela convenção dominante do próprio repositório, o contrato de cada papel (`*Handler`, `*Command`, `*Consumer`, `*Worker`, `*Producer`, `*Job`, `*Repository`…): as bases que os membros implementam, `sealed` e `record` quando a maioria já é, a cobertura e quem está fora hoje. Para cada proposta, uma por turno:
+1. mostre sufixo, quantos membros, o que o contrato exige (`harness_arquitetura` seção 9) e quem está fora hoje — o que vira reforma quando for tocado;
+2. pergunte se ratifica como está, ajusta (bases, `sealed`, `record`) ou pula, e encerre o turno;
+3. só após resposta explícita: `python .harness/arquitetura.py --contrato <Sufixo> [--bases "IRequestHandler<,>|I{Nome}"] [--sealed sim|nao] [--record sim|nao] --quem <nome>` — sem as opções, vale a proposta. `I{Nome}` é a interface com o nome do próprio tipo.
+
+O contrato vira a regra `contrato-<sufixo>` na seção 8: o `validar_entrega.py` mede todo tipo do papel em arquivo novo ou tocado (saída `6`), o esqueleto de `harness_receita … nome=` já sai conforme, e a exceção por arquivo é `regra-adiada:contrato-<sufixo>` com decisão humana. Não ratifique interface onde ela é cerimônia: entidade, objeto de valor, DTO, command, query e options são dados, sem interface; controller também não; serviço interno com uma implementação só, que não cruza camada nem precisa de dublê em teste, também não — interface espelho da classe é o oposto do ISP.
 
 ## Regras
 - Idioma `pt`: tudo novo em português; `misto`: siga a pasta/namespace de destino. Nunca renomeie existente.

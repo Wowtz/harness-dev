@@ -39,6 +39,7 @@ if (Test-Path $PowerSrc) {
   $ServidorSrc = Join-Path (Split-Path -Parent (Split-Path -Parent $Aqui)) "harness-core\mcp_harness.py"
   if (Test-Path $ServidorSrc) {
     Copy-Item $ServidorSrc (Join-Path $PowerDst "mcp_harness.py") -Force
+    Copy-Item (Join-Path (Split-Path -Parent $ServidorSrc) "exemplos-padrao.md") (Join-Path $PowerDst "exemplos-padrao.md") -Force
     Diga "  servidor publicado no power (sincronizado do template)"
   } else {
     Diga "  aviso: harness-core\mcp_harness.py nao encontrado — o power ficara sem servidor"

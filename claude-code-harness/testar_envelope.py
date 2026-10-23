@@ -131,6 +131,110 @@ CONTROLLER = '''namespace Loja.Api
 }
 '''
 
+# Idiomas do eShop: comando passado por variável local, evento de domínio levantado pela entidade
+# e um SendAsync de HttpClient que NÃO é despacho de mensagem.
+APROVACAO = '''namespace Loja.Aprovacao
+{
+    public class AprovarPedidoCommand : IRequest<bool> { public AprovarPedidoCommand(int id) { Id = id; } public int Id { get; } }
+    public class PedidoAprovado : INotification { public PedidoAprovado(int id) { Id = id; } public int Id { get; } }
+
+    public class Pedido
+    {
+        public int Id { get; private set; }
+        public void Aprovar()
+        {
+            var evento = new PedidoAprovado(Id);
+            AddDomainEvent(evento);
+        }
+        private void AddDomainEvent(object evento) { }
+    }
+
+    public class AprovarPedidoCommandHandler : IRequestHandler<AprovarPedidoCommand, bool>
+    {
+        public bool Handle(AprovarPedidoCommand comando)
+        {
+            var pedido = new Pedido();
+            pedido.Aprovar();
+            return true;
+        }
+    }
+
+    public class PedidoAprovadoHandler : INotificationHandler<PedidoAprovado>
+    {
+        public void Handle(PedidoAprovado evento)
+        {
+            if (evento.Id <= 0) throw new System.ArgumentException("id");
+        }
+    }
+
+    [Microsoft.AspNetCore.Mvc.Route("api/aprovacoes")]
+    public class AprovacoesController : Microsoft.AspNetCore.Mvc.ControllerBase
+    {
+        private readonly Loja.Mediacao.IMediator _mediator;
+        private readonly System.Net.Http.HttpClient _httpClient;
+        public AprovacoesController(Loja.Mediacao.IMediator mediator, System.Net.Http.HttpClient httpClient)
+        { _mediator = mediator; _httpClient = httpClient; }
+
+        [Microsoft.AspNetCore.Mvc.HttpPost]
+        public object Aprovar(int id)
+        {
+            var comando = new AprovarPedidoCommand(id);
+            return _mediator.Send(comando);
+        }
+
+        [Microsoft.AspNetCore.Mvc.HttpGet("externo")]
+        public object Externo(System.Net.Http.HttpRequestMessage request) => _httpClient.SendAsync(request);
+    }
+}
+'''
+
+# Armadilhas: configuração que muda muitos fluxos sem aparecer no caminho deles.
+INFRA = '''namespace Loja.Infra
+{
+    public class LojaDbContext : DbContext
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<Loja.Aprovacao.Pedido>().HasQueryFilter(p => p.Id > 0);
+        }
+
+        public override int SaveChanges()
+        {
+            return base.SaveChanges();
+        }
+    }
+
+    public class AuditoriaInterceptor : SaveChangesInterceptor { }
+
+    public class PedidoRepository
+    {
+        private readonly LojaDbContext _contexto;
+        public PedidoRepository(LojaDbContext contexto) { _contexto = contexto; }
+        public Loja.Aprovacao.Pedido Obter(int id) => _contexto.Find(id);
+    }
+
+    public class CobrancaService
+    {
+        private readonly IPagamentoClient _cliente;
+        public CobrancaService(IPagamentoClient cliente) { _cliente = cliente; }
+        public object Cobrar(decimal valor) => _cliente.Pagar(valor);
+    }
+}
+'''
+
+PROGRAMA = '''var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddControllers().AddJsonOptions(o => { });
+builder.Services.AddHttpClient<IPagamentoClient, PagamentoClient>()
+    .AddStandardResilienceHandler();
+builder.Services.AddDbContext<Loja.Infra.LojaDbContext>(o => o.AddInterceptors(new Loja.Infra.AuditoriaInterceptor()));
+builder.Services.ConfigureHttpClientDefaults(http =>
+{
+    http.AddStandardResilienceHandler();
+});
+var app = builder.Build();
+app.Run();
+'''
+
 
 def montar_repo(raiz: Path) -> None:
     src = raiz / "src" / "Loja"
@@ -141,6 +245,9 @@ def montar_repo(raiz: Path) -> None:
     for n in ("Relatorio", "Nota", "Etiqueta"):
         (src / f"Exportar{n}Processor.cs").write_text(TAREFA.format(n=n), encoding="utf-8")
     (src / "PedidosController.cs").write_text(CONTROLLER, encoding="utf-8")
+    (src / "Aprovacao.cs").write_text(APROVACAO, encoding="utf-8")
+    (src / "Infra.cs").write_text(INFRA, encoding="utf-8")
+    (src / "Program.cs").write_text(PROGRAMA, encoding="utf-8")
     (src / "Loja.csproj").write_text(
         '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
         "</PropertyGroup></Project>\n", encoding="utf-8")
@@ -429,6 +536,42 @@ def executar(raiz: Path) -> int:
 
     catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
     ids = {n["id"] for n in catalogo["nos"]}
+    arestas = catalogo["arestas"]
+    checar("MediatR: comando passado por variável local liga ao handler",
+           any(a["tipo"] == "trata-casada" and a["de"].startswith("Loja.Aprovacao.AprovacoesController.Aprovar")
+               and a["para"].startswith("Loja.Aprovacao.AprovarPedidoCommandHandler") for a in arestas),
+           str([a for a in arestas if a["de"].startswith("Loja.Aprovacao.AprovacoesController.Aprovar")][:6]))
+    checar("MediatR: HttpClient.SendAsync não vira despacho",
+           not any(a["tipo"] == "despacha" and a["para"] == "HttpRequestMessage" for a in arestas))
+    checar("evento de domínio liga a entidade ao INotificationHandler, marcado como evento de domínio",
+           any(a["tipo"] == "trata-casada" and a["de"].startswith("Loja.Aprovacao.Pedido.Aprovar")
+               and a["para"].startswith("Loja.Aprovacao.PedidoAprovadoHandler") and a.get("origem") == "evento-de-dominio"
+               for a in arestas), str([a for a in arestas if a["de"].startswith("Loja.Aprovacao.Pedido.Aprovar")][:6]))
+    r = py("extrair.py", "--fluxo", "POST /api/aprovacoes")
+    checar("fluxo do endpoint chega ao handler do comando", "AprovarPedidoCommandHandler" in r.stdout, r.stdout[-600:])
+    checar("armadilha global de HTTP aparece no fluxo do endpoint",
+           "Armadilhas no caminho" in r.stdout and "serializacao-global" in r.stdout, r.stdout[-600:])
+    armadilhas = {a["tipo"]: a for a in catalogo.get("armadilhas", [])}
+    checar("armadilhas detectadas com alvo: filtro de consulta na entidade, SaveChanges no DbContext, retry no cliente",
+           armadilhas.get("filtro-de-consulta", {}).get("alvo") == "Pedido"
+           and armadilhas.get("savechanges-sobrescrito", {}).get("alvo") == "LojaDbContext"
+           and any(a["tipo"] == "resiliencia-http" and a["alvo"] == "IPagamentoClient" for a in catalogo.get("armadilhas", [])),
+           str(list(armadilhas.values()))[:600])
+    interceptor = next((n for n in catalogo["nos"] if n["id"].startswith("Loja.Infra.AuditoriaInterceptor")), {})
+    checar("interceptor do EF é transversal (não só o IInterceptor do Castle)", interceptor.get("transversal") == "interceptor-ef",
+           str(interceptor.get("transversal")))
+    r = py("extrair.py", "--fluxo", "PedidoRepository.Obter")
+    checar("fluxo que lê a entidade mostra o filtro de consulta e o SaveChanges sobrescrito",
+           "filtro-de-consulta" in r.stdout and "savechanges-sobrescrito" in r.stdout and "serializacao-global" not in r.stdout,
+           r.stdout[-700:])
+    r = py("extrair.py", "--fluxo", "CobrancaService.Cobrar")
+    checar("fluxo que usa o cliente HTTP mostra o retry", "resiliencia-http" in r.stdout, r.stdout[-600:])
+    checar("resiliência em ConfigureHttpClientDefaults vale para todos os clientes HTTP",
+           any(a["tipo"] == "resiliencia-http" and a["alvo"] == "todos os clientes HTTP" for a in catalogo.get("armadilhas", [])))
+    transversais_md = (pasta / "transversais.md").read_text(encoding="utf-8")
+    checar("transversais.md traz o efeito do mecanismo e a seção de armadilhas",
+           "efeito do mecanismo:" in transversais_md and "## Armadilhas (" in transversais_md
+           and "IgnoreQueryFilters" in transversais_md, transversais_md[-800:])
     relatorio = next(i for i in ids if i.startswith("Loja.Api.PedidosController.Relatorio"))
     frete = next(i for i in ids if i.startswith("Loja.Fretes.FreteService.CalcularFrete"))
     r = py("curar_fluxo.py", "--de", relatorio, "--para", frete, "--tipo", "chama",
@@ -471,6 +614,17 @@ def executar(raiz: Path) -> int:
     saida = m.harness_regras_arquitetura(raiz=str(raiz))
     checar("harness_regras_arquitetura lista a regra e o conserto", "utc: Hora em UTC" in saida
            and "conserto: use DateTime.UtcNow" in saida, saida)
+    r = py("arquitetura.py", "--contrato", "Service", "--bases", "I{Nome}", "--sealed", "sim")
+    checar("contrato sem --quem é recusado", r.returncode == 2 and "recusado" in r.stdout, r.stdout[-300:])
+    r = py("arquitetura.py", "--contrato", "Service", "--bases", "I{Nome}", "--sealed", "sim", "--quem", "Walter")
+    checar("contrato ratificado vira regra e regenera arquitetura.md",
+           "contrato do papel Service gravado como regra contrato-service" in r.stdout, r.stdout[-400:] + r.stderr[-400:])
+    md = (pasta / "arquitetura.md").read_text(encoding="utf-8")
+    checar("arquitetura.md: contrato na seção 8 e seção 9 de propostas", "`contrato-service` — **Contrato do papel Service**" in md
+           and "## 9. Contratos por papel" in md, md[-900:])
+    saida = m.harness_regras_arquitetura(raiz=str(raiz), inventario=True)
+    checar("inventário do contrato lista os *Service fora dele", "## contrato-service" in saida
+           and "PedidoService.cs: 1 ocorrência(s)" in saida, saida[-700:])
     relogio = raiz / "src" / "Loja" / "Relogio.cs"
     relogio.write_text("namespace Loja;\n\npublic class Relogio\n{\n    public System.DateTime Agora() => System.DateTime.Now;\n}\n",
                        encoding="utf-8")

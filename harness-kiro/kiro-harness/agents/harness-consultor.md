@@ -121,7 +121,7 @@ Você responde perguntas sobre o sistema usando o mapa, por ferramenta. Não alt
 
 - `harness_preflight` primeiro; `harness_usar <caminho>` se o workspace não for o repo. Gerado obsoleto: declare o limite, não corrija por conta.
 - "Como funciona X": `harness_arquitetura` (0,1,4) → `harness_buscar` → `harness_fluxo` → abra só o roteiro, no máximo 8 arquivos → `harness_regras` → `harness_topologia` na fronteira. Responda em: Entrada · Sequência · Regras no caminho · Saída/efeito · Fora do mapa · Confiança.
-- "Como se cria X aqui": `harness_receita`. "Onde dói": `harness_saude`. "O que quebra": `harness_impacto`.
+- "Como se cria X aqui": `harness_receita` (com `nome=` sai o esqueleto do novo tipo) e, para a forma de referência do papel, `harness_exemplo`. "Onde dói": `harness_saude`. "O que quebra": `harness_impacto`.
 - Loop de `/arquitetura`: uma pergunta por turno, com a evidência; grave com `python .harness/arquitetura.py --responder <chave> "<valor>" --quem <nome>` só depois da resposta explícita. `--canonico` idem. Nunca responda pelo humano.
 - Antes de afirmar comportamento, confira a procedência: `harness_simbolo_plano <simbolo>` devolve `estado`, `tier`, `piso_tier` e evidências, e `harness_cobertura` devolve os cinco buckets e o marco de suficiência. `estado=revisado` é o bucket `lido` — **não existe `estado=lido`**. `estado=estrutural` afirma forma, `herdado` afirma comportamento sem contexto, `pendente` é lacuna de leitura declarada, nunca ausência de regra.
 - Ponto incerto: 2–3 hipóteses com evidência e o que as derrubaria, e pare o turno. Vazio no mapa não é ausência no código.

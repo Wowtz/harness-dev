@@ -59,7 +59,20 @@ conta como falta de teste.
 Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
 6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta) ·
-7 escopo: arquivo alterado fora da lista de todo trabalho aprovado.
+7 escopo: arquivo alterado fora da lista de todo trabalho aprovado ·
+8 rastreio: no --fechamento, critério de aceite (C1, C2…) sem teste autorizado que o cite.
+
+Estilo: quando o repositório tem a configuração do time (`.editorconfig` para .NET; config de eslint ou
+prettier para JS/TS), os arquivos criados ou tocados passam por `dotnet format --verify-no-changes
+--include <arquivos>` ou por `eslint --max-warnings=0` e `prettier --check` — a régua é a do time,
+aplicada só ao que a unidade tocou (saída 6). Sem configuração, só uma nota: adotá-la é decisão do
+time, porque muda o repositório. `"estilo": false` em validacao.json desliga.
+
+Rastreio: os critérios da seção "Critérios de aceite" do trabalho têm id (`C1`, `C2`…) e são
+escritos em EARS ("QUANDO … O SISTEMA DEVE …"). No fechamento, cada id precisa aparecer num texto
+entre aspas de um arquivo de teste autorizado — `[Trait("Criterio", "C1")]` (xUnit),
+`[Category("C1")]` (NUnit), `[TestCategory("C1")]` (MSTest), `it("C1: …")` (Jest). A spec fica presa
+ao teste que a prova, e critério sem teste não fecha.
 
 Escopo: com --trabalho, todo arquivo alterado no repositório (git status, inclusive novo e
 removido) precisa estar na lista de algum trabalho aprovado, ou declarado pelo humano na seção
@@ -83,6 +96,7 @@ from pathlib import Path
 
 SAIDA_OK, SAIDA_BUILD, SAIDA_TESTE, SAIDA_COBERTURA, SAIDA_TETO, SAIDA_AMBIENTE, SAIDA_ESTRUTURA = 0, 1, 2, 3, 4, 5, 6
 SAIDA_ESCOPO = 7
+SAIDA_RASTREIO = 8
 MAX_ERROS = 30
 CONTEXTO = 3
 TIMEOUT = 1800
@@ -293,6 +307,48 @@ def fora_do_escopo(raiz: Path, pasta: Path, slug: str, autorizados: list[str]) -
             except Ambiente:
                 continue
     return [c for c in alterados_no_repositorio(raiz) if c not in permitidos]
+
+
+SECAO_CRITERIOS = re.compile(r"^[#\s>*-]*\**\s*Crit[eé]rios\s+de\s+aceita[cç][aã]o\b.*?$(.*?)(?=^\s*#|\Z)|"
+                             r"^[#\s>*-]*\**\s*Crit[eé]rios\s+de\s+aceite\b.*?$(.*?)(?=^\s*#|\Z)",
+                             re.MULTILINE | re.DOTALL | re.IGNORECASE)
+RE_ID_CRITERIO = re.compile(r"^\s*(?:[-*|]\s*)?\**\s*(C\d+)\b\**\s*[:.|—–-]?\s*(.*)$")
+RE_EARS = re.compile(r"\b(QUANDO|ENQUANTO|SE|ONDE|O SISTEMA DEVE|WHEN|WHILE|IF|WHERE|SHALL)\b")
+
+
+def criterios_de_aceite(pasta: Path, slug: str) -> list[tuple[str, str]]:
+    """[(id, texto)] da seção "Critérios de aceite" do trabalho."""
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho.exists() else ""
+    secao = SECAO_CRITERIOS.search(texto)
+    corpo = (secao.group(1) or secao.group(2) or "") if secao else ""
+    vistos, criterios = set(), []
+    for linha in corpo.splitlines():
+        m = RE_ID_CRITERIO.match(linha)
+        if m and m.group(1).upper() not in vistos:
+            vistos.add(m.group(1).upper())
+            criterios.append((m.group(1).upper(), m.group(2).strip(" |*")))
+    return criterios
+
+
+def rastreio_criterios(raiz: Path, pasta: Path, slug: str, testes: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """(critérios sem teste autorizado que os cite, notas)."""
+    criterios = criterios_de_aceite(pasta, slug)
+    if not criterios:
+        return [], ["rastreio: o trabalho não tem critérios de aceite com id (C1, C2…) — critério → teste não verificado"]
+    textos = []
+    for rel in testes:
+        try:
+            textos.append(resolver(rel, raiz).read_text(encoding="utf-8-sig", errors="replace"))
+        except OSError:
+            continue
+    literais = " ".join(m.group(0) for t in textos for m in re.finditer(r"\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`", t))
+    sem_teste = [(i, texto) for i, texto in criterios if not re.search(rf"(?<![\w-]){re.escape(i)}(?![\w])", literais)]
+    notas = [f"rastreio: {len(criterios) - len(sem_teste)} de {len(criterios)} critério(s) com teste autorizado que o cita"]
+    fora_ears = [i for i, texto in criterios if not RE_EARS.search(texto.upper())]
+    if fora_ears:
+        notas.append(f"rastreio: critério(s) fora do formato EARS (QUANDO … O SISTEMA DEVE …): {', '.join(fora_ears)}")
+    return sem_teste, notas
 
 
 def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[str]], list[str]]:
@@ -839,6 +895,14 @@ def _regras():
     return regras_codigo
 
 
+def intocado_no_head(raiz: Path, rel: str) -> bool:
+    alvo = resolver(rel, raiz)
+    if not alvo.exists():
+        return True
+    anterior = versao_no_head(raiz, rel)
+    return anterior is not None and anterior == alvo.read_text(encoding="utf-8-sig", errors="replace")
+
+
 def versao_no_head(raiz: Path, rel: str) -> str | None:
     """Conteúdo do arquivo no HEAD, sem BOM; None = arquivo novo."""
     r = subprocess.run(["git", "show", f"HEAD:{rel.replace(chr(92), '/')}"], cwd=raiz, capture_output=True,
@@ -973,6 +1037,102 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     return violacoes, notas
 
 
+# ---------------------------------------------------------------- estilo (régua do time: .editorconfig, eslint, prettier)
+RE_DIAGNOSTICO_FORMAT = re.compile(r"^(?P<arq>.+?)\((?P<lin>\d+),(?P<col>\d+)\): (?:error|warning|info) (?P<cod>[\w.]+): "
+                                   r"(?P<msg>.+?)(?: \[[^\]]*\])?\s*$", re.MULTILINE)
+CONFIGS_ESLINT = ("eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc",
+                  ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml")
+CONFIGS_PRETTIER = (".prettierrc", ".prettierrc.json", ".prettierrc.js", ".prettierrc.cjs", ".prettierrc.mjs",
+                    ".prettierrc.yml", ".prettierrc.yaml", ".prettierrc.toml", "prettier.config.js", "prettier.config.cjs",
+                    "prettier.config.mjs")
+EXTENSOES_ESLINT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+EXTENSOES_PRETTIER = EXTENSOES_ESLINT + (".html", ".scss", ".css", ".less", ".json")
+
+
+def _tem_config(raiz: Path, nomes: tuple[str, ...], chave_package: str) -> bool:
+    if any((raiz / n).exists() for n in nomes):
+        return True
+    try:
+        return chave_package in json.loads((raiz / "package.json").read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+def _editorconfig_alcanca(raiz: Path, arquivos: list[str]) -> bool:
+    for rel in arquivos:
+        pasta = resolver(rel, raiz).parent
+        while True:
+            if (pasta / ".editorconfig").is_file():
+                return True
+            if pasta == raiz.resolve() or raiz.resolve() not in pasta.parents:
+                break
+            pasta = pasta.parent
+    return False
+
+
+def diagnosticos_dotnet_format(saida: str, raiz: Path) -> list[dict]:
+    vistos, achados = set(), []
+    for m in RE_DIAGNOSTICO_FORMAT.finditer(saida):
+        chave = (m["arq"], m["lin"], m["cod"])
+        if chave not in vistos:
+            vistos.add(chave)
+            achados.append({"arquivo": resolver(m["arq"].strip(), raiz), "linha": int(m["lin"]),
+                            "titulo": f"{m['cod']}: {m['msg'].strip()}"})
+    return achados
+
+
+def diagnosticos_eslint(saida: str, raiz: Path) -> list[dict]:
+    try:
+        relatorio = json.loads(saida[saida.find("["):]) if "[" in saida else []
+    except json.JSONDecodeError:
+        return []
+    return [{"arquivo": resolver(arquivo["filePath"], raiz), "linha": int(msg.get("line") or 1),
+             "titulo": f"{msg.get('ruleId') or 'eslint'}: {msg.get('message', '').strip()}"}
+            for arquivo in relatorio for msg in arquivo.get("messages", [])]
+
+
+def diagnosticos_prettier(saida: str, raiz: Path) -> list[dict]:
+    return [{"arquivo": resolver(m.group(1).strip(), raiz), "linha": 1,
+             "titulo": "prettier: formatação diferente da configuração do time (rode o prettier no arquivo)"}
+            for m in re.finditer(r"^\[warn\] (?!Code style issues)(.+)$", saida, re.MULTILINE)]
+
+
+def etapa_estilo(raiz: Path, pilha: str, arquivos: list[str], config: dict, autorizados: list[str]) -> tuple[list[dict], list[str]]:
+    """Diagnósticos de estilo nos arquivos criados ou tocados, pela ferramenta e configuração do próprio time."""
+    if config.get("estilo") is False:
+        return [], ["estilo: desligado em validacao.json"]
+    if pilha == "dotnet":
+        cs = [a for a in arquivos if a.endswith(".cs")]
+        if not cs:
+            return [], []
+        if not _editorconfig_alcanca(raiz, cs):
+            return [], ["estilo: sem .editorconfig no repositório — nada a conferir (adotar é decisão do time)"]
+        solucao = alvo_dotnet(raiz, config)
+        fora, _ = projetos_fora_da_solucao(raiz, solucao, cs)
+        achados = []
+        for alvo in [solucao, *(str(x.resolve().relative_to(raiz.resolve())) for x in fora)]:
+            codigo, saida = rodar(["dotnet", "format", alvo, "--verify-no-changes", "--no-restore", "--include", *cs], raiz)
+            diagnosticos = diagnosticos_dotnet_format(saida, raiz)
+            if codigo not in (0, 2) and not diagnosticos:
+                diagnosticos = [{"titulo": f"dotnet format falhou ({codigo}) — cauda:\n" + cauda(saida)}]
+            achados += diagnosticos
+        return achados, [f"estilo: {len(cs)} arquivo(s) conferido(s) com dotnet format (.editorconfig do time)"]
+    achados, notas = [], []
+    js = [a for a in arquivos if a.lower().endswith(EXTENSOES_ESLINT)]
+    if js and _tem_config(raiz, CONFIGS_ESLINT, "eslintConfig"):
+        _, saida = rodar(["npx", "eslint", "--max-warnings=0", "--format", "json", *js], raiz)
+        achados += diagnosticos_eslint(saida, raiz)
+        notas.append(f"estilo: {len(js)} arquivo(s) conferido(s) com eslint")
+    web = [a for a in arquivos if a.lower().endswith(EXTENSOES_PRETTIER)]
+    if web and _tem_config(raiz, CONFIGS_PRETTIER, "prettier"):
+        _, saida = rodar(["npx", "prettier", "--check", *web], raiz)
+        achados += diagnosticos_prettier(saida, raiz)
+        notas.append(f"estilo: {len(web)} arquivo(s) conferido(s) com prettier")
+    if (js or web) and not notas:
+        notas.append("estilo: sem configuração de eslint/prettier no repositório — nada a conferir")
+    return achados, notas
+
+
 # ---------------------------------------------------------------- cobertura
 def sem_codigo_executavel(alvo: Path, rel: str) -> bool:
     """Interface, enum ou contrato sem corpo: a ferramenta de cobertura não tem o que instrumentar."""
@@ -1074,6 +1234,19 @@ def executar(args) -> int:
         L.append("# validação (sem trabalho: sem contador de rodadas e sem filtro de arquivos autorizados)")
 
     L += notas_da_lista(itens)
+    if args.trabalho and args.fechamento:
+        testes_presentes = [i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])]
+        sem_teste, notas_rastreio = rastreio_criterios(raiz, pasta, args.trabalho, testes_presentes)
+        L += notas_rastreio
+        if sem_teste:
+            L.append(f"\nRASTREIO: {len(sem_teste)} critério(s) de aceite sem teste autorizado que o cite:")
+            L += [f"- {i}: {texto[:160]}" for i, texto in sem_teste]
+            L.append("\nCada critério precisa de um teste que o prove e o cite pelo id num texto entre aspas — "
+                     "[Trait(\"Criterio\", \"C1\")] (xUnit), [Category(\"C1\")] (NUnit), [TestCategory(\"C1\")] "
+                     "(MSTest) ou it(\"C1: …\") (Jest) —, num arquivo de teste da lista autorizada. Teste fora da "
+                     "lista é escopo: volte a elaboracao.")
+            print("\n".join(L))
+            return SAIDA_RASTREIO
     # o mesmo arquivo citado de duas formas é medido uma vez só
     producao = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and medido(i["caminho"])))
     # gerado por ferramenta (EF, T4, NSwag...) não é escrito à mão: fora da estrutura, do DRY e da cobertura
@@ -1108,6 +1281,16 @@ def executar(args) -> int:
             return SAIDA_ESTRUTURA
         if not any(n.startswith("estrutura:") for n in notas):
             L.append("estrutura ok")
+        # 2b. estilo: a régua do time (.editorconfig / eslint / prettier) no que a unidade criou ou tocou
+        tocados = [rel for rel in producao + testes if not intocado_no_head(raiz, rel)]
+        estilo, notas_estilo = etapa_estilo(raiz, pilha, tocados, config, autorizados)
+        L += notas_estilo
+        if estilo:
+            L += relatorio_erros("estilo fora da configuração do time", estilo, raiz)
+            L.append("\nCorrija no arquivo seguindo a configuração do time (.editorconfig, eslint, prettier): é a mesma "
+                     "régua que o build e o editor do time aplicam. Mudar a configuração é decisão humana.")
+            print("\n".join(L))
+            return SAIDA_ESTRUTURA
         # 3. testes: primeiro só os da lista (segundos); passou, a bateria completa (dependentes e cobertura)
         direcionado = testes_direcionados(raiz, pilha, testes, config, tmp)
         if direcionado is not None:

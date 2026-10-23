@@ -13,11 +13,13 @@ Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, só leitura, s
 | `harness_no` | tudo de um símbolo: anotação, regras, bases, registros, saúde, quem chega, para onde sai, gêmeos, fluxos em que aparece |
 | `harness_fluxo` | roteiro forward (arquivo:linha por passo) + bloco curado de `fluxos-e2e.md` com confiança, hipóteses, fora-do-mapa |
 | `harness_impacto` | dependentes por peso, profundidade limitada, e o que o grafo não vê |
-| `harness_receita` | "como se cria um X aqui" por papel ou intenção, com exemplar real, esqueleto, registro, variantes por tecnologia, decisão humana |
-| `harness_arquitetura` | seções escolhidas de `arquitetura.md` (identidade, idioma, DI, patterns, perguntas) |
+| `harness_receita` | "como se cria um X aqui" por papel ou intenção, com exemplar real, esqueleto, registro, variantes por tecnologia, decisão humana; com `nome=<Novo>`, o esqueleto do tipo novo (arquivo, namespace, assinaturas, contrato ratificado do papel) |
+| `harness_exemplo` | forma de referência de um papel (few-shot com "Não faça"): command, query, handlers, entidade, objeto de valor, eventos, producer, consumer, worker, job, repositório, cliente HTTP, options, testes… — aceita apelido (`IWorker`, `IProducer`) ou nome de tipo |
+| `harness_arquitetura` | seções escolhidas de `arquitetura.md` (identidade, idioma, DI, patterns, perguntas, regras do time e contratos por papel ratificados — seção 8 — e propostos — seção 9) |
+| `harness_regras_arquitetura` | regras de arquitetura do time e, com `inventario=true`, quem as viola hoje |
 | `harness_saude` | tag de risco por porta/símbolo/host, ou top N |
 | `harness_pendentes` | cobertura e contagem por seção; lista de uma seção |
-| `harness_transversais` | middleware, filtros, behaviors, jobs, hubs — registro, escopo, ordem |
+| `harness_transversais` | middleware, filtros, behaviors, jobs, hubs — registro, escopo, ordem, efeito do mecanismo — e as armadilhas que mudam comportamento de longe (filtro global de consulta, `SaveChanges` sobrescrito, resiliência HTTP, serialização global…) |
 | `harness_topologia` | o outro lado de um tópico/rota entre repositórios (`--federar`) |
 | `harness_regras` | regras de negócio mapeadas que casam com um termo |
 | `harness_trabalhos` | tarefas e vereditos; o bastão de uma |

@@ -125,6 +125,7 @@ CASOS = [
     ("arestas curadas só pelo script", "Write", {"file_path": ".harness/arestas-curadas.jsonl"}, True),
     ("padrões de fluxo só pelo script", "Edit", {"file_path": ".harness/padroes-fluxo.json"}, True),
     ("referência vem do instalador", "Write", {"file_path": ".harness/referencia-harness.md"}, True),
+    ("exemplos few-shot vêm do instalador", "Edit", {"file_path": ".harness/exemplos-padrao.md"}, True),
     ("shell: curadoria pelo script", "PowerShell",
      {"command": "python .harness/curar_fluxo.py --de A --para B --tipo chama --evidencia X.cs:1 --autor agente:t"}, False),
     ("shell: validação em cascata", "PowerShell",

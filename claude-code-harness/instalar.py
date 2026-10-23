@@ -31,7 +31,7 @@ CONTRATO = ["CLAUDE.md", ".claude/agents", ".claude/commands", ".claude/skills",
 SONDA = ".claude/agents/sonda-harness.md"
 # .harness/: codigo e contrato (sempre atualizado); conhecimento humano e semente (so se faltar).
 PIPELINE_CODIGO = ["*.py", "adaptadores/*.py", "requirements.txt", "modelos-mapeamento.json",
-                   "dominio-mapeamento.json", "referencia-harness.md",
+                   "dominio-mapeamento.json", "referencia-harness.md", "exemplos-padrao.md",
                    "taxonomia-mapeamento.md", "checklist-sessao.md", "telemetria.md",
                    # o carimbo vai junto: e ele que o proximo instalador le para
                    # decidir se pode publicar ou se rebaixaria o que ja esta la

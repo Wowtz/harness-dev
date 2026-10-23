@@ -11,6 +11,8 @@ arquitetura.py — "como se faz AQUI": receitas geradas do código real, por pap
                                                 # decisão HUMANA: regra de arquitetura medida pelo validar_entrega.py
   python .harness/arquitetura.py --desativar-regra <id> --quem <nome>
   python .harness/arquitetura.py --regras       # lista as regras registradas e os detectores que existem
+  python .harness/arquitetura.py --contrato Handler --quem Walter [--bases "IRequestHandler<,>|I{Nome}"] [--sealed sim] [--record sim]
+                                                # decisão HUMANA: ratifica o contrato de um papel (proposto na seção 9)
 
 O que sai em arquitetura.md (GERADO — não editar):
   1. Idioma dos identificadores (pt / en / misto) com contagem e exemplos — "métodos ficam em português"
@@ -22,6 +24,7 @@ O que sai em arquitetura.md (GERADO — não editar):
   6. Quando NÃO existe: intenção da task → receita que encaixa.
 
   8. Regras de arquitetura decididas pelo humano (decisoes-arquitetura.json → regras), com o conserto de cada uma.
+  9. Contratos por papel: a convenção dominante de cada sufixo (bases, sealed, record), proposta para ratificar.
 
 Decisão humana (decisoes-arquitetura.json) manda sobre a heurística: exemplar canônico fixado pelo humano é usado até que seu hash mude (vira stale, nunca sobrescrito).
 """
@@ -290,7 +293,11 @@ def escolher_exemplar(membros, anot, saude, decisoes, papel):
     m = sorted(membros, key=score)[0]
     return m, "heurística (anotado, registrado, sem bugfix recente, tamanho médio) — fixe com --canonico"
 
-def convencoes(membros):
+def convencoes(membros, exemplar=None):
+    """Pasta e namespace dominantes; no empate vence o do exemplar (sem isso, a ordem de inserção punha
+    `templates/` à frente da pasta onde o código vivo mora)."""
+    def primeiro(contagem, preferido):
+        return sorted(contagem.items(), key=lambda par: (-par[1], par[0] != preferido))[:2]
     pastas = Counter("/".join(m["arquivo"].split("/")[:-1]) for m in membros)
     sufixos = Counter()
     for m in membros:
@@ -298,7 +305,9 @@ def convencoes(membros):
         mm = re.search(r"(Controller|Handler|Service|Servico|Repository|Repositorio|Consumer|Job|Worker|Client|Cliente|Command|Query|Comando|Consulta)$", n)
         sufixos[mm.group(1) if mm else "(sem sufixo)"] += 1
     ns = Counter(dono_no(m) for m in membros)
-    return pastas.most_common(2), sufixos.most_common(2), ns.most_common(2)
+    pasta_ex = "/".join(exemplar["arquivo"].split("/")[:-1]) if exemplar else None
+    ns_ex = dono_no(exemplar) if exemplar else None
+    return primeiro(pastas, pasta_ex), sufixos.most_common(2), primeiro(ns, ns_ex)
 
 
 def resolver_canonico(membros, referencia):
@@ -1379,7 +1388,7 @@ def render(
         membros = R.get(papel, [])
         if not membros: continue
         ex, como = escolher_exemplar(membros, anot, saude, decisoes, papel)
-        pastas, sufixos, nss = convencoes(membros)
+        pastas, sufixos, nss = convencoes(membros, ex)
         tecs_papel = sorted({t for m in membros for t in m.get("tecs", [])})
         L.append(f"### {papel} ({len(membros)} no repo)" + (f" · tecnologias: {', '.join(tecs_papel)}" if tecs_papel else ""))
         if ex is None:
@@ -1451,6 +1460,20 @@ def render(
     else:
         L.append("- nenhuma. Regra decidida pelo time entra por `python .harness/arquitetura.py --regra <id> --detector <d> "
                  "--titulo \"...\" --conserto \"...\" --quem <nome>`, só depois da resposta humana explícita.")
+    L += ["", "## 9. Contratos por papel (convenção dominante do repositório; vira regra só quando o humano ratifica)", ""]
+    import regras_codigo
+    ratificados = {s for r in (decisoes.get("regras") or {}).values()
+                   if r.get("detector") == "contrato-papel" and r.get("ativa", True) for s in r.get("sufixos") or []}
+    propostas = regras_codigo.propor_contratos(cat["nos"])
+    for proposta in propostas:
+        estado = "✔ ratificado (seção 8)" if proposta["sufixo"] in ratificados else (
+            f"ratifique: `python .harness/arquitetura.py --contrato {proposta['sufixo']} --quem <nome>`")
+        fora = (f" · fora do contrato hoje ({len(proposta['fora'])}): {', '.join(proposta['fora'][:6])}"
+                f"{' …' if len(proposta['fora']) > 6 else ''}") if proposta["fora"] else ""
+        L.append(f"- `*{proposta['sufixo']}` ({proposta['membros']} tipos): {regras_codigo.descrever_contrato(proposta)}"
+                 f"{fora} · {estado}")
+    if not propostas:
+        L.append("- nenhuma convenção dominante (papel com ≥5 tipos e exigência cumprida por ≥70% deles).")
     L += ["", "## Decisões humanas", ""]
     if decisoes.get("canonicos"):
         for papel, d in decisoes["canonicos"].items():
@@ -1480,6 +1503,10 @@ def main():
     ap.add_argument("--escopo", default=None, help="globs separados por vírgula (padrão **/*.cs)")
     ap.add_argument("--desativar-regra", metavar="ID")
     ap.add_argument("--regras", action="store_true", help="lista regras registradas e detectores disponíveis")
+    ap.add_argument("--contrato", metavar="SUFIXO", help="ratifica o contrato do papel (decisão humana; exige --quem)")
+    ap.add_argument("--bases", help="bases aceitas, separadas por | (ex.: IRequestHandler<,>|I{Nome}); padrão: a proposta")
+    ap.add_argument("--sealed", choices=("sim", "nao"))
+    ap.add_argument("--record", choices=("sim", "nao"))
     a = ap.parse_args()
     raiz = AQUI.parent
     import regras_codigo
@@ -1489,6 +1516,30 @@ def main():
                   f"{'ativa' if r.get('ativa', True) else 'desativada'} · {r.get('quem')} {r.get('data')}")
         print("detectores: " + "; ".join(f"{k} ({v})" for k, v in regras_codigo.DETECTORES.items()))
         return
+    if a.contrato:
+        quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None
+        try:
+            catalogo_contrato = json.loads((AQUI / "catalogo.json").read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            catalogo_contrato = {"nos": []}
+        proposta = next((p for p in regras_codigo.propor_contratos(catalogo_contrato.get("nos", []))
+                         if p["sufixo"] == a.contrato), {})
+        contrato = {"sufixos": [a.contrato],
+                    "bases": [b.strip() for b in a.bases.split("|") if b.strip()] if a.bases else proposta.get("bases", []),
+                    "sealed": (a.sealed == "sim") if a.sealed else bool(proposta.get("sealed")),
+                    "record": (a.record == "sim") if a.record else bool(proposta.get("record"))}
+        try:
+            r = regras_codigo.registrar(AQUI, f"contrato-{a.contrato.lower()}", "contrato-papel",
+                                        f"Contrato do papel {a.contrato}",
+                                        f"todo *{a.contrato} de produção: {regras_codigo.descrever_contrato(contrato)}",
+                                        quem, a.escopo, parametros=contrato)
+        except regras_codigo.RegraInvalida as exc:
+            print(f"recusado: {exc}")
+            sys.exit(2)
+        print(f"contrato do papel {a.contrato} gravado como regra {r['id']}: {regras_codigo.descrever_contrato(contrato)}"
+              f" ({r['quem']} {r['data']})")
+        if not (AQUI / "catalogo.json").exists():
+            return
     if a.regra or a.desativar_regra:
         # --quem tem padrão "humano" nas outras decisões; regra exige o nome explícito de quem decidiu
         quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None

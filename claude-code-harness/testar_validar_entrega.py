@@ -323,6 +323,22 @@ def integracao_dotnet() -> None:
         codigo, saida = validar("--nova-unidade")
         checar("escrito à mão sem atributo e sem teste continua reprovando", codigo == 3
                and ("Calc/Registro.cs: SEM DADOS" in saida or "Calc/Registro.cs: linhas 0%" in saida), saida[-600:])
+
+        # 8) estilo: com .editorconfig do time, o arquivo tocado passa pelo dotnet format (só ele)
+        trabalho.write_text(TRABALHO_PADRAO, encoding="utf-8")
+        (raiz / ".harness" / "validacao.json").unlink()
+        (raiz / ".editorconfig").write_text("root = true\n\n[*.cs]\nindent_style = space\nindent_size = 4\n", encoding="utf-8")
+        for comando in (["git", "add", "-A"], ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "passo 7"]):
+            subprocess.run(comando, cwd=raiz, **UTF8)
+        calc.write_text(CALCULADORA_OK.replace("    public int Somar", "  public int Somar"), encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("estilo: arquivo tocado fora do .editorconfig sai 6 pelo dotnet format, com linha",
+               codigo == 6 and "estilo fora da configuração do time" in saida and "WHITESPACE" in saida
+               and "Calc/Calculadora.cs:5" in saida, saida[-800:])
+        calc.write_text(CALCULADORA_OK.replace("=> a + b;", "=> b + a;"), encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("estilo: arquivo no padrão do time segue a cascata",
+               codigo in (0, 3) and "conferido(s) com dotnet format" in saida, saida[-600:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 
@@ -389,6 +405,19 @@ def leitores() -> None:
                              reformar=False)))
         checar("comentários: validacao.json → comentarios_permitidos amplia as diretivas",
                titulos_c(comentado, None, {"comentarios_permitidos": [r"^//", r"^/\*"]}) == [])
+        diags = v.diagnosticos_dotnet_format(
+            "/r/Calc/A.cs(5,3): error WHITESPACE: Fix whitespace formatting. Insert '\\s\\s'. [/r/Calc/Calc.csproj]\n"
+            "/r/Calc/A.cs(5,3): error WHITESPACE: Fix whitespace formatting. Insert '\\s\\s'. [/r/Calc/Calc.csproj]\n"
+            "/r/Calc/A.cs(7,9): warning IDE0007: use 'var' instead of explicit type [/r/Calc/Calc.csproj]\n", tmp)
+        checar("estilo: leitor do dotnet format (dedup, código e linha)",
+               [(d["linha"], d["titulo"].split(":")[0]) for d in diags] == [(5, "WHITESPACE"), (7, "IDE0007")], str(diags))
+        diags = v.diagnosticos_eslint('[{"filePath": "/r/src/a.ts", "messages": [{"line": 3, "ruleId": "no-unused-vars", '
+                                      '"message": "x is unused", "severity": 2}]}]', tmp)
+        checar("estilo: leitor do eslint em JSON", [(d["linha"], d["titulo"]) for d in diags] ==
+               [(3, "no-unused-vars: x is unused")], str(diags))
+        diags = v.diagnosticos_prettier("Checking formatting...\n[warn] src/a.ts\n[warn] Code style issues found in the "
+                                        "above file. Run Prettier with --write to fix.\n", tmp)
+        checar("estilo: leitor do prettier ignora o resumo", len(diags) == 1 and diags[0]["arquivo"].name == "a.ts", str(diags))
         checar("comentários: TypeScript também", any("comentário(s)" in v["titulo"] for v in e.avaliar(
             "src/app/prazo.service.ts", "export class PrazoService {\n  dias(x: number): number {\n    // soma\n    return x;\n  }\n}\n",
             None, {})))
@@ -817,6 +846,30 @@ def executar_simulado() -> None:
                v.configs_jest(raiz, ["libs/cadastros/src/lib/a.ts"], {"jest_config": "x/jest.config.js"}) == ["x/jest.config.js"])
         shutil.rmtree(raiz / "libs")
         (raiz / "jest.config.ts").unlink()
+        # Rastreio: no fechamento, cada critério de aceite (C1, C2…) precisa de teste autorizado que o cite
+        criterios = ("\n## Critérios de aceite\n- **C1** — QUANDO o pedido é aberto O SISTEMA DEVE gravar o total\n"
+                     "- **C2** — SE o valor for negativo, ENTÃO O SISTEMA DEVE recusar\n- **C3** — gravar rápido\n")
+        lista_rastreio = f"## Arquivos autorizados\n- `{h}`\n- `{teste}`\n" + criterios
+        (raiz / teste).write_text('namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests\n{\n'
+                                  '    [Trait("Criterio", "C1")]\n    public void GravaOTotal() { }\n}\n', encoding="utf-8")
+        codigo, saida = validar(lista_rastreio)
+        checar("rastreio: critério sem teste que o cite sai 8 no fechamento, listando quem falta",
+               codigo == 8 and "- C2:" in saida and "- C3:" in saida and "- C1:" not in saida, saida[-500:])
+        checar("rastreio: critério fora do formato EARS vira nota", "fora do formato EARS" in saida and "C3" in saida)
+        codigo, saida = validar(lista_rastreio, fechamento=False)
+        checar("rastreio: fora do fechamento não bloqueia", codigo == 3, saida[-300:])
+        (raiz / teste).write_text('namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests\n{\n'
+                                  '    [Trait("Criterio", "C1")]\n    public void GravaOTotal() { }\n\n'
+                                  '    [Theory]\n    [Trait("Criterio", "C2")]\n    [Trait("Criterio", "C3")]\n'
+                                  '    public void RecusaNegativo() { }\n}\n', encoding="utf-8")
+        codigo, saida = validar(lista_rastreio)
+        checar("rastreio: todos os critérios citados seguem a cascata", codigo == 3
+               and "3 de 3 critério(s) com teste" in saida, saida[-500:])
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n- `{teste}`\n")
+        checar("rastreio: trabalho sem critérios com id vira nota, não parada",
+               codigo == 3 and "não tem critérios de aceite com id" in saida, saida[-300:])
+        (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
+
         # Escopo: arquivo alterado fora da lista de todo trabalho aprovado para antes de tudo (saída 7)
         intruso = raiz / "source/Loja.Svc.Api/Intruso.cs"
         intruso.write_text("namespace Loja.Svc.Api;\npublic class Intruso { }\n", encoding="utf-8")
@@ -1014,7 +1067,8 @@ def regras_arquitetura() -> None:
         ("mensageria-tecnologia", "using RabbitMQ.Client;\nclass A { void F() { var c = new Confluent.Kafka.ProducerConfig(); } }",
          "using Empresa.Mensageria;\nclass A { }"),
     ]
-    checar("um caso por detector do catálogo", {c[0] for c in casos} == set(rc.DETECTORES))
+    checar("um caso por detector do catálogo (contrato-papel tem casos próprios)",
+           {c[0] for c in casos} == set(rc.DETECTORES) - {"contrato-papel"})
     for detector, positivo, negativo in casos:
         checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, "src/App/A.cs", detector)))
         checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, "src/App/A.cs", detector) == [],
@@ -1129,6 +1183,78 @@ def regras_arquitetura() -> None:
                and "PrazoService.cs: 2 ocorrência(s) — linhas 6" in inv.stdout, inv.stdout[-600:] + inv.stderr[-300:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
+
+    # contrato por papel: proposto pela convenção dominante do repo, ratificado pelo humano, medido como regra
+    nos = [{"id": f"A.C{i}CommandHandler", "nome": f"C{i}CommandHandler", "lang": "cs", "dono": "A",
+            "tipo_declaracao_cs": "class_declaration", "modifiers": ["public", "sealed"],
+            "bases": [f"ICommandHandler<C{i}Command, Result<Guid>>"], "arquivo": "src/App/C.cs"} for i in range(6)]
+    nos += [{"id": "A.ForaCommandHandler", "nome": "ForaCommandHandler", "lang": "cs", "dono": "A",
+             "tipo_declaracao_cs": "class_declaration", "modifiers": ["public"], "bases": [], "arquivo": "src/App/F.cs"}]
+    nos += [{"id": f"A.P{i}Service", "nome": f"P{i}Service", "lang": "cs", "dono": "A", "tipo_declaracao_cs": "class_declaration",
+             "modifiers": ["public"], "bases": [f"IP{i}Service"], "arquivo": "src/App/S.cs"} for i in range(5)]
+    nos += [{"id": f"A.T{i}Service", "nome": f"T{i}Service", "lang": "cs", "dono": "A", "tipo_declaracao_cs": "class_declaration",
+             "modifiers": ["public"], "bases": [], "arquivo": "tests/App.Tests/T.cs"} for i in range(9)]
+    nos += [{"id": f"A.Q{i}Command", "nome": f"Q{i}Command", "lang": "cs", "dono": "A", "tipo_declaracao_cs": "record_declaration",
+             "modifiers": ["public"], "bases": ["IRequest<Result>"], "arquivo": "src/App/Q.cs"} for i in range(4)]
+    propostas = {p["sufixo"]: p for p in rc.propor_contratos(nos)}
+    checar("contrato: propõe a convenção dominante (base, sealed) e lista quem está fora",
+           propostas.get("CommandHandler", {}).get("bases") == ["ICommandHandler<,>"]
+           and propostas["CommandHandler"].get("sealed") is True and propostas["CommandHandler"]["fora"] == ["ForaCommandHandler"],
+           str(propostas.get("CommandHandler")))
+    checar("contrato: classe que implementa a interface com o próprio nome vira I{Nome}",
+           propostas.get("Service", {}).get("bases") == ["I{Nome}"], str(propostas.get("Service")))
+    checar("contrato: teste não entra na convenção e papel com menos de 5 tipos não é proposto",
+           propostas["Service"]["membros"] == 5 and "Command" not in propostas)
+    contrato_ch = {"id": "contrato-commandhandler", "detector": "contrato-papel", "escopo": "**/*.cs",
+                   "sufixos": ["CommandHandler"], "bases": ["ICommandHandler<,>"], "sealed": True}
+    contrato_h = {"id": "contrato-handler", "detector": "contrato-papel", "escopo": "**/*.cs",
+                  "sufixos": ["Handler"], "bases": ["IRequestHandler<,>"]}
+    codigo_contrato = ("namespace A;\npublic class XCommandHandler : IFoo { public class Interno : IBar { } }\n"
+                       "public sealed class YCommandHandler : ICommandHandler<Y, R> { }\n"
+                       "public abstract class BaseCommandHandler { }\npublic class ZHandler { }\n")
+    achados = rc.violacoes(codigo_contrato, "src/App/X.cs", [contrato_ch, contrato_h])
+    checar("contrato: acusa base e sealed que faltam; abstrato, aninhado e quem cumpre ficam de fora",
+           achados.get("contrato-commandhandler") == [(2, "XCommandHandler sem base ICommandHandler<,>, sealed")], str(achados))
+    checar("contrato: sufixo mais longo vence (XCommandHandler não cai no contrato de Handler)",
+           achados.get("contrato-handler") == [(5, "ZHandler sem base IRequestHandler<,>")], str(achados))
+    checar("contrato: I{Nome} exige a interface com o nome da própria classe",
+           rc.violacoes("public class PedidoService : IPedidoService { }\npublic class FreteService : IOutro { }\n",
+                        "a.cs", [{"id": "c", "detector": "contrato-papel", "escopo": "**/*.cs", "sufixos": ["Service"],
+                                  "bases": ["I{Nome}"]}]) == {"c": [(2, "FreteService sem base IFreteService")]})
+    raiz_c = Path(tempfile.mkdtemp(prefix="validar-contrato-"))
+    try:
+        (raiz_c / ".harness").mkdir()
+        try:
+            rc.registrar(raiz_c / ".harness", "contrato-handler", "contrato-papel", "Contrato", "x", "Walter",
+                         parametros={"sufixos": ["Handler"]})
+            recusou = False
+        except rc.RegraInvalida:
+            recusou = True
+        checar("contrato: sem exigência (bases, sealed ou record) é recusado", recusou)
+        rc.registrar(raiz_c / ".harness", "contrato-handler", "contrato-papel", "Contrato do papel Handler", "implemente",
+                     "Walter", parametros={"sufixos": ["Handler"], "bases": ["IRequestHandler<,>"], "sealed": True})
+        handler = raiz_c / "src" / "Loja.Svc.Application" / "Pedidos" / "AprovarPedidoHandler.cs"
+        handler.parent.mkdir(parents=True)
+        base_h = ("namespace Loja.Svc.Application.Pedidos;\n\npublic class AprovarPedidoHandler\n{\n"
+                  "    public int Handle(int x) => x;\n}\n")
+        handler.write_text(base_h, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz_c, check=True, **UTF8)
+        shutil.copy2(NUCLEO / "regras_codigo.py", raiz_c / ".harness" / "regras_codigo.py")
+        rel_h = "src/Loja.Svc.Application/Pedidos/AprovarPedidoHandler.cs"
+        titulos_h = lambda: [x["titulo"] for x in v.etapa_estrutura(raiz_c, [rel_h], {}, {})[0]]
+        checar("contrato: arquivo intocado não é medido", titulos_h() == [], str(titulos_h()))
+        handler.write_text(base_h.replace("=> x;", "=> x + 1;"), encoding="utf-8")
+        checar("contrato: tocado reprova com o que falta e o conserto",
+               any("regra contrato-handler" in x and "AprovarPedidoHandler sem base IRequestHandler<,>, sealed" in x
+                   for x in titulos_h()), str(titulos_h()))
+        handler.write_text(base_h.replace("public class AprovarPedidoHandler",
+                                          "public sealed class AprovarPedidoHandler : IRequestHandler<AprovarPedido, int>")
+                           .replace("=> x;", "=> x + 1;"), encoding="utf-8")
+        checar("contrato: tocado que cumpre passa", not any("contrato-handler" in x for x in titulos_h()), str(titulos_h()))
+    finally:
+        shutil.rmtree(raiz_c, ignore_errors=True)
 
     # limites_por_papel: o papel decide linhas por arquivo e por tipo; padrão segue 300/250 e ninguém vem isento
     metodos = "".join(f"    public int M{i}(int x)\n    {{\n        return x + {i};\n    }}\n\n" for i in range(64))

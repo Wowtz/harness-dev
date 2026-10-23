@@ -29,6 +29,7 @@ if [ -d "$AQUI/power-harness" ]; then
   SERVIDOR="$(cd "$AQUI/../.." && pwd)/harness-core/mcp_harness.py"
   if [ -f "$SERVIDOR" ]; then
     cp "$SERVIDOR" "$KIRO_HOME/harness/power-harness/mcp_harness.py"
+    cp "$(dirname "$SERVIDOR")/exemplos-padrao.md" "$KIRO_HOME/harness/power-harness/exemplos-padrao.md"
     diga "  servidor publicado no power (sincronizado do template)"
   else
     diga "  aviso: harness-core/mcp_harness.py não encontrado — o power ficará sem servidor"

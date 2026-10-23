@@ -160,6 +160,64 @@ def main() -> int:
         cortado = m.cortar("x" * (m.MAX + 500))
         checar("truncamento se anuncia", "cortado:" in cortado and "refine" in cortado)
 
+        print("\n=== harness_exemplo: few-shot por papel, pelo papel, apelido ou nome de tipo")
+        import shutil
+        shutil.copy2(AQUI.parent / "harness-core" / "exemplos-padrao.md", local / ".harness")
+        indice = m.harness_exemplo(raiz=str(local))
+        checar("sem papel devolve o índice", "Papéis:" in indice and "```" not in indice)
+        for pedido, papel in (("worker", "worker"), ("IWorker", "worker"), ("IProducer", "producer"),
+                              ("BackgroundService", "worker"), ("Quartz", "job"), ("consumer", "consumer"),
+                              ("CancelarPedidoCommandHandler", "handler-comando"), ("ObjetoDeValor", "objeto-de-valor"),
+                              ("IUnitOfWork", "unidade-de-trabalho"), ("AprovarPedidoCommand", "command")):
+            saida = m.harness_exemplo(pedido, raiz=str(local))
+            checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
+        checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
+        secoes = m._secoes_exemplos((local / ".harness" / "exemplos-padrao.md").read_text(encoding="utf-8"))
+        familia = {"marcadores", "command", "query", "handler-comando", "handler-query", "handler-evento", "evento-de-dominio",
+                   "evento-de-integracao", "producer", "consumer", "worker", "job", "repositorio", "unidade-de-trabalho",
+                   "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario"}
+        checar("a família inteira de papéis tem exemplo", familia <= set(secoes))
+        checar("todo exemplo de C# diz o que não fazer",
+               all("Não faça" in s for s in secoes.values()))
+
+        print("\n=== harness_receita com nome: esqueleto do novo tipo a partir do exemplar")
+        (local / "src" / "Pedidos" / "CriarPedido").mkdir(parents=True)
+        (local / "src" / "Pedidos" / "CriarPedido" / "CriarPedidoCommandHandler.cs").write_text(
+            "namespace Loja.Pedidos.CriarPedido;\n\npublic class CriarPedidoCommandHandler : IRequestHandler<CriarPedidoCommand, Guid>\n"
+            "{\n    public CriarPedidoCommandHandler(IPedidoRepository pedidos, IOrderingContext contexto) { }\n}\n", encoding="utf-8")
+        (local / ".harness" / "arquitetura.md").write_text(
+            "# arquitetura\n\n## 5. Receitas por papel\n\n### handler-comando (3 no repo)\n"
+            "- exemplar: `CriarPedidoCommandHandler` · id `Loja.Pedidos.CriarPedido.CriarPedidoCommandHandler` — "
+            "src/Pedidos/CriarPedido/CriarPedidoCommandHandler.cs:3 · heurística\n"
+            "- pasta: `src/Pedidos/CriarPedido/` (1) · sufixo: `Handler` (3) · namespace: `Loja.Pedidos.CriarPedido`\n"
+            "- esqueleto (assinaturas do exemplar):\n  ```\n"
+            "  public class CriarPedidoCommandHandler : IRequestHandler<CriarPedidoCommand, Guid>\n"
+            "  public CriarPedidoCommandHandler(IPedidoRepository pedidos, IOrderingContext contexto)\n  ```\n\n"
+            "## 6. Quando não existe\n- nada\n\n## 7. Perguntas\n", encoding="utf-8")
+        (local / ".harness" / "decisoes-arquitetura.json").write_text(json.dumps({"regras": {"contrato-commandhandler": {
+            "id": "contrato-commandhandler", "detector": "contrato-papel", "sufixos": ["CommandHandler"],
+            "bases": ["IRequestHandler<,>"], "sealed": True, "quem": "Walter", "data": "2026-10-23", "ativa": True}}}), encoding="utf-8")
+        receita = m.harness_receita("criar", raiz=str(local), nome="CancelarPedido")
+        checar("sem nome, a receita fica como era", "## Esqueleto" not in m.harness_receita("criar", raiz=str(local)))
+        checar("arquivo com o radical trocado e o nome do tipo",
+               "`src/Pedidos/CancelarPedido/CancelarPedidoCommandHandler.cs`" in receita)
+        checar("namespace lido do arquivo do exemplar, radical trocado", "`Loja.Pedidos.CancelarPedido`" in receita)
+        checar("assinatura com o nome novo e o sealed do contrato",
+               "public sealed class CancelarPedidoCommandHandler : IRequestHandler<CancelarPedidoCommand, Guid>" in receita)
+        checar("radical só troca como palavra inteira do identificador", "IPedidoRepository" in receita and "IOrderingContext" in receita)
+        checar("contrato ratificado citado com quem decidiu", "contrato-commandhandler" in receita and "Walter" in receita)
+        checar("aponta o exemplo do papel", "harness_exemplo `handler-comando`" in receita)
+        checar("nome com sufixo dá o mesmo tipo",
+               "CancelarPedidoCommandHandler.cs" in m.harness_receita("criar", raiz=str(local), nome="CancelarPedidoCommandHandler"))
+        cat = json.loads((local / ".harness" / "catalogo.json").read_text(encoding="utf-8"))
+        cat["nos"].append({"id": "local.Pedidos.CriarPedido.CriarPedidoCommandHandler", "kind": "handler",
+                           "arquivo": "src/Pedidos/CriarPedido/CriarPedidoCommandHandler.cs", "linha": 3, "hash": "h2"})
+        (local / ".harness" / "catalogo.json").write_text(json.dumps(cat), encoding="utf-8")
+        repetido = m.harness_receita("criar", raiz=str(local), nome="CriarPedido")
+        checar("nome que já está no catálogo vira aviso de reuso", "já existe" in repetido)
+        sem_receita = m.harness_receita("worker", raiz=str(local))
+        checar("papel sem receita aponta o exemplo, com o sim do humano", "harness_exemplo" in sem_receita and "humano" in sem_receita)
+
         print("\n=== anotações e teto do lote, pelo SDK real (o que o cliente recebe no tools/list)")
         real = anotacoes_reais()
         if real is None:
@@ -168,7 +226,7 @@ def main() -> int:
             escritoras = {"harness_gravar_eventos", "harness_curar_aresta", "harness_aprovar_padrao"}
             de_estado = {"harness_usar", "harness_preflight"}
             leitura = set(real) - escritoras - de_estado
-            checar("29 ferramentas publicadas", len(real) == 29)
+            checar("30 ferramentas publicadas", len(real) == 30)
             checar("leitura pura marcada read-only (paraleliza no cliente)",
                    all(real[n]["readOnlyHint"] is True for n in leitura))
             checar("escritoras e as que fixam a raiz ficam sequenciais",

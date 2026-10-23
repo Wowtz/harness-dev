@@ -635,7 +635,11 @@ def extrair_cs(caminho: Path, rel: str, src: bytes, nos: list, arestas: list, tr
                             r"AuthorizationHandler": "autorizacao", r"IInterceptor": "interceptor",
                             r"ValueConverter": "conversor", r"JsonConverter": "conversor",
                             r"IHostedService|BackgroundService": "job", r"Profile$": "mapeamento",
-                            r"AbstractValidator": "validacao"}
+                            r"AbstractValidator": "validacao",
+                            r"I?(SaveChanges|DbCommand|DbConnection|DbTransaction|Materialization|QueryExpression)Interceptor":
+                                "interceptor-ef",
+                            r"IEndpointFilter": "filtro-endpoint", r"IStartupFilter": "startup",
+                            r"IModelBinder(Provider)?$": "model-binder"}
             for b in bases:
                 for padrao, rotulo in transversais.items():
                     if re.search(padrao, b):
@@ -901,15 +905,54 @@ def extrair_cs(caminho: Path, rel: str, src: bytes, nos: list, arestas: list, tr
                 arestas.append({"de": sym, "para": f"{m.group(1)}.{m.group(2)}", "tipo": "chama"})
             params = {p["nome"]: re.sub(r"<.*>", "", p["tipo_original"]).split(".")[-1]
                       for p in parametros if p["nome"]}
-            for m in re.finditer(r"\.(Send|Publish|SendAsync|PublishAsync|Request)\s*(?:<[^>]*>)?\s*\(\s*(?:new\s+([\w.]+)|([\w]+)\b)", corpo):
-                alvo = (m.group(2) or params.get(m.group(3) or "", "")).split(".")[-1]
+            tipos_locais = {**params, **_tipos_locais_cs(corpo)}
+            for m in RE_DESPACHO_CS.finditer(corpo):
+                if not RE_RECEPTOR_DESPACHO.search(m.group("receptor")):
+                    continue  # _httpClient.SendAsync(request), _email.Send(msg): não é despacho de mensagem
+                alvo = (m.group("novo") or tipos_locais.get(m.group("var") or "", "")).split(".")[-1]
                 if alvo:
                     arestas.append({"de": sym, "para": alvo, "tipo": "despacha"})
+            for m in RE_EVENTO_DOMINIO_CS.finditer(corpo):
+                alvo = (m.group("novo") or tipos_locais.get(m.group("var") or "", "")).split(".")[-1]
+                if alvo and (m.group("metodo") != "Raise" or alvo.endswith("Event")):
+                    arestas.append({"de": sym, "para": alvo, "tipo": "despacha", "origem": "evento-de-dominio"})
             return
         for c in no.children:
             visitar(c, ns, classe, genericos_tipo)
 
     visitar(tree.root_node, "", None, {})
+
+
+# Despacho de mensagem: `<receptor>.Send|Publish…(new X(…) | variável)`. O receptor tem de ser o
+# mediator/barramento: sem esse portão, `_httpClient.SendAsync(request)` virava "despacha
+# HttpRequestMessage". A variável se resolve pelo parâmetro ou pela declaração local
+# (`var comando = new X(…)`, `X comando = …`) — o idioma dominante do .NET, que antes não ligava.
+RE_DESPACHO_CS = re.compile(
+    r"(?P<receptor>[\w.]+?)\s*\.\s*(?:Send|Publish|SendAsync|PublishAsync|Request|SendCommandAsync|PublishEventAsync|"
+    r"Publicar|PublicarAsync|Enviar|EnviarAsync|Despachar|DespacharAsync)"
+    r"\s*(?:<[^>]*>)?\s*\(\s*(?:new\s+(?P<novo>[\w.]+)|(?P<var>\w+)\b)")
+RE_RECEPTOR_DESPACHO = re.compile(r"(?i)mediat|mediad|sender|publisher|publicad|bus\b|_bus|bus$|barramento|dispatch|"
+                                  r"despach|messag|mensag|endpoint|session|commandprocessor|eventaggregator|context$")
+# Evento de domínio levantado pela entidade; o mediator o publica no SaveChanges (guia de DDD da Microsoft).
+RE_EVENTO_DOMINIO_CS = re.compile(
+    r"(?:\b|\.)(?P<metodo>AddDomainEvent|RaiseDomainEvent|RegisterDomainEvent|Raise|AdicionarEventoDeDominio|"
+    r"AdicionarEvento|RegistrarEventoDeDominio|RegistrarEvento)\s*\(\s*"
+    r"(?:new\s+(?P<novo>[\w.]+)|(?P<var>\w+)\b)")
+RE_DECLARACAO_LOCAL_CS = re.compile(
+    r"\bvar\s+(?P<a>\w+)\s*=\s*new\s+(?P<ta>[\w.]+)"
+    r"|\b(?P<tb>[A-Z][\w.]*)(?:<[^;=()]*>)?\??\s+(?P<b>[a-z_]\w*)\s*(?:=|;)"
+    r"|\bvar\s+(?P<c>\w+)\s*=\s*(?P<tc>[A-Z]\w*(?:Command|Query|Event|Request|Notification|Message))\.\w+\s*\(")
+
+
+def _tipos_locais_cs(corpo: str) -> dict[str, str]:
+    """Variável local → tipo, pelo que a sintaxe do corpo prova (a última declaração vence)."""
+    tipos = {}
+    for m in RE_DECLARACAO_LOCAL_CS.finditer(corpo):
+        nome = m.group("a") or m.group("b") or m.group("c")
+        tipo = m.group("ta") or m.group("tb") or m.group("tc")
+        if nome and tipo and tipo not in ("return", "await", "new"):
+            tipos[nome] = re.sub(r"<.*$", "", tipo).split(".")[-1]
+    return tipos
 
 
 def _erro_colisao_cs(grupo: list[dict], motivo: str) -> RuntimeError:
@@ -931,8 +974,87 @@ def _mesclar_sinais_cs(fragmentos: list[dict]) -> dict:
     return sinais
 
 
-def consolidar_nos_cs(nos: list[dict]) -> list[dict]:
-    """Consolida partials depois de ler todos os arquivos e rejeita qualquer colisão semântica real."""
+def _projeto_cs(raiz: Path, rel: str, cache: dict) -> str | None:
+    """Nome do .csproj mais próximo acima do arquivo (o assembly dele)."""
+    pasta = (raiz / rel).parent
+    chave = str(pasta)
+    if chave not in cache:
+        achado = None
+        atual = pasta
+        while atual == raiz or raiz in atual.parents:
+            projetos = sorted(atual.glob("*.csproj"))
+            if projetos:
+                achado = projetos[0].stem
+                break
+            atual = atual.parent
+        cache[chave] = achado
+    return cache[chave]
+
+
+def desambiguar_tipos_entre_projetos(raiz: Path, nos: list[dict], arestas: list[dict],
+                                     faixas: dict[str, tuple[int, int, int, int]]) -> None:
+    """Mesmo nome qualificado em PROJETOS diferentes é tipo diferente (outro assembly), não colisão.
+
+    O template de Clean Architecture põe `Microsoft.Extensions.DependencyInjection.DependencyInjection`
+    em cada camada (Application, Infrastructure, Web) — o registro por camada que o §12 recomenda.
+    Antes isso derrubava a extração inteira. Agora o id do tipo e de tudo que ele contém, naquele
+    arquivo, ganha `@<Projeto>`, e as arestas que nasceram no arquivo acompanham."""
+    tipos = defaultdict(list)
+    for indice, n in enumerate(nos):
+        if n.get("lang") == "cs" and n.get("tipo_declaracao_cs"):
+            tipos[n["id"]].append(indice)
+    cache: dict = {}
+    for ident, indices in tipos.items():
+        if len(indices) < 2 or all(nos[i].get("partial") for i in indices):
+            continue
+        projetos = {nos[i]["arquivo"]: _projeto_cs(raiz, nos[i]["arquivo"], cache) for i in indices}
+        if None in projetos.values() or len(set(projetos.values())) != len(projetos):
+            continue  # mesmo projeto (ou sem projeto): colisão de verdade, a consolidação decide
+        for arquivo, projeto in projetos.items():
+            novo = f"{ident}@{projeto}"
+            renomear = lambda valor: (novo + valor[len(ident):]) if valor == ident or valor.startswith(ident + ".") else valor
+            inicio_n, fim_n, inicio_a, fim_a = faixas.get(arquivo, (0, 0, 0, 0))
+            for n in nos[inicio_n:fim_n]:
+                if n["id"] == ident or n["id"].startswith(ident + "."):
+                    n["id"] = renomear(n["id"])
+                    n["id_base"] = renomear(n.get("id_base", n["id"]))
+                    if n.get("dono"):
+                        n["dono"] = renomear(n["dono"])
+            for a in arestas[inicio_a:fim_a]:
+                a["de"] = renomear(a["de"])
+
+
+RE_COMPILACAO_CONDICIONAL = re.compile(r"^\s*(?://)?#if\b", re.MULTILINE)
+RE_PASTA_DE_PLATAFORMA = re.compile(r"(^|/)Platforms/(Android|iOS|MacCatalyst|Windows|Tizen)/", re.IGNORECASE)
+
+
+def _colisao_condicional(grupo: list[dict], raiz: Path | None) -> bool:
+    """A mesma declaração duas vezes só é C# válido sob compilação condicional: `#if` (ou `//#if` de
+    template do `dotnet new`) num dos arquivos, ou pastas de plataforma do MAUI (Platforms/iOS…)."""
+    arquivos = {n["arquivo"] for n in grupo}
+    if len(arquivos) == 1 or all(RE_PASTA_DE_PLATAFORMA.search(a.replace("\\", "/")) for a in arquivos):
+        return True
+    if raiz is None:
+        return False
+    for arquivo in arquivos:
+        try:
+            if RE_COMPILACAO_CONDICIONAL.search((raiz / arquivo).read_text(encoding="utf-8-sig", errors="replace")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _primeira_declaracao(grupo: list[dict]) -> dict:
+    alternativas = [f"{n['arquivo']}:{n['linha']}" for n in grupo[1:]]
+    return {**grupo[0], "declaracao_condicional": True, "declaracoes_alternativas": alternativas}
+
+
+def consolidar_nos_cs(nos: list[dict], raiz: Path | None = None) -> list[dict]:
+    """Consolida partials depois de ler todos os arquivos e rejeita qualquer colisão semântica real.
+
+    Colisão sob compilação condicional (`#if`, template, pasta de plataforma) não é real: fica a
+    primeira declaração, com as alternativas anotadas, em vez de derrubar a extração inteira."""
     grupos, outros = defaultdict(list), []
     for n in nos:
         (grupos[n["id"]] if n.get("lang") == "cs" else outros).append(n)
@@ -945,11 +1067,18 @@ def consolidar_nos_cs(nos: list[dict]) -> list[dict]:
                 implementacoes = [n for n in grupo if n.get("_tem_corpo")]
                 declaracoes = [n for n in grupo if not n.get("_tem_corpo")]
                 contratos_partial = {n.get("_contrato_partial") for n in grupo}
-                if not (len(grupo) == 2 and all(n.get("partial") for n in grupo)
+                if (len(grupo) == 2 and all(n.get("partial") for n in grupo)
                         and len(implementacoes) == 1 and len(declaracoes) == 1
                         and len(contratos_partial) == 1):
+                    base = dict(implementacoes[0])
+                elif _colisao_condicional(grupo, raiz):
+                    base = _primeira_declaracao(grupo)
+                    grupo = grupo[:1]
+                else:
                     raise _erro_colisao_cs(grupo, "colisão C# da mesma assinatura (não é definição+implementação partial legal)")
-                base = dict(implementacoes[0])
+            elif not all(n.get("partial") for n in grupo) and _colisao_condicional(grupo, raiz):
+                base = _primeira_declaracao(grupo)
+                grupo = grupo[:1]
             else:
                 if not all(n.get("partial") for n in grupo):
                     raise _erro_colisao_cs(grupo, "colisão C# de tipo; nem todas as declarações são partial")
@@ -996,7 +1125,9 @@ def consolidar_nos_cs(nos: list[dict]) -> list[dict]:
         consolidados.append(base)
     ids = [n["id"] for n in consolidados]
     if len(ids) != len(set(ids)):
-        raise RuntimeError("colisão interna após consolidação C#")
+        repetidos = sorted({i for i in ids if ids.count(i) > 1})
+        raise RuntimeError("colisão interna após consolidação C#: " + "; ".join(
+            f"{n['id']} @ {n['arquivo']}:{n['linha']} kind={n.get('kind')}" for n in consolidados if n["id"] in repetidos[:3]))
     return outros + consolidados
 
 
@@ -1039,7 +1170,132 @@ RE_REG = [
     (r"\.AddValidatorsFromAssembly", "varredura:validadores", "assembly"),
     (r"\.AddAutoMapper\s*\(", "varredura:automapper", "assembly"),
     (r"\.AddAuthorization\s*\(|\.AddSingleton\s*<\s*IAuthorizationHandler\s*,\s*([\w.]+)", "autorizacao", "global"),
+    (r"\.AddEndpointFilter\s*<\s*([\w.]+)", "filtro-endpoint", "global"),
+    (r"\.AddInterceptors\s*\(\s*(?:new\s+([\w.]+)|[^)]*?GetRequiredService\s*<\s*([\w.]+))", "interceptor-ef", "global"),
+    (r"IStartupFilter\s*,\s*([\w.]+)", "startup", "global"),
+    (r"ModelBinderProviders\.Insert\s*\(\s*\d+\s*,\s*new\s+([\w.]+)", "model-binder", "global"),
 ]
+
+# O que o MECANISMO faz, independentemente de quem o escreveu. A presença do transversal sozinha não
+# avisa que um ValidationBehavior interrompe o fluxo com 400 antes do handler: o efeito sim. O efeito
+# específico daquele código (que regra valida, o que o filtro filtra) continua sendo anotação (§5).
+EFEITO_TRANSVERSAL = {
+    "pipeline": "roda em todo Send/Publish, antes e depois do handler: pode validar e interromper (400) antes dele, "
+                "abrir transação, logar ou repetir",
+    "middleware": "roda em toda requisição, na ordem de registro: pode responder sozinho e o endpoint nem roda",
+    "filtro": "envolve a ação do controller: pode curto-circuitar, trocar a resposta ou engolir a exceção",
+    "filtro-endpoint": "envolve o endpoint mínimo: pode validar, curto-circuitar ou trocar a resposta",
+    "excecao": "decide o status e o corpo de todo erro não tratado — um 200 aqui esconde falha",
+    "autorizacao": "decide 401/403 antes da ação rodar",
+    "http-handler": "intercepta toda chamada do cliente HTTP: auth, log, retry ou troca de cabeçalho",
+    "interceptor": "envolve as chamadas do serviço interceptado (proxy dinâmico): efeito antes e depois de cada método",
+    "interceptor-ef": "intercepta o EF em toda gravação ou comando SQL: auditoria, soft delete ou eventos escondidos",
+    "startup": "injeta middleware antes do pipeline do Program.cs: ordem invisível lendo o Program",
+    "model-binder": "monta os parâmetros da ação antes do controller: o valor que chega pode não ser o do request",
+    "conversor": "muda como o valor é gravado no banco ou serializado no JSON — é contrato",
+    "validacao": "regras de entrada; com behavior de validação, reprova antes do handler",
+    "job": "roda fora de requisição, no próprio agendamento, com o próprio escopo de DI",
+    "mapeamento": "AutoMapper copia por nome: propriedade nova pode vazar para o DTO ou ficar sem valor em silêncio",
+    "hub": "nó por onde muitos fluxos passam: bug aqui afeta todos",
+}
+
+# Armadilhas: configuração que muda o comportamento de MUITOS fluxos sem aparecer no caminho deles.
+# (regex, tipo, efeito, como achar o alvo) — alvo: "entidade" (Entity<X> ou IEntityTypeConfiguration<X>),
+# "dbcontext" (a classe DbContext do arquivo), "cliente-http" (AddHttpClient<X> do mesmo comando), "global".
+ARMADILHAS_CS = [
+    (r"\.HasQueryFilter\s*\(", "filtro-de-consulta", "entidade",
+     "toda consulta de {alvo} sai filtrada (soft delete, tenant…): registro 'some' sem nada no fluxo; "
+     "`IgnoreQueryFilters()` mostra tudo"),
+    (r"\boverride\s+(?:async\s+)?(?:Task<int>|ValueTask<int>|int)\s+SaveChanges(?:Async)?\s*\(", "savechanges-sobrescrito",
+     "dbcontext", "todo SaveChanges de {alvo} passa aqui: auditoria, eventos de domínio, soft delete ou carimbo de data "
+                  "rodam escondidos no commit"),
+    (r"QueryTrackingBehavior\.NoTracking\b", "sem-rastreamento-global", "dbcontext",
+     "consultas não rastreadas por padrão: entidade carregada e alterada NÃO é salva sem Update/Attach"),
+    (r"\.UseLazyLoadingProxies\s*\(", "lazy-loading", "dbcontext",
+     "navegação carrega sob demanda: N+1 escondido em laço e exceção fora do contexto"),
+    (r"\.EnableRetryOnFailure\s*\(", "retry-sql", "dbcontext",
+     "o EF repete comandos em falha transitória: BeginTransaction manual precisa de CreateExecutionStrategy, senão lança"),
+    (r"\.(?:AddStandardResilienceHandler|AddResilienceHandler|AddStandardHedgingHandler|AddPolicyHandler|"
+     r"AddTransientHttpErrorPolicy)\s*\(", "resiliencia-http", "cliente-http",
+     "a chamada HTTP de {alvo} repete em falha (retry/hedging/circuit breaker): POST não idempotente pode executar "
+     "duas vezes, e o tempo total passa do timeout de uma tentativa"),
+    (r"\bInvalidModelStateResponseFactory\s*=", "resposta-de-validacao", "global",
+     "muda a resposta de erro de validação de modelo (400) de TODOS os endpoints de controller"),
+    (r"\bSuppressModelStateInvalidFilter\s*=\s*true", "validacao-de-modelo-desligada", "global",
+     "desliga o 400 automático: o controller recebe modelo inválido e precisa checar ModelState"),
+    (r"\.(?:AddJsonOptions|ConfigureHttpJsonOptions)\s*\(|Configure<\s*(?:Microsoft\.AspNetCore\.Http\.Json\.)?JsonOptions\s*>",
+     "serializacao-global", "global",
+     "muda a serialização de todas as requisições e respostas (nomes, enums, nulos, datas): é contrato público"),
+    (r"\bFallbackPolicy\s*=", "autorizacao-padrao", "global",
+     "toda rota sem [AllowAnonymous] exige a política padrão: endpoint novo nasce protegido (ou aberto, se a política for nula)"),
+    (r"\.(?:AddOutputCache|UseOutputCache|AddResponseCaching|UseResponseCaching)\s*\(", "cache-de-resposta", "global",
+     "resposta pode vir do cache: dado alterado não aparece até expirar"),
+    (r"\.(?:AddRateLimiter|UseRateLimiter)\s*\(", "limite-de-requisicoes", "global",
+     "requisição acima do limite volta 429 antes do endpoint"),
+]
+TODOS_OS_CLIENTES_HTTP = "todos os clientes HTTP"
+ESCOPO_ARMADILHA_HTTP = {"resposta-de-validacao", "validacao-de-modelo-desligada", "serializacao-global",
+                         "autorizacao-padrao", "cache-de-resposta", "limite-de-requisicoes"}
+
+
+def _alvo_armadilha(txt: str, pos: int, como: str) -> str:
+    inicio = max(txt.rfind(";", 0, pos), txt.rfind("}", 0, pos), 0)
+    comando = txt[inicio:pos]
+    if como == "entidade":
+        m = list(re.finditer(r"Entity\s*<\s*([\w.]+)\s*>", comando)) or \
+            list(re.finditer(r"IEntityTypeConfiguration\s*<\s*([\w.]+)\s*>|EntityTypeBuilder\s*<\s*([\w.]+)\s*>", txt))
+        return (m[-1].group(1) or m[-1].group(2) or "").split(".")[-1] if m else "(entidade não identificada)"
+    if como == "dbcontext":
+        m = re.search(r"class\s+(\w+)[^{;]*?:\s*[^{;]*?\b(?:Identity)?DbContext\b", txt) or \
+            re.search(r"(?:AddDbContext|AddDbContextPool|AddDbContextFactory)\s*<\s*([\w.]+)", comando)
+        return m.group(1).split(".")[-1] if m else "o DbContext"
+    if como == "cliente-http":
+        if "ConfigureHttpClientDefaults" in txt[max(0, pos - 600):pos]:
+            return TODOS_OS_CLIENTES_HTTP
+        m = list(re.finditer(r"AddHttpClient\s*<\s*([\w.]+)(?:\s*,\s*([\w.]+))?\s*>|AddHttpClient\s*\(\s*\"([^\"]+)\"", comando))
+        if m:
+            return (m[-1].group(1) or m[-1].group(3) or "").split(".")[-1]
+        return "(cliente HTTP não identificado)"
+    return "global"
+
+
+def extrair_armadilhas(rel: str, src: bytes, armadilhas: list):
+    txt = src.decode("utf-8", errors="replace")
+    for rx, tipo, como, efeito in ARMADILHAS_CS:
+        for m in re.finditer(rx, txt):
+            alvo = _alvo_armadilha(txt, m.start(), como)
+            linha = txt.count("\n", 0, m.start()) + 1
+            armadilhas.append({"tipo": tipo, "alvo": alvo, "escopo": como, "arquivo": rel, "linha": linha,
+                               "efeito": efeito.format(alvo=f"`{alvo}`"),
+                               "trecho": txt.splitlines()[linha - 1].strip()[:140]})
+
+
+def armadilhas_no_fluxo(cat: dict, origem: str, passos: list) -> list[dict]:
+    """Armadilhas que tocam este fluxo: as globais de HTTP numa porta HTTP; a de entidade, DbContext ou
+    cliente HTTP quando algum passo (ou a classe dele) usa ou injeta o alvo."""
+    armadilhas = cat.get("armadilhas") or []
+    if not armadilhas:
+        return []
+    ids = {n["id"]: n for n in cat["nos"]}
+    no_fluxo = {origem} | {p[1] for p in passos}
+    donos = {dono_no_catalogo(ids[i]) for i in no_fluxo if i in ids}
+    alvos_usados = {a["para"].split(".")[-1] for a in cat["arestas"]
+                    if a["tipo"] in ("usa-tipo", "injeta") and (a["de"] in no_fluxo or a["de"] in donos)}
+    alvos_usados |= {i.split(".")[-2] for i in no_fluxo if i.count(".") >= 1}
+    eh_http = bool(ids.get(origem, {}).get("http"))
+    usa_cliente_http = any(p[2].startswith("http") for p in passos) or any(
+        x in ("HttpClient", "IHttpClientFactory") or x.endswith("Client") for x in alvos_usados)
+    achadas = []
+    for a in armadilhas:
+        if a["tipo"] in ESCOPO_ARMADILHA_HTTP:
+            if eh_http:
+                achadas.append(a)
+        elif a["alvo"] == TODOS_OS_CLIENTES_HTTP:
+            if usa_cliente_http:
+                achadas.append(a)
+        elif a["alvo"] in alvos_usados:
+            achadas.append(a)
+    return achadas
 
 def extrair_registros(rel: str, src: bytes, registros: list):
     txt = src.decode("utf-8", errors="replace")
@@ -2295,6 +2551,8 @@ def render_transversais(cat: dict, anot: dict, quando: str) -> str:
         por[n["transversal"]].append(n)
     for k, ns in por.items():
         L.append(f"## {k} ({len(ns)})")
+        if EFEITO_TRANSVERSAL.get(k):
+            L.append(f"efeito do mecanismo: {EFEITO_TRANSVERSAL[k]}")
         for n in sorted(ns, key=lambda x: (x.get("ordem_pipeline") or 99, x["id"])):
             a = anot.get(n["id"])
             cab = f"- `{n['id']}` — {n['arquivo']}:{n['linha']} · grau {n.get('grau_entrada', 0)}"
@@ -2313,6 +2571,16 @@ def render_transversais(cat: dict, anot: dict, quando: str) -> str:
         L.append("")
     if not trans:
         L.append("- nenhum detectado (se o repo tem middleware/behaviors e não apareceram, anote em erros-extrator.md)")
+    armadilhas = cat.get("armadilhas") or []
+    L += ["", f"## Armadilhas ({len(armadilhas)}) — configuração que muda muitos fluxos sem aparecer no caminho deles", "",
+          "Efeito do MECANISMO, detectado no código; o que aquela configuração específica faz (qual filtro, qual retry) "
+          "vai para `anotacoes.md` com `[transversal]`. `harness_fluxo` mostra as que tocam cada fluxo.", ""]
+    for a in sorted(armadilhas, key=lambda x: (x["tipo"], x["arquivo"], x["linha"])):
+        alvo = "" if a["alvo"] == "global" else f" · alvo `{a['alvo']}`"
+        L.append(f"- **{a['tipo']}**{alvo} — {a['arquivo']}:{a['linha']} · `{a['trecho']}`")
+        L.append(f"  efeito: {a['efeito']}")
+    if not armadilhas:
+        L.append("- nenhuma detectada (HasQueryFilter, SaveChanges sobrescrito, resiliência HTTP, JSON global…)")
     return "\n".join(L) + "\n"
 
 
@@ -5329,10 +5597,16 @@ def _main_impl():
             return
         print(f"# Fluxo forward a partir de `{origens[0]}` (profundidade {args.profundidade})\n")
         print("Roteiro de leitura: abra os arquivos NESTA ordem, só nas linhas indicadas. `chama?` = casamento ambíguo por nome; `fora do mapa` = alvo não catalogado.\n")
-        for prof, no, via, arq, lin, lits in fluxo(cat, origens[0], args.profundidade):
+        passos_fluxo = fluxo(cat, origens[0], args.profundidade)
+        for prof, no, via, arq, lin, lits in passos_fluxo:
             loc = f" — {arq}:{lin}" if arq else ""
             lit = f"  publica/consome: {', '.join(lits)}" if lits else ""
             print(f"{'  ' * prof}- [{via}] `{no}`{loc}{lit}")
+        armadilhas_fluxo = armadilhas_no_fluxo(cat, origens[0], passos_fluxo)
+        if armadilhas_fluxo:
+            print("\n## Armadilhas no caminho (efeito do mecanismo; não aparecem nos passos acima)")
+            for a in armadilhas_fluxo:
+                print(f"- **{a['tipo']}** — {a['arquivo']}:{a['linha']}: {a['efeito']}")
         print("\nO fluxo termina onde o grafo termina: consumidor de tópico em outro repo, reflexão, configuração e SQL não aparecem aqui.")
         return
 
@@ -5441,7 +5715,7 @@ def _main_impl():
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"estado anterior inválido; nada foi escrito: {exc}") from exc
 
-    nos, arestas, registros, hosts = [], [], [], []
+    nos, arestas, registros, hosts, armadilhas = [], [], [], [], []
     inventario, mapeaveis = inventariar_arquivos(raiz)
     total_inventario = len(inventario)
     fontes_mapeadas = sum(item["estado"] == "mapeado" for item in inventario)
@@ -5451,10 +5725,14 @@ def _main_impl():
         "extraindo simbolos por arquivo", 0, total_mapeaveis,
         f"inventario={total_inventario}", forcar=True,
     )
+    faixas_por_arquivo: dict[str, tuple[int, int, int, int]] = {}
     for indice_fonte, (p, lang, src, rel, tree) in enumerate(mapeaveis, 1):
         if lang == "cs":
+            inicio_nos, inicio_arestas = len(nos), len(arestas)
             extrair_cs(p, rel, src, nos, arestas, tree=tree)
+            faixas_por_arquivo[rel] = (inicio_nos, len(nos), inicio_arestas, len(arestas))
             extrair_registros(rel, src, registros)
+            extrair_armadilhas(rel, src, armadilhas)
         elif lang == "py":
             extrair_python(p, rel, src, nos, arestas, tree=tree)
         else:
@@ -5468,8 +5746,13 @@ def _main_impl():
         "consolidando declaracoes", total_mapeaveis, total_mapeaveis,
         f"nos={len(nos)} arestas={len(arestas)}", forcar=True,
     )
-    nos = consolidar_nos_cs(nos)
+    desambiguar_tipos_entre_projetos(raiz, nos, arestas, faixas_por_arquivo)
+    nos = consolidar_nos_cs(nos, raiz)
     nos = consolidar_nos_ecma(nos)
+    condicionais = [n for n in nos if n.get("declaracao_condicional")]
+    if condicionais:
+        print(f"aviso: {len(condicionais)} declaração(ões) C# repetida(s) sob compilação condicional (#if, template, "
+              f"plataforma); valeu a primeira de cada — ex.: {condicionais[0]['id']} ({condicionais[0]['arquivo']})")
     _registrar_progresso(
         "montando catalogo e grafo", detalhe=f"nos={len(nos)} arestas={len(arestas)}",
         forcar=True,
@@ -5482,10 +5765,25 @@ def _main_impl():
                item["metricas_ast"] for item in inventario
                if item["estado"] in {"mapeado", "suspeito"}
            ]),
-           "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts}
+           "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts, "armadilhas": armadilhas}
     _registrar_progresso("casando chamadas HTTP com endpoints", forcar=True)
     cat["http_casadas"] = juntar_http(nos, arestas)
 
+    # Despacho para interface (IRequest, IBaseRequest) ou classe base abstrata (IntegrationEvent) é
+    # polimórfico: o alvo real só se sabe em tempo de execução. Silêncio vence ligação errada.
+    tipos_cs = defaultdict(list)
+    for n in nos:
+        if n.get("tipo_declaracao_cs"):
+            tipos_cs[nome_no_catalogo(n)].append(n)
+
+    def polimorfico(alvo: str) -> bool:
+        declarados = tipos_cs.get(alvo)
+        if not declarados:
+            return bool(re.match(r"I[A-Z]", alvo))
+        return all(t.get("tipo_declaracao_cs") == "interface_declaration" or "abstract" in (t.get("modifiers") or [])
+                   for t in declarados)
+
+    arestas[:] = [a for a in arestas if not (a["tipo"] == "despacha" and polimorfico(a["para"]))]
     tratadores = defaultdict(list)
     for a in arestas:
         if a["tipo"] == "trata":
@@ -5494,8 +5792,8 @@ def _main_impl():
         if a["tipo"] == "despacha":
             for handler, origem in tratadores.get(a["para"], []):
                 casada = {"de": a["de"], "para": handler, "tipo": "trata-casada"}
-                if origem:
-                    casada["origem"] = origem
+                if a.get("origem") or origem:
+                    casada["origem"] = a.get("origem") or origem
                 arestas.append(casada)
     cat["arestas_curadas_suspeitas"] = aplicar_arestas_curadas(pasta, nos, arestas)
 

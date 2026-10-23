@@ -10,5 +10,6 @@ Obedeça ao **Protocolo obrigatório de decisão humana** de `harness.md`, inclu
 - Reuse serviço já injetado no componente vizinho e o `baseUrl`/interceptor/cliente canônico.
 - **Arquivo tocado sai no padrão** (§12): método até 40 linhas, 5 parâmetros e complexidade 10, arquivo até 300 linhas, nada duplicado — antes de escrever, procure método, pipe ou serviço que já faz (DRY) — e nada "para o futuro" (YAGNI). O diagnóstico é `python .harness/estrutura_codigo.py <arquivo>`. Componente apresenta; regra de negócio e HTTP ficam no service.
 - Nova rota, forma de payload, mecanismo de transporte, cliente/interceptor paralelo ou tecnologia que o repo não usa é decisão humana se não estiver no trabalho aprovado: mostre padrão atual e impacto, pergunte e pare.
+- **Sem comentário** no arquivo criado ou tocado (remova os que já existem); só diretiva de ferramenta (`// eslint-`, `// @ts-`) fica. **KISS**: o mais simples que cumpre o critério, sem abstração sem o problema presente.
 - Dúvida de tipagem, import, DI ou compilação é técnica: confirme pelo código e `tsc`, não delegue ao humano.
 - Ao terminar a unidade, `python .harness/validar_entrega.py` (build, testes e cobertura numa rodada só); não compile a cada trecho.

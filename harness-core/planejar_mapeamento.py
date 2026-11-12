@@ -5251,6 +5251,11 @@ def executar(
 
 
 def main() -> int:
+    for _fluxo in (sys.stdout, sys.stderr):
+        try:
+            _fluxo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
     parser = argparse.ArgumentParser(
         description="Gera plano semântico schema 2 a partir do catálogo técnico."
     )

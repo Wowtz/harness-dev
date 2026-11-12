@@ -130,6 +130,23 @@ CASOS = [
      {"command": "python .harness/curar_fluxo.py --de A --para B --tipo chama --evidencia X.cs:1 --autor agente:t"}, False),
     ("shell: validação em cascata", "PowerShell",
      {"command": "python .harness/validar_entrega.py --trabalho x --unidade y --nova-unidade"}, False),
+    # B11: heredoc é dado; saída descartada não grava arquivo
+    ("heredoc: git commit -F - com trailer <noreply@...> não é redirecionamento", "Bash",
+     {"command": "git commit -F - <<'EOF'\nMensagem\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF"}, False),
+    ("heredoc: python lendo o script do stdin, só análise, com > e >= no corpo", "Bash",
+     {"command": "python - <<'EOF'\nimport json\nprint(len('abc') > 2, 3 >= 1)\nEOF"}, False),
+    ("heredoc: python do stdin que abre arquivo para escrita continua barrado", "Bash",
+     {"command": "python - <<'EOF'\nopen('src/Program.cs', 'w').write('x')\nEOF"}, True),
+    ("heredoc: python do stdin com write_text continua barrado", "Bash",
+     {"command": "python3 - <<'EOF'\nfrom pathlib import Path\nPath('a.cs').write_text('x')\nEOF"}, True),
+    ("heredoc: bash do stdin com redirecionamento no corpo é barrado", "Bash",
+     {"command": "bash <<'EOF'\necho x > src/Program.cs\nEOF"}, True),
+    ("heredoc: cat > arquivo <<EOF continua barrado", "Bash",
+     {"command": "cat > src/Program.cs <<'EOF'\nx\nEOF"}, True),
+    ("saída descartada: dotnet build 2>/dev/null", "Bash", {"command": "dotnet build 2>/dev/null"}, False),
+    ("saída descartada: >/dev/null 2>&1", "Bash", {"command": "dotnet test >/dev/null 2>&1"}, False),
+    ("saída para arquivo continua barrada mesmo com /dev/null no mesmo comando", "Bash",
+     {"command": "dotnet test >/dev/null && echo x > src/Program.cs"}, True),
 ]
 
 
@@ -247,6 +264,119 @@ def testar_sessao(raiz: Path) -> int:
     intruso = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
     checar("arquivo novo fora da lista, dentro da mesma pasta, alarma sozinho",
            intruso.returncode == 2 and "Intruso.cs" in intruso.stderr and "Calculadora.cs" not in intruso.stderr)
+
+    print("\n=== trabalho concluído antes do commit (B2) e bugfix concluído no meio de outro (B3)")
+    (repo / "src" / "vencimentos" / "Intruso.cs").unlink()
+    (repo / ".harness" / "trabalhos" / "t.md").write_text(
+        "veredito: concluido\n\n## Arquivos autorizados\n- `src/X.cs`\n"
+        + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
+    checar("concluído sem commit continua autorizando os arquivos dele",
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+    (repo / ".harness" / "trabalhos" / "bug.md").write_text(
+        "veredito: concluido\n\n## Arquivos autorizados\n- `src/Conciliação.cs`\n- `src/Corrigido.cs`\n", encoding="utf-8")
+    (repo / ".harness" / "trabalhos" / "t.md").write_text(
+        "veredito: aprovado\n\n## Arquivos autorizados\n- `src/X.cs`\n"
+        + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
+    (repo / "src" / "Corrigido.cs").write_text("// bugfix concluído no meio de outro trabalho\n", encoding="utf-8")
+    meio = rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo)
+    checar("arquivo do bugfix concluído não vira alarme no trabalho aprovado em andamento",
+           meio.returncode == 0 and "Corrigido.cs" not in meio.stderr)
+    (repo / ".harness" / "trabalhos" / "bug.md").write_text("veredito: cancelado\n\n- `src/Corrigido.cs`\n", encoding="utf-8")
+    checar("trabalho cancelado não autoriza",
+           "Corrigido.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).stderr)
+    return falhas
+
+
+def testar_extras() -> int:
+    """B11 (pasta temporária da sessão), B12 (remover criado) e B15 (outro repositório)."""
+    import os
+    falhas = 0
+
+    def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
+        nonlocal falhas
+        falhas += not condicao
+        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
+
+    def hook(ferramenta: str, argumentos: dict, raiz: Path, extra_env: dict | None = None, sessao: str = "s-teste"):
+        payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz), "session_id": sessao})
+        return subprocess.run([sys.executable, str(HOOK)], input=payload, env={**os.environ, **(extra_env or {})}, **UTF8)
+
+    print("\n=== pasta temporária da sessão, outro repositório e remoção do criado (B11, B15, B12)")
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as fora:
+        raiz, outra = Path(tmp) / "repo", Path(tmp) / "outro"
+        montar_fixture(raiz)
+        (outra / ".harness" / "trabalhos").mkdir(parents=True)
+        scratch = Path(tempfile.gettempdir()) / "claude-teste" / "projeto" / "s-teste" / "scratchpad"
+        scratch.mkdir(parents=True, exist_ok=True)
+        try:
+            r = hook("Write", {"file_path": str(scratch / "analise.py")}, raiz)
+            checar("Write na pasta temporária da sessão passa", r.returncode == 0 and "pasta temporaria da sessao" in r.stdout,
+                   r.stderr[-200:])
+            checar("Write em outra sessão (outro id) continua barrado",
+                   hook("Write", {"file_path": str(scratch / "x.py")}, raiz, sessao="outra").returncode == 2)
+            checar("Write em /tmp qualquer continua barrado", hook("Write", {"file_path": str(Path(fora) / "x.py")}, raiz).returncode == 2)
+            checar("redirecionamento para a pasta temporária (caminho absoluto) passa",
+                   hook("Bash", {"command": f"dotnet test > {scratch}/saida.log"}, raiz).returncode == 0)
+            checar("redirecionamento para o repositório continua barrado",
+                   hook("Bash", {"command": f"dotnet test > {raiz}/src/Program.cs"}, raiz).returncode == 2)
+            checar("pasta declarada em HARNESS_PASTA_TEMP também vale",
+                   hook("Write", {"file_path": str(Path(fora) / "y.txt")}, raiz, {"HARNESS_PASTA_TEMP": fora}).returncode == 0)
+        finally:
+            import shutil as _sh
+            _sh.rmtree(Path(tempfile.gettempdir()) / "claude-teste", ignore_errors=True)
+
+        alvo = outra / ".harness" / "trabalhos" / "dossie.md"
+        r = hook("Write", {"file_path": str(alvo)}, raiz)
+        checar("escrita em OUTRO repositório com harness: recusa e manda abrir sessão lá",
+               r.returncode == 2 and "OUTRO repositorio" in r.stderr and "Abra uma sessao" in r.stderr
+               and "HARNESS_RAIZES_ADICIONAIS" in r.stderr, r.stderr[-300:])
+        r = hook("Write", {"file_path": str(alvo)}, raiz, {"HARNESS_RAIZES_ADICIONAIS": str(outra)})
+        checar("raiz adicional declarada pelo humano: o dossiê do outro repositório passa", r.returncode == 0, r.stderr[-300:])
+        r = hook("Write", {"file_path": str(outra / "src" / "X.cs")}, raiz, {"HARNESS_RAIZES_ADICIONAIS": str(outra)})
+        checar("raiz adicional não libera código sem trabalho aprovado lá", r.returncode == 2, r.stderr[-300:])
+
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, capture_output=True)
+        harness = raiz / ".harness"
+        shutil_copy = __import__("shutil").copy2
+        shutil_copy(Path(__file__).resolve().parents[3] / "harness-core" / "remover_criado.py", harness / "remover_criado.py")
+        shutil_copy(Path(__file__).resolve().parents[3] / "harness-core" / "validar_entrega.py", harness / "validar_entrega.py")
+        (raiz / "src" / "Criado.cs").write_text("// criado nesta unidade\n", encoding="utf-8")
+        (raiz / "src" / "Pasta").mkdir()
+        (raiz / "src" / "Pasta" / "Novo.cs").write_text("// criado nesta unidade\n", encoding="utf-8")
+        (raiz / "src" / "Sensivel.cs").write_text("// criado\n", encoding="utf-8")
+        (raiz / "src" / "Escondido.cs").write_text("// criado e não listado\n", encoding="utf-8")
+        (harness / "trabalhos" / "ajuste-taxa.md").write_text(
+            "veredito: aprovado\n\n## Arquivos autorizados\n- `src/Program.cs`\n- `src/Criado.cs`\n- `src/Pasta/Novo.cs`\n"
+            "- `src/Sensivel.cs` [confirmar]\n", encoding="utf-8")
+
+        def remover(*args: str):
+            return subprocess.run([sys.executable, str(harness / "remover_criado.py"), *args], cwd=raiz, **UTF8)
+
+        r = remover("src/Criado.cs", "--simular")
+        checar("remover_criado --simular não apaga", r.returncode == 0 and (raiz / "src/Criado.cs").exists() and "removeria" in r.stdout,
+               r.stdout + r.stderr)
+        r = remover("src/Criado.cs")
+        checar("arquivo criado, autorizado e nunca rastreado é removido", r.returncode == 0 and not (raiz / "src/Criado.cs").exists(),
+               r.stdout + r.stderr)
+        r = remover("src/Pasta/Novo.cs")
+        checar("remove também a pasta que ficou vazia", r.returncode == 0 and not (raiz / "src/Pasta").exists(), r.stdout)
+        r = remover("src/Program.cs")
+        checar("arquivo rastreado pelo git: recusa (reverter é decisão do humano)",
+               r.returncode == 2 and "rastreado" in r.stdout and (raiz / "src/Program.cs").exists(), r.stdout)
+        r = remover("src/Escondido.cs")
+        checar("arquivo que nenhum trabalho lista: recusa", r.returncode == 2 and "nenhum trabalho" in r.stdout
+               and (raiz / "src/Escondido.cs").exists(), r.stdout)
+        r = remover("src/Sensivel.cs")
+        checar("arquivo [confirmar]: o humano decide", r.returncode == 2 and "[confirmar]" in r.stdout
+               and (raiz / "src/Sensivel.cs").exists(), r.stdout)
+        r = remover(".harness/trabalhos/ajuste-taxa.md")
+        checar(".harness/ não se apaga por aqui", r.returncode == 2 and (harness / "trabalhos/ajuste-taxa.md").exists(), r.stdout)
+        r = remover(str(Path(tmp) / "outro" / "x.cs"))
+        checar("fora do repositório: recusa", r.returncode == 2 and "fora do repositório" in r.stdout, r.stdout)
+        checar("o portão não barra o script (rodar python .harness/ é livre)",
+               hook("Bash", {"command": "python .harness/remover_criado.py src/Criado.cs --trabalho ajuste-taxa"}, raiz).returncode == 0)
     return falhas
 
 
@@ -281,6 +411,7 @@ def main() -> int:
 
         falhas += testar_sessao(raiz)
 
+    falhas += testar_extras()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

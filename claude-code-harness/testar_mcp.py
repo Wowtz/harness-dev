@@ -160,6 +160,29 @@ def main() -> int:
         cortado = m.cortar("x" * (m.MAX + 500))
         checar("truncamento se anuncia", "cortado:" in cortado and "refine" in cortado)
 
+        print("\n=== raiz fixada por outro agente (B4)")
+        import asyncio
+        antes = os.getcwd()
+        os.chdir(local)
+        try:
+            limpo = asyncio.run(m.harness_preflight())
+            checar("sem raiz fixada, preflight não avisa nada de divergência", "ATENÇÃO: a raiz fixada" not in limpo)
+            fixou = m.harness_usar(str(remoto))
+            checar("harness_usar de outro repo avisa que vale para todos os agentes",
+                   "TODOS os agentes" in fixou and str(local.resolve()) in fixou)
+            divergente = asyncio.run(m.harness_preflight())
+            checar("preflight sem raiz avisa quando a raiz fixada difere da pasta de trabalho",
+                   divergente.startswith("ATENÇÃO: a raiz fixada") and str(remoto.resolve()) in divergente
+                   and str(local.resolve()) in divergente)
+            explicito = asyncio.run(m.harness_preflight(raiz=str(local)))
+            checar("com raiz explícita não há aviso", "ATENÇÃO: a raiz fixada" not in explicito)
+            m.harness_usar(str(local))
+            checar("fixar de volta a pasta de trabalho some com o aviso",
+                   "ATENÇÃO: a raiz fixada" not in asyncio.run(m.harness_preflight()))
+        finally:
+            os.chdir(antes)
+            m._SESSAO["raiz"] = None
+
         print("\n=== harness_exemplo: few-shot por papel, pelo papel, apelido ou nome de tipo")
         import shutil
         shutil.copy2(AQUI.parent / "harness-core" / "exemplos-padrao.md", local / ".harness")

@@ -251,6 +251,12 @@ def _dependencias(parametros, src: bytes) -> list[dict]:
     return deps
 
 
+def _linhas_sem_atributos(no) -> int:
+    """Linhas da assinatura ao fim do corpo: `[HttpGet]`, `[Route]` e `[ProducesResponseType]` são metadado, não lógica."""
+    primeiro = next((c for c in no.children if c.type not in ("attribute_list", "comment")), no)
+    return no.end_point[0] - primeiro.start_point[0] + 1
+
+
 def _genericos(no, src: bytes) -> set[str]:
     lista = next((c for c in no.children if c.type == "type_parameter_list"), None)
     return {_texto(c.child_by_field_name("name"), src) for c in (lista.children if lista is not None else [])
@@ -313,7 +319,7 @@ def medir(texto: str, linguagem: str) -> dict:
                 tipo["dependencias"] += _dependencias(parametros, src)
             medida["metodos"].append({
                 "nome": nome, "dono": tipo["nome"] if tipo else None, "linha": no.start_point[0] + 1,
-                "linhas": no.end_point[0] - no.start_point[0] + 1,
+                "linhas": _linhas_sem_atributos(no) if cs else no.end_point[0] - no.start_point[0] + 1,
                 "parametros": sum(1 for p in (parametros.children if parametros is not None else [])
                                   if p.type in ("parameter", "required_parameter", "optional_parameter")),
                 "complexidade": _complexidade(no, src, decisoes),
@@ -645,6 +651,8 @@ def avaliar(caminho: str, atual: str, anterior: str | None, limites: dict,
                 papel = papel_por_tipo.get(t["nome"])
                 if t["kind"] not in ("class_declaration", "record_declaration") or (papel and papel["papel"] == "dado"):
                     continue
+                if t["kind"] == "record_declaration" and papel is None:
+                    continue  # record sem papel de comportamento carrega dado: receber objeto de valor não é injeção
                 for d in t["dependencias"]:
                     tipo = d["tipo"]
                     if (RE_INTERFACE.match(tipo) or tipo in concretos_ok or tipo in t["genericos"]
@@ -763,8 +771,10 @@ def inventario_de_regras(raiz: Path) -> list[str]:
     except (OSError, json.JSONDecodeError):
         config = {}
     ativas = rc.regras(pasta)
+    do_plano = rc.regras_do_plano(pasta)
     if not ativas:
-        return ["nenhuma regra de arquitetura ativa (registre com `python .harness/arquitetura.py --regra ...`)"]
+        return ["nenhuma regra de arquitetura medida ativa (registre com `python .harness/arquitetura.py --regra ...`)"] + [
+            f"cobrada no plano, sem medição: {r['id']} — {r['titulo']}" for r in do_plano]
     saida = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.cs"],
                            cwd=raiz, capture_output=True).stdout.decode("utf-8", errors="replace")
     arquivos = sorted(c for c in saida.split("\0") if c and not c.startswith(".harness/") and not RE_TESTE.search(c)

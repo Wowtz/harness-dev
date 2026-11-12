@@ -5994,6 +5994,11 @@ def _main_impl():
 
 
 def main():
+    for _fluxo in (sys.stdout, sys.stderr):
+        try:
+            _fluxo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
     argv = sys.argv[1:]
     comandos_sem_extracao = {"--federar", "--impacto", "--fluxo", "--saude", "--help", "-h"}
     if any(arg in comandos_sem_extracao or any(arg.startswith(opcao + "=")

@@ -128,6 +128,11 @@ def erros_por_porta(cat, logs, por):
 
 
 def main():
+    for _fluxo in (sys.stdout, sys.stderr):
+        try:
+            _fluxo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--dias", type=int, default=180)
     ap.add_argument("--por", choices=["mes", "semana"], default="mes")

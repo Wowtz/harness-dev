@@ -463,6 +463,20 @@ def executar(raiz: Path) -> int:
     total = len(overlay.read_text(encoding="utf-8").splitlines()) - linhas_overlay
     checar("overlay recebeu as 4 unidades", total == sum(len(por_unidade[u]) for u in (A, B, C, D)), str(total))
 
+    print("\n=== saída em UTF-8 mesmo com o console em cp1252 (B14)")
+    for script in ("extrair.py", "planejar_mapeamento.py", "arquitetura.py", "saude.py"):
+        r = subprocess.run([sys.executable, str(raiz / ".harness" / script), "--help"], cwd=raiz, capture_output=True,
+                           env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"})
+        try:
+            r.stdout.decode("utf-8")
+            utf8 = True
+        except UnicodeDecodeError:
+            utf8 = False
+        checar(f"{script} imprime UTF-8 sob cp1252 (sem acento quebrado)", r.returncode == 0 and utf8,
+               r.stdout[:120].decode("cp1252", "replace"))
+    r = py("estrutura_codigo.py", "--regras")
+    checar("regras sem acento quebrado", "Ã" not in r.stdout and "�" not in r.stdout, r.stdout[:200])
+
     gravar = envelope.with_name(envelope.name.replace("-p1.jsonl", "-p9.jsonl"))
     (s0, h0, a0), (s1, h1, _a1) = por_unidade[A][0], por_unidade[A][1]
     saida = m.harness_gravar_eventos(
@@ -622,6 +636,22 @@ def executar(raiz: Path) -> int:
     md = (pasta / "arquitetura.md").read_text(encoding="utf-8")
     checar("arquitetura.md: contrato na seção 8 e seção 9 de propostas", "`contrato-service` — **Contrato do papel Service**" in md
            and "## 9. Contratos por papel" in md, md[-900:])
+    r = py("arquitetura.py", "--regra", "erro-com-campo", "--titulo", "Erro de entrada com campo",
+           "--conserto", "toda resposta de erro identifica o campo", "--quem", "Walter")
+    checar("regra sem detector nem --cobrada-no-plano é recusada", r.returncode == 2 and "--cobrada-no-plano" in r.stdout,
+           r.stdout[-300:])
+    r = py("arquitetura.py", "--regra", "erro-com-campo", "--cobrada-no-plano", "--titulo", "Erro de entrada com campo",
+           "--conserto", "toda resposta de erro identifica o campo", "--quem", "Walter")
+    checar("regra cobrada no plano é gravada e regenera arquitetura.md", "cobrada no plano" in r.stdout and r.returncode == 0,
+           r.stdout[-300:] + r.stderr[-300:])
+    md = (pasta / "arquitetura.md").read_text(encoding="utf-8")
+    checar("arquitetura.md: seção 8 mostra a regra cobrada no plano sem detector",
+           "`erro-com-campo` — **Erro de entrada com campo** · **cobrada no plano**" in md, md[-900:])
+    checar("harness_regras_arquitetura lista a cobrada no plano", "erro-com-campo" in m.harness_regras_arquitetura(raiz=str(raiz))
+           and "cobrada no plano (sem medição)" in m.harness_regras_arquitetura(raiz=str(raiz)))
+    r = py("arquitetura.py", "--regras")
+    checar("arquitetura.py --regras lista o erro-sem-campo entre os detectores e a regra do plano",
+           "erro-sem-campo" in r.stdout and "erro-com-campo: Erro de entrada com campo · cobrada no plano" in r.stdout, r.stdout[-500:])
     saida = m.harness_regras_arquitetura(raiz=str(raiz), inventario=True)
     checar("inventário do contrato lista os *Service fora dele", "## contrato-service" in saida
            and "PedidoService.cs: 1 ocorrência(s)" in saida, saida[-700:])
@@ -632,6 +662,43 @@ def executar(raiz: Path) -> int:
     checar("harness_regras_arquitetura(inventario) lista quem viola hoje", "src/Loja/Relogio.cs: 1 ocorrência(s)" in saida,
            saida[-500:])
     relogio.unlink()
+
+    print("\n=== exemplar da receita não é quem viola regra ativa (B10)")
+    violador = raiz / "src" / "Loja" / "AaaCriarCommandHandler.cs"
+    violador.write_text(
+        "namespace Loja.Aaa\n{\n    public class AaaCriarCommand : IRequest<bool> { }\n\n"
+        "    public class AaaCriarCommandHandler : IRequestHandler<AaaCriarCommand, bool>\n    {\n"
+        "        private readonly System.IServiceProvider _sp;\n"
+        "        public AaaCriarCommandHandler(System.IServiceProvider sp) { _sp = sp; }\n"
+        "        public bool Handle(AaaCriarCommand comando)\n        {\n"
+        "            var repo = _sp.GetRequiredService<IAaaRepo>();\n            return repo != null;\n        }\n    }\n}\n",
+        encoding="utf-8")
+    (raiz / "src" / "Loja" / "ZetaCriarCommandHandler.cs").write_text(
+        "namespace Loja.Zeta\n{\n    public class ZetaCriarCommand : IRequest<bool> { }\n\n"
+        "    public class ZetaCriarCommandHandler : IRequestHandler<ZetaCriarCommand, bool>\n    {\n"
+        "        private readonly IAaaRepo _repo;\n"
+        "        public ZetaCriarCommandHandler(IAaaRepo repo) { _repo = repo; }\n"
+        "        public bool Handle(ZetaCriarCommand comando) { return _repo != null; }\n    }\n}\n", encoding="utf-8")
+    py("extrair.py")
+    py("planejar_mapeamento.py")
+    py("arquitetura.py")
+    exemplar = lambda: re.search(r"### handler-comando.*?- exemplar: `([^`]+)`(.*?)\n", (pasta / "arquitetura.md").read_text(encoding="utf-8"), re.S)
+    checar("sem regra de service-locator, o primeiro por ordem é o exemplar", exemplar() and exemplar().group(1) == "AaaCriarCommandHandler",
+           str(exemplar() and exemplar().group(1)))
+    r = py("arquitetura.py", "--regra", "sl", "--detector", "service-locator", "--titulo", "Sem service locator",
+           "--conserto", "injete a interface no construtor", "--quem", "Walter")
+    atual = exemplar()
+    checar("com a regra ativa, o handler que usa GetRequiredService deixa de ser o exemplar",
+           atual and atual.group(1) != "AaaCriarCommandHandler" and "descartado(s) por violar regra" in atual.group(2),
+           str(atual and atual.groups()) + r.stdout[-300:])
+    saida = m.harness_receita("handler-comando", raiz=str(raiz))
+    checar("harness_receita devolve o exemplar que cumpre a regra", "AaaCriarCommandHandler" not in saida.split("- pasta")[0],
+           saida[:500])
+    violador.unlink()
+    (raiz / "src" / "Loja" / "ZetaCriarCommandHandler.cs").unlink()
+    py("extrair.py")
+    py("planejar_mapeamento.py")
+    py("arquitetura.py")
 
     print("\n=== power: servidor fora do repo descobre a raiz pela pasta aberta")
     resultados = asyncio.run(sessao_power(pasta / "mcp_harness.py", raiz))

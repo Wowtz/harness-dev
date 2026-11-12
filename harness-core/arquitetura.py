@@ -267,16 +267,51 @@ RE_PASTA_COMPARTILHADA = re.compile(
     r"(^|/)(library|libs?|shared|common|framework|vendor|third[-_]?party|packages|node_modules)(/|$)", re.I)
 
 
-def escolher_exemplar(membros, anot, saude, decisoes, papel):
+LIMITE_EXEMPLARES_VERIFICADOS = 40
+
+
+def violador_de_regras(raiz: Path):
+    """`viola(membro)` → ids das regras de arquitetura e contratos ativos que o arquivo do membro descumpre hoje.
+
+    None quando não há regra ativa (ou regras_codigo.py não veio com o núcleo): aí todo candidato serve."""
+    try:
+        import regras_codigo
+    except ImportError:
+        return None
+    ativas = regras_codigo.regras(AQUI)
+    if not ativas:
+        return None
+    try:
+        config = json.loads((AQUI / "validacao.json").read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        config = {}
+    cfg, tipos, cache = regras_codigo.config_regras(config), regras_codigo.tipos_do_catalogo(AQUI), {}
+
+    def viola(membro) -> list[str]:
+        rel = membro.get("arquivo") or ""
+        if rel not in cache:
+            try:
+                texto = (raiz / rel).read_text(encoding="utf-8-sig", errors="replace")
+                cache[rel] = sorted(regras_codigo.violacoes(texto, rel, ativas, cfg, tipos))
+            except (OSError, ValueError):
+                cache[rel] = []
+        return cache[rel]
+    return viola
+
+
+def escolher_exemplar(membros, anot, saude, decisoes, papel, viola=None):
     dec = decisoes.get("canonicos", {}).get(papel)
     ids = {m["id"]: m for m in membros}
     if dec:
         escolhido = ids.get(dec["id"])
         if escolhido is None:
             return None, f"canônico REMOVIDO — `{dec['id']}` não está mais neste papel; escolha humana necessária"
+        violadas = viola(escolhido) if viola else []
+        aviso = (f" — ATENÇÃO: hoje viola {', '.join(violadas)}; copie só a forma de registro e de pasta, e reforme o resto"
+                 if violadas else "")
         if escolhido["hash"] == dec["hash"]:
-            return escolhido, "canônico (decisão humana)"
-        return escolhido, "canônico STALE — corpo mudou desde a decisão; reconfirme com --canonico"
+            return escolhido, "canônico (decisão humana)" + aviso
+        return escolhido, "canônico STALE — corpo mudou desde a decisão; reconfirme com --canonico" + aviso
     def score(m):
         s = 0
         if m["id"] in anot: s += 3
@@ -290,8 +325,21 @@ def escolher_exemplar(membros, anot, saude, decisoes, papel):
         # alfabética fazia `Cadastro.Lib…` ganhar de `GestorDocumentos…`.
         if RE_PASTA_COMPARTILHADA.search((m.get("arquivo") or "").replace("\\", "/")): s -= 4
         return (-s, m["id"])
-    m = sorted(membros, key=score)[0]
-    return m, "heurística (anotado, registrado, sem bugfix recente, tamanho médio) — fixe com --canonico"
+    ordenados = sorted(membros, key=score)
+    base = "heurística (anotado, registrado, sem bugfix recente, tamanho médio) — fixe com --canonico"
+    if viola:
+        descartados = []
+        for m in ordenados[:LIMITE_EXEMPLARES_VERIFICADOS]:
+            violadas = viola(m)
+            if not violadas:
+                return m, base + (f"; {len(descartados)} candidato(s) mais bem pontuado(s) descartado(s) por violar regra ou "
+                                  f"contrato ativo ({', '.join(sorted({r for _, rs in descartados for r in rs}))})"
+                                  if descartados else "")
+            descartados.append((m, violadas))
+        if descartados:
+            return ordenados[0], (base + f" — ATENÇÃO: nenhum dos {len(descartados)} melhores candidatos cumpre as regras e "
+                                         f"contratos ativos ({', '.join(descartados[0][1])}); reforme antes de copiar a forma")
+    return ordenados[0], base
 
 def convencoes(membros, exemplar=None):
     """Pasta e namespace dominantes; no empate vence o do exemplar (sem isso, a ordem de inserção punha
@@ -1382,12 +1430,13 @@ def render(
     else: L.append("- **DDD / domínio rico × anêmico** — o grafo não decide isso (forma, não intenção). Pergunta aberta na seção 7.")
     L.append("")
     # 5 receitas
+    viola = violador_de_regras(raiz)
     L += ["## 5. Receitas por papel — \"para criar um novo X aqui\"", ""]
     ordem = ["endpoint", "handler-comando", "handler-query", "handler-evento", "consumer", "job", "repositorio", "cliente-http", "servico", "angular-service", "angular-component"]
     for papel in ordem:
         membros = R.get(papel, [])
         if not membros: continue
-        ex, como = escolher_exemplar(membros, anot, saude, decisoes, papel)
+        ex, como = escolher_exemplar(membros, anot, saude, decisoes, papel, viola)
         pastas, sufixos, nss = convencoes(membros, ex)
         tecs_papel = sorted({t for m in membros for t in m.get("tecs", [])})
         L.append(f"### {papel} ({len(membros)} no repo)" + (f" · tecnologias: {', '.join(tecs_papel)}" if tecs_papel else ""))
@@ -1401,7 +1450,7 @@ def render(
             L.append(f"- **mais de uma tecnologia aqui.** " + (f"Preferida para coisas novas (humano): **{pref['valor']}**." if pref else "Nenhuma preferência registrada — pergunta aberta na seção 7.") + " Receita por tecnologia:")
             for t in tecs_papel:
                 mm = [m for m in membros if t in m.get("tecs", [])]
-                melhor, _ = escolher_exemplar(mm, anot, saude, decisoes, f"{papel}:{t}")
+                melhor, _ = escolher_exemplar(mm, anot, saude, decisoes, f"{papel}:{t}", viola)
                 L.append(f"  - **{t}** ({len(mm)}): exemplar `{nome_no(melhor)}` · id `{melhor['id']}` — {melhor['arquivo']}:{melhor['linha']}")
         L.append(f"- exemplar: `{nome_no(ex)}` · id `{ex['id']}` — {ex['arquivo']}:{ex['linha']} · {como}")
         if ex["id"] in anot: L.append(f"  faz: {anot[ex['id']]}")
@@ -1451,7 +1500,8 @@ def render(
     ativas = [r for r in (decisoes.get("regras") or {}).values() if r.get("ativa", True)]
     if ativas:
         for r in sorted(ativas, key=lambda x: x["id"]):
-            L.append(f"- `{r['id']}` — **{r['titulo']}** · detector `{r['detector']}` · escopo `{r.get('escopo', '**/*.cs')}` "
+            cobranca = f"detector `{r['detector']}`" if r.get("detector") else "**cobrada no plano** (sem medição: o /reuso a confere na Checagem da constituição)"
+            L.append(f"- `{r['id']}` — **{r['titulo']}** · {cobranca} · escopo `{r.get('escopo', '**/*.cs')}` "
                      f"· {r.get('quem', '?')} em {r.get('data', '?')}")
             L.append(f"  conserto: {r['conserto']}")
         L.append("- exceção por arquivo: `regra-adiada:<id>` em `Exceções estruturais` do trabalho, com decisão humana "
@@ -1491,6 +1541,11 @@ def render(
     return "\n".join(L) + "\n"
 
 def main():
+    for _fluxo in (sys.stdout, sys.stderr):
+        try:
+            _fluxo.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--canonico", nargs=2, metavar=("PAPEL", "SIMBOLO"))
     ap.add_argument("--quem", default="humano")
@@ -1498,6 +1553,8 @@ def main():
     ap.add_argument("--responder", nargs=2, metavar=("CHAVE", "VALOR"))
     ap.add_argument("--regra", metavar="ID", help="registra regra de arquitetura (decisão humana; exige --quem)")
     ap.add_argument("--detector", help="um dos detectores de regras_codigo.DETECTORES")
+    ap.add_argument("--cobrada-no-plano", action="store_true",
+                    help="registra a regra sem detector: o /reuso a cobra no plano e o validador ainda não a mede")
     ap.add_argument("--titulo")
     ap.add_argument("--conserto")
     ap.add_argument("--escopo", default=None, help="globs separados por vírgula (padrão **/*.cs)")
@@ -1513,6 +1570,9 @@ def main():
     if a.regras:
         for r in regras_codigo.regras(AQUI, so_ativas=False):
             print(f"{r['id']}: {r['titulo']} · detector {r['detector']} · escopo {r.get('escopo')} · "
+                  f"{'ativa' if r.get('ativa', True) else 'desativada'} · {r.get('quem')} {r.get('data')}")
+        for r in regras_codigo.regras_do_plano(AQUI, so_ativas=False):
+            print(f"{r['id']}: {r['titulo']} · cobrada no plano (sem detector) · escopo {r.get('escopo')} · "
                   f"{'ativa' if r.get('ativa', True) else 'desativada'} · {r.get('quem')} {r.get('data')}")
         print("detectores: " + "; ".join(f"{k} ({v})" for k, v in regras_codigo.DETECTORES.items()))
         return
@@ -1545,8 +1605,14 @@ def main():
         quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None
         try:
             if a.regra:
+                if not a.detector and not a.cobrada_no_plano:
+                    raise regras_codigo.RegraInvalida(
+                        "informe --detector <d> (medida pelo validador) ou --cobrada-no-plano (sem medição, só no plano)")
+                if a.detector and a.cobrada_no_plano:
+                    raise regras_codigo.RegraInvalida("--detector e --cobrada-no-plano não andam juntos")
                 r = regras_codigo.registrar(AQUI, a.regra, a.detector, a.titulo, a.conserto, quem, a.escopo)
-                print(f"regra {r['id']} gravada em decisoes-arquitetura.json ({r['detector']}, {r['quem']} {r['data']})")
+                print(f"regra {r['id']} gravada em decisoes-arquitetura.json "
+                      f"({r['detector'] or 'cobrada no plano'}, {r['quem']} {r['data']})")
             else:
                 regras_codigo.desativar(AQUI, a.desativar_regra, quem)
                 print(f"regra {a.desativar_regra} desativada")

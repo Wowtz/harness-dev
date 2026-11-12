@@ -117,6 +117,21 @@ def raiz_de(raiz: Optional[str]) -> Path:
 
 def H(raiz: Optional[str]) -> Path: return raiz_de(raiz) / ".harness"
 
+def raiz_da_pasta() -> Optional[Path]:
+    """O repositório com harness que contém a pasta de trabalho do servidor, se houver."""
+    p = Path.cwd().resolve()
+    return next((c for c in [p, *p.parents] if (c / ".harness" / "catalogo.json").exists()), None)
+
+def aviso_raiz_divergente() -> str:
+    """O servidor é UM por sessão e os subagentes o compartilham: `harness_usar` de um deles vale para todos.
+    Sem este aviso, o preflight sem `raiz` devolvia o catálogo do outro repositório como se fosse o da tarefa."""
+    fixada, pasta = _SESSAO["raiz"], raiz_da_pasta()
+    if fixada and pasta and Path(fixada).resolve() != pasta:
+        return (f"ATENÇÃO: a raiz fixada nesta sessão é {fixada}, mas a pasta de trabalho é {pasta}. As respostas sem `raiz` "
+                f"são do primeiro. Para o repositório desta pasta passe raiz=\"{pasta}\" (ou harness_usar de volta); "
+                "subagente que precisa de outro repositório deve passar `raiz=` em cada chamada, não fixar.\n")
+    return ""
+
 _CACHE: dict = {}     # caminho -> ((mtime_ns, tamanho), objeto já parseado)
 _OVERLAY: dict = {}   # caminho -> ((mtime_ns, tamanho), {simbolo: último evento})
 
@@ -234,7 +249,8 @@ def rodar(raiz: Path, *args, timeout=120) -> str:
     py = sys.executable or "python"
     try:
         r = subprocess.run([py, str(raiz / ".harness" / args[0]), *args[1:]], cwd=raiz, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout,
+                           env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
         return (r.stdout or "") + (("\n[stderr] " + r.stderr[-800:]) if r.returncode != 0 else "")
     except Exception as e:
         return f"falha ao rodar {args[0]}: {e}"
@@ -276,7 +292,10 @@ def harness_usar(raiz: str) -> str:
         return f"{p} não tem .harness/catalogo.json — não fixei nada. Veja harness_repos."
     _SESSAO["raiz"] = str(p)
     g = (js(p / ".harness" / "catalogo.json") or {}).get("geracao") or {}
-    return f"raiz da sessão: {p} · geração {str(g.get('id','?'))[:12]} · rode harness_preflight em seguida"
+    pasta = raiz_da_pasta()
+    aviso = (f"\nATENÇÃO: a pasta de trabalho é {pasta}, não esta. Isto vale para TODOS os agentes da sessão; "
+             "para consultar outro repositório sem mexer nos demais, passe `raiz=` em cada chamada.") if pasta and pasta != p else ""
+    return f"raiz da sessão: {p} · geração {str(g.get('id','?'))[:12]} · rode harness_preflight em seguida" + aviso
 
 async def _descobrir_raiz(ctx) -> str:
     """Sem `raiz` e sem raiz fixada: pergunta ao cliente quais pastas estão abertas (MCP roots).
@@ -340,7 +359,8 @@ async def harness_preflight(raiz: Optional[str] = None, ctx: Context = None) -> 
     editor e o fixa para a sessão. Use em vez de abrir os JSONs. Retorna ok | obsoleto | ausente com os motivos."""
     try:
         aviso = await _descobrir_raiz(ctx) if not raiz and not _SESSAO["raiz"] else ""
-        return aviso + _preflight(raiz)
+        divergente = aviso_raiz_divergente() if not raiz else ""
+        return divergente + aviso + _preflight(raiz)
     except Exception as e:
         return f"erro ({type(e).__name__}): {e}"
 
@@ -1126,7 +1146,7 @@ def harness_regras_arquitetura(raiz: Optional[str] = None, inventario: bool = Fa
               if x.get("ativa", True)]
     if not regras:
         return "nenhuma regra de arquitetura registrada"
-    return "\n".join(f"- {x['id']}: {x['titulo']} · detector {x['detector']} · escopo {x.get('escopo', '**/*.cs')} · "
+    return "\n".join(f"- {x['id']}: {x['titulo']} · {('detector ' + x['detector']) if x.get('detector') else 'cobrada no plano (sem medição)'} · escopo {x.get('escopo', '**/*.cs')} · "
                      f"{x.get('quem', '?')} {x.get('data', '?')}\n  conserto: {x['conserto']}" for x in regras)
 
 @ferramenta()

@@ -31,7 +31,15 @@ não se somam: vale o contrato do sufixo mais longo que casar com o nome.
 Listas configuráveis em validacao.json → "regras" (mudar é decisão humana):
   "concreto_sufixos": sufixos de classe que não se instancia com `new` fora do composition root;
   "mensageria_sdks": namespaces de SDK de broker;
-  "mensageria_pacote": globs dos arquivos do pacote de mensageria escolhido (onde o SDK é permitido).
+  "mensageria_pacote": globs dos arquivos do pacote de mensageria escolhido (onde o SDK é permitido);
+  "erro_envelope": nomes do envelope de erro do projeto (padrão ValidationProblem/ProblemDetails) — o detector
+                   `erro-sem-campo` aceita BadRequest/UnprocessableEntity/Conflict cujo argumento o cite;
+  "erro_metodos_resposta": métodos de resposta HTTP de erro que precisam do envelope;
+  "erro_metodos_sem_campo": métodos de notificação (AddError…) que, com um argumento só, não dizem o campo;
+  "erro_metodos_validacao": nomes de método de validação que não podem devolver só texto.
+
+Regra sem detector ("cobrada no plano"): `registrar(..., detector=None)` grava a regra do time antes de haver
+medição; ela aparece na seção 8, no `--regras` e na Checagem da constituição, e o validador não a mede.
 """
 from __future__ import annotations
 
@@ -53,6 +61,8 @@ DETECTORES = {
     "region": "#region",
     "mensageria-tecnologia": "using ou chamada de SDK de broker fora do pacote de mensageria escolhido",
     "contrato-papel": "tipo do papel (pelo sufixo) sem a base, o sealed ou o record do contrato ratificado",
+    "erro-sem-campo": "erro de entrada sem identificar o campo: AddError(\"texto\") de um argumento só, Validate() que "
+                      "devolve string, ou BadRequest/UnprocessableEntity/Conflict fora do envelope de erro do projeto",
 }
 # Sufixos de papel que a inferência agrupa; o mais longo que casar decide (CommandHandler antes de Handler).
 SUFIXOS_PAPEL = ["CommandHandler", "QueryHandler", "DomainEventHandler", "IntegrationEventHandler", "EventHandler",
@@ -70,7 +80,14 @@ CONFIG_PADRAO = {
     "concreto_sufixos": ["Service", "Repository", "Query", "Client", "Adapter", "Provider"],
     "mensageria_sdks": ["RabbitMQ.Client", "Amazon.SimpleNotificationService", "Amazon.SQS", "Confluent.Kafka"],
     "mensageria_pacote": [],
+    "erro_metodos_sem_campo": ["AddError", "AddErro", "AddNotification", "AddNotificacao", "AdicionarErro",
+                               "AdicionarNotificacao", "AddValidationError", "Notificar"],
+    "erro_metodos_resposta": ["BadRequest", "UnprocessableEntity", "Conflict"],
+    "erro_envelope": ["ValidationProblem", "ProblemDetails", "ValidationProblemDetails"],
+    "erro_metodos_validacao": ["Validate", "Validar", "Valida", "ValidateInput"],
 }
+RE_RETORNO_TEXTO = re.compile(r"^(?:Task<|ValueTask<)?(?:string\??|(?:IEnumerable|IList|IReadOnlyList|IReadOnlyCollection|"
+                              r"ICollection|List)<string\??>|string\[\])>?$")
 ESCOPO_PADRAO = "**/*.cs"
 RE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,59}$")
 # Composition root: Program/Startup, *Module.cs, DependencyInjection, ServiceCollectionExtensions —
@@ -108,9 +125,12 @@ def _quem_humano(quem: str | None) -> str:
     return quem
 
 
-def registrar(pasta: Path, id_regra: str, detector: str, titulo: str, conserto: str, quem: str | None,
+def registrar(pasta: Path, id_regra: str, detector: str | None, titulo: str, conserto: str, quem: str | None,
               escopo: str | None = None, data: str | None = None, parametros: dict | None = None) -> dict:
-    """Grava (ou substitui) a regra `id_regra`. Recusa detector fora do catálogo e regra sem `quem` humano."""
+    """Grava (ou substitui) a regra `id_regra`. Recusa detector fora do catálogo e regra sem `quem` humano.
+
+    `detector=None` registra a regra como COBRADA NO PLANO: existe oficialmente em decisoes-arquitetura.json, aparece
+    na seção 8, no `--regras` e na Checagem da constituição do /reuso, mas nenhum validador a mede ainda."""
     quem = _quem_humano(quem)
     parametros = dict(parametros or {})
     if detector == "contrato-papel":
@@ -120,12 +140,12 @@ def registrar(pasta: Path, id_regra: str, detector: str, titulo: str, conserto: 
             raise RegraInvalida("contrato de papel precisa de ao menos uma exigência: bases, sealed ou record")
     if not RE_ID.match(id_regra or ""):
         raise RegraInvalida("id da regra: minúsculas, dígitos e hífen (ex.: sem-service-locator)")
-    if detector not in DETECTORES:
+    if detector is not None and detector not in DETECTORES:
         raise RegraInvalida(f"detector '{detector}' não existe; os detectores são: {', '.join(DETECTORES)}")
     if not (titulo or "").strip() or not (conserto or "").strip():
         raise RegraInvalida("título e conserto são obrigatórios: o conserto é o que o agente aplica ao reformar")
     regra = {"id": id_regra, "titulo": titulo.strip(), "escopo": (escopo or ESCOPO_PADRAO).strip(),
-             "detector": detector, "conserto": conserto.strip(), "quem": quem,
+             "detector": detector, "cobranca": "detector" if detector else "plano", "conserto": conserto.strip(), "quem": quem,
              "data": data or datetime.now(timezone.utc).strftime("%Y-%m-%d"), "ativa": True, **parametros}
     decisoes = _decisoes(pasta)
     decisoes.setdefault("regras", {})[id_regra] = regra
@@ -151,6 +171,15 @@ def regras(pasta: Path, so_ativas: bool = True) -> list[dict]:
     except (OSError, json.JSONDecodeError):
         return []
     return [r for r in todas if r.get("detector") in DETECTORES and (r.get("ativa", True) or not so_ativas)]
+
+
+def regras_do_plano(pasta: Path, so_ativas: bool = True) -> list[dict]:
+    """Regras registradas sem detector: o plano e a Checagem da constituição as cobram; o validador não as mede."""
+    try:
+        todas = list((_decisoes(pasta).get("regras") or {}).values())
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [r for r in todas if r.get("cobranca") == "plano" and (r.get("ativa", True) or not so_ativas)]
 
 
 def config_regras(config: dict | None) -> dict:
@@ -428,6 +457,27 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
             if campo in ("type", "returns") or (pai is not None and pai.type in ("type_argument_list", "array_type",
                                                                                  "nullable_type", "cast_expression")):
                 achar(no, f"dynamic em {_texto(pai, src)[:80]}")
+        elif detector == "erro-sem-campo":
+            if t == "invocation_expression":
+                funcao = _texto(no.child_by_field_name("function"), src)
+                nome = re.sub(r"<.*$", "", funcao).split(".")[-1]
+                lista = no.child_by_field_name("arguments")
+                argumentos = [c for c in (lista.children if lista is not None else []) if c.type == "argument"]
+                if nome in cfg["erro_metodos_sem_campo"] and len(argumentos) == 1:
+                    achar(no, f"{nome} sem campo: {_texto(no, src)}")
+                elif nome in cfg["erro_metodos_resposta"]:
+                    corpo = " ".join(_texto(a, src) for a in argumentos)
+                    if not any(envelope in corpo for envelope in cfg["erro_envelope"]):
+                        achar(no, f"{nome} fora do envelope de erro: {_texto(no, src)}")
+            elif t == "method_declaration" and _texto(no.child_by_field_name("name"), src) in cfg["erro_metodos_validacao"]:
+                retorno = _texto(no.child_by_field_name("returns"), src).replace(" ", "")
+                saida_texto = any(
+                    p.type == "parameter" and any(m.type == "modifier" and _texto(m, src) == "out" for m in p.children)
+                    and _texto(p.child_by_field_name("type"), src).replace(" ", "") in ("string", "string?")
+                    for p in (no.child_by_field_name("parameters").children if no.child_by_field_name("parameters") else []))
+                if RE_RETORNO_TEXTO.match(retorno) or saida_texto:
+                    achar(no.child_by_field_name("name") or no, f"{_texto(no.child_by_field_name('name'), src)} devolve só texto "
+                                                                "de erro, sem o campo")
         elif detector == "region" and t == "preproc_region":
             achar(no, _texto(no, src).strip())
         elif detector == "contrato-papel" and t in ("class_declaration", "record_declaration", "struct_declaration"):

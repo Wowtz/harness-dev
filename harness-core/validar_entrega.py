@@ -28,6 +28,16 @@ Jest e Nx/Jest. Comandos podem ser fixados em `.harness/validacao.json` (dono hu
   {"solucao": "src/App.sln", "projeto_nx": "portal", "tsconfig": "tsconfig.json",
    "meta_cobertura": 90, "teto_rodadas": 3}
 
+Tempo: cada comando tem o limite de `timeout_segundos` (validacao.json, ou --timeout; padrão 1800). Estourar
+o limite sai 5 e a rodada NÃO conta no teto: o código não chegou a ser avaliado.
+
+Testes que não são da unidade: falha por falta de infraestrutura (banco, broker, contêiner — por sinal na
+mensagem ou por nome em `exige_infraestrutura.testes` do validacao.json, ou na seção "Testes que exigem
+infraestrutura" do trabalho com `decisão`) vira "NÃO EXECUTADO" e não reprova; falha que já estava no HEAD
+de origem entra na seção "Vermelho alheio" do trabalho, uma linha por teste, com a evidência e a decisão:
+  - `Ns.Classe.Teste` — falha idêntica no HEAD <sha>: "trecho da mensagem" — decisão: <quem> <data>
+Só a MESMA falha é alheia (o trecho precisa estar na mensagem de hoje).
+
 Cascata: build → estrutura (Clean Architecture, SOLID, Clean Code, YAGNI e DRY medidos pelo
 estrutura_codigo.py) → testes direcionados → bateria completa → cobertura.
 
@@ -60,7 +70,8 @@ Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abai
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
 6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta) ·
 7 escopo: arquivo alterado fora da lista de todo trabalho aprovado ·
-8 rastreio: no --fechamento, critério de aceite (C1, C2…) sem teste autorizado que o cite.
+8 rastreio: no --fechamento, critério de aceite (C1, C2…) sem teste autorizado que o cite, ou plano
+  que toca porta HTTP/validação de entrada sem a seção "Contrato de erro" (formato, campo, código, status, front).
 
 Estilo: quando o repositório tem a configuração do time (`.editorconfig` para .NET; config de eslint ou
 prettier para JS/TS), os arquivos criados ou tocados passam por `dotnet format --verify-no-changes
@@ -106,6 +117,10 @@ TIMEOUT = 1800
 # saíam da estrutura e da cobertura (falso verde).
 RE_TESTE = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|\.(spec|test)\.[jt]sx?$|(?-i:Tests?\.cs)$",
                       re.IGNORECASE)
+
+
+class TempoEsgotado(Exception):
+    """O comando passou do limite: problema do ambiente, não do código, e a rodada não conta no teto."""
 
 
 class Ambiente(Exception):
@@ -268,6 +283,7 @@ def erro_da_lista(itens: list[dict], fechamento: bool) -> str | None:
 
 
 RE_VEREDITO_APROVADO = re.compile(r"^\s*veredito:\s*aprovado\s*$", re.MULTILINE)
+RE_VEREDITO_VIVO = re.compile(r"^\s*veredito:\s*(?:aprovado|concluido)\s*$", re.MULTILINE)
 SECAO_ALHEIAS = re.compile(r"^[#\s>*-]*\**\s*Altera[cç][õo]es\s+alheias\b.*?$(.*?)(?=^\s*#|\Z)",
                            re.MULTILINE | re.DOTALL | re.IGNORECASE)
 
@@ -293,7 +309,7 @@ def alterados_no_repositorio(raiz: Path) -> list[str]:
 
 
 def fora_do_escopo(raiz: Path, pasta: Path, slug: str, autorizados: list[str]) -> list[str]:
-    """Arquivos alterados que nenhum trabalho aprovado autoriza nem o humano declarou alheios."""
+    """Arquivos alterados que nenhum trabalho aprovado ou concluído sem commit autoriza, nem o humano declarou alheios."""
     permitidos = set(autorizados)
     for trabalho in sorted((pasta / "trabalhos").glob("*.md")):
         texto = trabalho.read_text(encoding="utf-8", errors="replace")
@@ -301,7 +317,7 @@ def fora_do_escopo(raiz: Path, pasta: Path, slug: str, autorizados: list[str]) -
             alheias = SECAO_ALHEIAS.search(texto.replace("\\", "/"))
             if alheias:
                 permitidos |= {(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(alheias.group(1))}
-        elif RE_VEREDITO_APROVADO.search(texto):
+        elif RE_VEREDITO_VIVO.search(texto):
             try:
                 permitidos |= {i["caminho"] for i in classificar_autorizados(raiz, arquivos_autorizados(pasta, trabalho.stem))}
             except Ambiente:
@@ -349,6 +365,43 @@ def rastreio_criterios(raiz: Path, pasta: Path, slug: str, testes: list[str]) ->
     if fora_ears:
         notas.append(f"rastreio: critério(s) fora do formato EARS (QUANDO … O SISTEMA DEVE …): {', '.join(fora_ears)}")
     return sem_teste, notas
+
+
+SECAO_CONTRATO_ERRO = re.compile(r"^[#\s>*-]*\**\s*Contrato\s+de\s+erro\b.*?$(.*?)(?=^\s*#|\Z)",
+                                 re.MULTILINE | re.DOTALL | re.IGNORECASE)
+RE_PORTA_OU_ENTRADA = re.compile(
+    r"\[(?:Http(?:Get|Post|Put|Delete|Patch)|ApiController)\b|\.Map(?:Get|Post|Put|Delete|Patch|Group)\(|"
+    r":\s*(?:Controller|ControllerBase)\b|AbstractValidator<|IValidatableObject|ModelState\.|IEndpointRouteBuilder")
+ITENS_CONTRATO_ERRO = (("formato da resposta", r"formato|envelope|corpo|ProblemDetails|payload"),
+                       ("identificação do campo", r"campo|field|propriedade|pointer"),
+                       ("código estável", r"c[oó]digo|code"),
+                       ("status HTTP", r"status|HTTP|40\d|42\d"),
+                       ("o que o front faz", r"front|tela|cliente|UI|mensagem ao usu|usu[aá]rio"))
+
+
+def contrato_de_erro(raiz: Path, pasta: Path, slug: str | None, producao: list[str]) -> tuple[list[str], list[str]]:
+    """(arquivos de porta HTTP ou validação de entrada na lista, itens que a seção "Contrato de erro" não cobre).
+
+    O plano que cria ou toca porta HTTP ou validação de entrada precisa dizer como o cliente descobre qual campo
+    falhou: formato da resposta, campo, código estável, status HTTP e o que o front faz com isso."""
+    portas = []
+    for rel in producao:
+        if not rel.endswith(".cs"):
+            continue
+        try:
+            if RE_PORTA_OU_ENTRADA.search(resolver(rel, raiz).read_text(encoding="utf-8-sig", errors="replace")):
+                portas.append(rel)
+        except OSError:
+            continue
+    if not portas:
+        return [], []
+    caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
+    secao = SECAO_CONTRATO_ERRO.search(texto)
+    corpo = secao.group(1) if secao else ""
+    if not corpo.strip():
+        return portas, [nome for nome, _ in ITENS_CONTRATO_ERRO]
+    return portas, [nome for nome, padrao in ITENS_CONTRATO_ERRO if not re.search(padrao, corpo, re.IGNORECASE)]
 
 
 def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[str]], list[str]]:
@@ -402,6 +455,17 @@ def registrar_rodada(pasta: Path, slug: str, unidade: str, nova: bool, teto: int
     return atual + 1
 
 
+def devolver_rodada(pasta: Path, slug: str, unidade: str, rodada: int) -> None:
+    """Desfaz a contagem de uma rodada que não chegou a avaliar o código (tempo esgotado)."""
+    arquivo = pasta / "trabalhos" / f"{slug}.rodadas.json"
+    try:
+        estado = json.loads(arquivo.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    estado[unidade] = max(rodada - 1, 0)
+    arquivo.write_text(json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 # ---------------------------------------------------------------- execução
 def rodar(comando: list[str], cwd: Path) -> tuple[int, str]:
     executavel = shutil.which(comando[0])
@@ -413,7 +477,7 @@ def rodar(comando: list[str], cwd: Path) -> tuple[int, str]:
                            env={**os.environ, "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
                                 "CI": "true", "FORCE_COLOR": "0", "NO_COLOR": "1"})
     except subprocess.TimeoutExpired:
-        raise Ambiente(f"tempo esgotado ({TIMEOUT}s): {' '.join(comando)}")
+        raise TempoEsgotado(f"tempo esgotado ({TIMEOUT}s): {' '.join(comando)}")
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
@@ -484,6 +548,94 @@ def falhas_jest(json_saida: Path, base: Path) -> tuple[list[dict], int]:
         if suite.get("status") == "failed" and not suite.get("assertionResults"):
             falhas.append({"titulo": f"{suite.get('name')}: {primeira_linha(limpar_ansi(suite.get('message') or ''))}"})
     return falhas, int(dados.get("numTotalTests", 0))
+
+
+SECAO_VERMELHO = re.compile(r"^[#\s>*-]*\**\s*Vermelho\s+alheio\b.*?$(.*?)(?=^\s*#|\Z)",
+                            re.MULTILINE | re.DOTALL | re.IGNORECASE)
+SECAO_INFRA = re.compile(r"^[#\s>*-]*\**\s*Testes\s+que\s+exigem\s+infraestrutura\b.*?$(.*?)(?=^\s*#|\Z)",
+                         re.MULTILINE | re.DOTALL | re.IGNORECASE)
+RE_NOME_CRASE = re.compile(r"`([^`\n]+)`")
+RE_TRECHO_ASPAS = re.compile(r"[\"“]([^\"”\n]{4,})[\"”]")
+SINAIS_INFRA = (r"SqlException", r"Npgsql\.|NpgsqlException", r"MySqlException|MySqlConnector", r"MongoConnectionException|MongoTimeout",
+                r"RedisConnectionException|StackExchange\.Redis", r"A network-related or instance-specific error",
+                r"Connection refused|ECONNREFUSED|ETIMEDOUT|ENOTFOUND", r"No connection could be made",
+                r"Docker is either not running|Testcontainers|Cannot connect to the Docker daemon",
+                r"Unable to connect to|Failed to connect to|Cannot open server|Login failed for user")
+
+
+def _linhas_da_secao(pasta: Path, slug: str | None, padrao: re.Pattern) -> list[str]:
+    caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
+    secao = padrao.search(texto)
+    return [l for l in (secao.group(1).splitlines() if secao else []) if l.strip()]
+
+
+def vermelho_alheio_declarado(pasta: Path, slug: str | None) -> tuple[list[tuple[str, str]], list[str]]:
+    """[(teste, trecho da mensagem)] da seção "Vermelho alheio"; sem `decisão` e sem evidência de HEAD não vale.
+
+    Linha: `Ns.Classe.Teste` — falha idêntica no HEAD <sha>: "trecho da mensagem" — decisão: quem data.
+    Com o trecho, só a MESMA falha é alheia: se a mensagem mudou, o teste voltou a ser da unidade."""
+    declarados, avisos = [], []
+    for linha in _linhas_da_secao(pasta, slug, SECAO_VERMELHO):
+        nome = RE_NOME_CRASE.search(linha)
+        if not nome:
+            continue
+        minuscula = linha.lower()
+        if "decis" not in minuscula or not ("head" in minuscula or "evid" in minuscula):
+            avisos.append("vermelho alheio ignorado, sem decisão humana ou sem a evidência da falha no HEAD de origem: "
+                          + linha.strip())
+            continue
+        trecho = RE_TRECHO_ASPAS.search(linha)
+        declarados.append((nome.group(1).strip(), trecho.group(1).strip() if trecho else ""))
+    return declarados, avisos
+
+
+def infra_declarada(pasta: Path, slug: str | None, config: dict) -> tuple[list[str], list[re.Pattern], list[str]]:
+    """(nomes de teste que exigem infraestrutura, sinais na mensagem, avisos).
+
+    Nomes: `validacao.json` → `exige_infraestrutura.testes` (dono humano) e a seção "Testes que exigem
+    infraestrutura" do trabalho (com `decisão`). Sinais: os de banco/rede/contêiner de SINAIS_INFRA mais
+    `exige_infraestrutura.sinais`; `"sinais_padrao": false` deixa só os do repositório."""
+    bloco = config.get("exige_infraestrutura") or {}
+    nomes, avisos = list(bloco.get("testes") or []), []
+    for linha in _linhas_da_secao(pasta, slug, SECAO_INFRA):
+        nome = RE_NOME_CRASE.search(linha)
+        if not nome:
+            continue
+        if "decis" not in linha.lower():
+            avisos.append("teste de infraestrutura ignorado, sem decisão humana registrada: " + linha.strip())
+            continue
+        nomes.append(nome.group(1).strip())
+    sinais = list(SINAIS_INFRA) if bloco.get("sinais_padrao", True) else []
+    sinais += list(bloco.get("sinais") or [])
+    return nomes, [re.compile(s, re.IGNORECASE) for s in sinais], avisos
+
+
+def _nome_do_teste(titulo: str) -> str:
+    return titulo.split(": ", 1)[0].strip()
+
+
+def _casa_nome(padrao: str, nome: str) -> bool:
+    from fnmatch import fnmatchcase
+    return fnmatchcase(nome.lower(), padrao.lower()) if "*" in padrao else padrao.lower() in nome.lower()
+
+
+def classificar_falhas(falhas: list[dict], alheios: list[tuple[str, str]], nomes_infra: list[str],
+                       sinais: list[re.Pattern]) -> tuple[list[dict], list[dict], list[dict]]:
+    """(reprovam, não executados por exigir infraestrutura, vermelho alheio declarado).
+
+    Vermelho alheio vem primeiro e é exato; infraestrutura casa por nome declarado ou por sinal na mensagem."""
+    reais, infra, alheias = [], [], []
+    for falha in falhas:
+        titulo = falha.get("titulo", "")
+        nome = _nome_do_teste(titulo)
+        if any(_casa_nome(n, nome) and (not t or t.lower() in titulo.lower()) for n, t in alheios):
+            alheias.append(falha)
+        elif any(_casa_nome(n, nome) for n in nomes_infra) or any(s.search(titulo) for s in sinais):
+            infra.append(falha)
+        else:
+            reais.append(falha)
+    return reais, infra, alheias
 
 
 def _frame_do_repo(pares, base: Path) -> dict | None:
@@ -701,7 +853,7 @@ def testes_dotnet(raiz: Path, config: dict, tmp: Path, cobertura: bool):
     falhas, total = falhas_trx(resultados, raiz)
     if codigo != 0 and not falhas:
         falhas = [{"titulo": "dotnet test falhou sem teste reprovado reconhecível — cauda do console:\n" + cauda(saida)}]
-    return falhas, total, (sorted(resultados.rglob("coverage.cobertura.xml")) if cobertura and not falhas else None)
+    return falhas, total, (sorted(resultados.rglob("coverage.cobertura.xml")) if cobertura else None)
 
 
 def _tsconfig_e_projeto(raiz: Path, pilha: str, autorizados: list[str], config: dict) -> tuple[str | None, str | None]:
@@ -774,7 +926,7 @@ def testes_js(raiz: Path, pilha: str, autorizados: list[str], config: dict, tmp:
         falhas += achadas
         total += executados
         xmls += sorted(pasta.rglob("cobertura-coverage.xml")) + sorted(pasta.rglob("coverage.cobertura.xml"))
-    return falhas, total, (xmls if cobertura and not falhas else None)
+    return falhas, total, (xmls if cobertura else None)
 
 
 # ---------------------------------------------------------------- testes direcionados (antes da bateria completa)
@@ -1030,6 +1182,10 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     if regras_ativas and entregas:
         notas.append(f"regras de arquitetura: {len(regras_ativas)} ativa(s) medida(s) "
                      f"({', '.join(r['id'] for r in regras_ativas)})")
+    do_plano = regras_codigo.regras_do_plano(raiz / ".harness") if regras_codigo is not None and entregas else []
+    if do_plano:
+        notas.append(f"regras cobradas no plano, sem medição ({len(do_plano)}): {', '.join(r['id'] for r in do_plano)} — "
+                     "o dossiê (Checagem da constituição) é quem as garante; confira antes de fechar")
     if regras_nao_piora:
         notas.append(f"regra adiada, não piora, por decisão humana: {', '.join(sorted(set(regras_nao_piora)))}")
     if catalogo is None:
@@ -1070,6 +1226,15 @@ def _editorconfig_alcanca(raiz: Path, arquivos: list[str]) -> bool:
     return False
 
 
+CODIGOS_DO_FORMATADOR = ("IDE", "WHITESPACE", "FINALNEWLINE", "CHARSET", "IMPORTS")
+
+
+def corrige_sozinho(codigo: str) -> bool:
+    """O `dotnet format` aplica sozinho o estilo (IDE*), o espaço em branco, o fim de linha, a codificação e o
+    `using`. Diagnóstico de analisador (xUnit1051, CA*, CS*, SA*…) é achado dele que o formatador não corrige."""
+    return codigo.upper().startswith(CODIGOS_DO_FORMATADOR)
+
+
 def diagnosticos_dotnet_format(saida: str, raiz: Path) -> list[dict]:
     vistos, achados = set(), []
     for m in RE_DIAGNOSTICO_FORMAT.finditer(saida):
@@ -1077,8 +1242,22 @@ def diagnosticos_dotnet_format(saida: str, raiz: Path) -> list[dict]:
         if chave not in vistos:
             vistos.add(chave)
             achados.append({"arquivo": resolver(m["arq"].strip(), raiz), "linha": int(m["lin"]),
-                            "titulo": f"{m['cod']}: {m['msg'].strip()}"})
+                            "titulo": f"{m['cod']}: {m['msg'].strip()}", "codigo": m["cod"],
+                            "manual": not corrige_sozinho(m["cod"])})
     return achados
+
+
+def relatorio_manuais(erros: list[dict], base: Path) -> list[str]:
+    """Todas as ocorrências de correção manual, numa lista só (sem trecho, sem corte), agrupadas por código."""
+    por_codigo: dict[str, list[dict]] = defaultdict(list)
+    for e in erros:
+        por_codigo[e.get("codigo") or e["titulo"].split(":")[0]].append(e)
+    L = [f"## estilo de correção MANUAL ({len(erros)} ocorrência(s) em {len({str(e.get('arquivo')) for e in erros})} "
+         "arquivo(s)) — o `dotnet format` não corrige estes códigos sozinho; corrija TODAS à mão nesta rodada"]
+    for codigo, grupo in sorted(por_codigo.items()):
+        L.append(f"### {codigo} ({len(grupo)}): {grupo[0]['titulo'].split(': ', 1)[-1]}")
+        L += [f"- {rel(e['arquivo'], base)}:{e['linha']}" for e in sorted(grupo, key=lambda x: (str(x.get('arquivo')), x['linha']))]
+    return L
 
 
 def diagnosticos_eslint(saida: str, raiz: Path) -> list[dict]:
@@ -1195,9 +1374,13 @@ def relatorio_cobertura(producao: list[str], mapa: dict, raiz: Path, meta: float
 
 # ---------------------------------------------------------------- principal
 def executar(args) -> int:
+    global TIMEOUT
     raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
     pasta = raiz / ".harness"
     config = carregar_config(pasta)
+    limite = args.timeout if getattr(args, "timeout", None) else config.get("timeout_segundos")
+    if limite:
+        TIMEOUT = int(limite)
     meta = float(args.meta if args.meta is not None else config.get("meta_cobertura", 90))
     teto = int(config.get("teto_rodadas", 3))
     itens = classificar_autorizados(raiz, arquivos_autorizados(pasta, args.trabalho)) if args.trabalho else []
@@ -1222,6 +1405,7 @@ def executar(args) -> int:
         return SAIDA_ESCOPO
 
     L: list[str] = []
+    rodada = 0
     if args.trabalho:
         rodada = registrar_rodada(pasta, args.trabalho, args.unidade or "unidade", args.nova_unidade, teto)
         if rodada > teto:
@@ -1255,7 +1439,44 @@ def executar(args) -> int:
     if gerados:
         L.append(f"gerado (fora da estrutura, do DRY e da cobertura): {len(gerados)} arquivo(s) — "
                  + ", ".join(gerados[:10]) + (" …" if len(gerados) > 10 else ""))
+    portas_de_erro, faltas_de_erro = contrato_de_erro(raiz, pasta, args.trabalho, producao) if args.trabalho else ([], [])
+    if portas_de_erro and faltas_de_erro:
+        aviso_erro = (f"CONTRATO DE ERRO: o plano toca porta HTTP ou validação de entrada ({', '.join(portas_de_erro[:5])}"
+                      f"{' …' if len(portas_de_erro) > 5 else ''}) e a seção `## Contrato de erro` do trabalho não cobre: "
+                      f"{', '.join(faltas_de_erro)}. Diga como o cliente descobre qual campo falhou: formato da resposta, "
+                      "campo, código estável, status HTTP e o que o front faz com isso.")
+        if args.fechamento:
+            L.append(aviso_erro)
+            print("\n".join(L))
+            return SAIDA_RASTREIO
+        L.append(aviso_erro + " (no --fechamento isto reprova com a saída 8.)")
+    elif portas_de_erro:
+        L.append(f"contrato de erro: seção presente para {len(portas_de_erro)} arquivo(s) de porta/validação")
     testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))
+    alheios, avisos_alheios = vermelho_alheio_declarado(pasta, args.trabalho)
+    nomes_infra, sinais_infra, avisos_infra = infra_declarada(pasta, args.trabalho, config)
+    L += avisos_alheios + avisos_infra
+    nao_executados: list[dict] = []
+    vermelhos_alheios: list[dict] = []
+
+    def triar(falhas: list[dict]) -> list[dict]:
+        """Só reprova o que é da unidade: infraestrutura ausente e vermelho alheio declarado viram nota."""
+        reais, infra, alheias = classificar_falhas(falhas, alheios, nomes_infra, sinais_infra)
+        nao_executados.extend(f for f in infra if f not in nao_executados)
+        vermelhos_alheios.extend(f for f in alheias if f not in vermelhos_alheios)
+        return reais
+
+    def notas_da_triagem() -> list[str]:
+        saida = []
+        if nao_executados:
+            saida.append(f"NÃO EXECUTADO, exige infraestrutura ({len(nao_executados)}): não reprova esta rodada — rode onde "
+                         "houver banco/broker/contêiner antes de entregar:")
+            saida += [f"- {f['titulo'][:200]}" for f in nao_executados[:20]]
+        if vermelhos_alheios:
+            saida.append(f"vermelho alheio declarado, falha idêntica no HEAD de origem ({len(vermelhos_alheios)}): não reprova:")
+            saida += [f"- {f['titulo'][:200]}" for f in vermelhos_alheios[:20]]
+        return saida
+
     tmp = Path(tempfile.mkdtemp(prefix="validar-entrega-"))
     try:
         # 1. build
@@ -1286,27 +1507,40 @@ def executar(args) -> int:
         estilo, notas_estilo = etapa_estilo(raiz, pilha, tocados, config, autorizados)
         L += notas_estilo
         if estilo:
-            L += relatorio_erros("estilo fora da configuração do time", estilo, raiz)
-            L.append("\nCorrija no arquivo seguindo a configuração do time (.editorconfig, eslint, prettier): é a mesma "
-                     "régua que o build e o editor do time aplicam. Mudar a configuração é decisão humana.")
+            manuais = [e for e in estilo if e.get("manual")]
+            automaticos = [e for e in estilo if not e.get("manual")]
+            if automaticos:
+                L += relatorio_erros("estilo fora da configuração do time", automaticos, raiz)
+                L.append("\nRode o formatador do próprio repositório nesses arquivos (`dotnet format --include <arquivo>`, "
+                         "`npx eslint --fix`, `npx prettier --write`). Mudar a configuração é decisão humana.")
+            if manuais:
+                L += relatorio_manuais(manuais, raiz)
+                L.append("\nNão adianta rodar o formatador para estes: o `dotnet format` não os corrige (se o analisador "
+                         "tem correção própria, `dotnet format analyzers --diagnostics <ID> --include <arquivo>`). "
+                         "Mudar a severidade no .editorconfig é decisão humana.")
             print("\n".join(L))
             return SAIDA_ESTRUTURA
         # 3. testes: primeiro só os da lista (segundos); passou, a bateria completa (dependentes e cobertura)
         direcionado = testes_direcionados(raiz, pilha, testes, config, tmp)
         if direcionado is not None:
             falhas_d, total_d, descricao = direcionado
+            falhas_d = triar(falhas_d)
             if falhas_d:
                 L.append(f"testes direcionados ({descricao}): {total_d} executado(s)")
+                L += notas_da_triagem()
                 L += relatorio_erros("testes falhando", falhas_d, raiz)
                 L.append("\nA bateria completa e a cobertura não rodaram: primeiro os testes da lista passam.")
                 print("\n".join(L))
                 return SAIDA_TESTE
             L.append(f"testes direcionados ({descricao}): {total_d}, todos passando"
+                     + (f" (menos {len(nao_executados)} não executado(s) por exigir infraestrutura)" if nao_executados else "")
                      + (" — nenhum teste casou o filtro; confira as classes" if not total_d else ""))
         if pilha == "dotnet":
             falhas, total, xmls = testes_dotnet(raiz, config, tmp, cobertura)
         else:
             falhas, total, xmls = testes_js(raiz, pilha, autorizados, config, tmp, cobertura)
+        falhas = triar(falhas)
+        L += notas_da_triagem()
         if falhas:
             L.append(f"{total} teste(s) executado(s)")
             L += relatorio_erros("testes falhando", falhas, raiz)
@@ -1336,9 +1570,19 @@ def executar(args) -> int:
                      "todos nesta rodada, nos arquivos de teste autorizados.")
             print("\n".join(L))
             return SAIDA_COBERTURA
-        L.append("\ntudo verde: build, testes e cobertura.")
+        L.append("\ntudo verde: build, testes e cobertura"
+                 + (f" — exceto {len(nao_executados)} teste(s) não executado(s) por exigir infraestrutura" if nao_executados else "")
+                 + ".")
         print("\n".join(L))
         return SAIDA_OK
+    except TempoEsgotado as exc:
+        if args.trabalho and rodada:
+            devolver_rodada(pasta, args.trabalho, args.unidade or "unidade", rodada)
+        L.append(f"\nTEMPO ESGOTADO: {exc}.\nEsta rodada NÃO foi contada no teto: o limite estourou, o código não foi "
+                 "avaliado até o fim. Aumente `timeout_segundos` em .harness/validacao.json (ou passe --timeout <s>) e "
+                 "repita a mesma unidade, sem --nova-unidade.")
+        print("\n".join(L))
+        return SAIDA_AMBIENTE
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1356,11 +1600,16 @@ def main() -> int:
     ap.add_argument("--nova-unidade", action="store_true", help="zera o contador: só no início de uma unidade nova")
     ap.add_argument("--meta", type=float, default=None, help="meta de cobertura de linhas por arquivo (padrão 90)")
     ap.add_argument("--sem-cobertura", action="store_true", help="só build e testes")
+    ap.add_argument("--timeout", type=int, default=None,
+                    help="limite em segundos de cada comando (padrão 1800; validacao.json → timeout_segundos)")
     ap.add_argument("--fechamento", action="store_true",
                     help="validação final: todo arquivo autorizado precisa existir ou ter sido removido")
     args = ap.parse_args()
     try:
         return executar(args)
+    except TempoEsgotado as exc:
+        print(f"não foi possível validar: {exc}. Esta rodada não foi contada no teto.")
+        return SAIDA_AMBIENTE
     except Ambiente as exc:
         print(f"não foi possível validar: {exc}")
         return SAIDA_AMBIENTE

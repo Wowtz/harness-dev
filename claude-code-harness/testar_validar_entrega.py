@@ -411,6 +411,17 @@ def leitores() -> None:
             "/r/Calc/A.cs(7,9): warning IDE0007: use 'var' instead of explicit type [/r/Calc/Calc.csproj]\n", tmp)
         checar("estilo: leitor do dotnet format (dedup, código e linha)",
                [(d["linha"], d["titulo"].split(":")[0]) for d in diags] == [(5, "WHITESPACE"), (7, "IDE0007")], str(diags))
+        saida_xunit = "".join(
+            f"/r/Calc.Tests/T{i % 4}.cs({10 + i},9): warning xUnit1051: Calls to methods which accept CancellationToken should use "
+            f"TestContext.Current.CancellationToken [/r/Calc.Tests/Calc.Tests.csproj]\n" for i in range(45))
+        diags = v.diagnosticos_dotnet_format(saida_xunit + "/r/Calc/A.cs(7,9): warning IDE0007: use 'var' [/r/Calc/Calc.csproj]\n", tmp)
+        manuais = [d for d in diags if d["manual"]]
+        checar("estilo: xUnit1051 é de correção manual; IDE e WHITESPACE o formatador corrige",
+               len(manuais) == 45 and [d["codigo"] for d in diags if not d["manual"]] == ["IDE0007"], str(diags[:2]))
+        relatorio = "\n".join(v.relatorio_manuais(manuais, tmp))
+        checar("estilo manual: lista as 45 ocorrências de uma vez, sem corte, e diz que é à mão",
+               relatorio.count("T0.cs:") + relatorio.count("T1.cs:") + relatorio.count("T2.cs:") + relatorio.count("T3.cs:") == 45
+               and "… e mais" not in relatorio and "MANUAL" in relatorio and "### xUnit1051 (45)" in relatorio, relatorio[:300])
         diags = v.diagnosticos_eslint('[{"filePath": "/r/src/a.ts", "messages": [{"line": 3, "ruleId": "no-unused-vars", '
                                       '"message": "x is unused", "severity": 2}]}]', tmp)
         checar("estilo: leitor do eslint em JSON", [(d["linha"], d["titulo"]) for d in diags] ==
@@ -504,6 +515,18 @@ def leitores() -> None:
                     "namespace Loja.Svc.Api.Pedidos;\npublic class PedidosController {\n"
                     "  public int Obter(int id)\n  {\n" + corpo_gordo + "    return 0;\n  }\n}")
         checar("fusão: ação de controller com regra é recusada", "controller só despacha" in t, t)
+        atributos = "".join(f"  [ProducesResponseType(\n    StatusCodes.Status{c})]\n" for c in (200, 400, 401, 403, 404, 500))
+        t = titulos("src/Loja.Svc.Api/Pedidos/PedidosController.cs",
+                    "namespace Loja.Svc.Api.Pedidos;\npublic class PedidosController {\n  [HttpGet(\"{id}\")]\n  [Route(\"x\")]\n"
+                    + atributos + "  public async Task<IActionResult> Obter(int id)\n  {\n    var r = await mediator.Send(new ObterQuery(id));\n"
+                    "    return Ok(r);\n  }\n}")
+        checar("controller: 6 atributos de ação de 3 linhas não estouram o limite (conta só assinatura e corpo)",
+               "controller só despacha" not in t and "linhas (limite" not in t, t)
+        corpo_15 = "".join("    if (id == %d) return %d;\n" % (i, i) for i in range(14))
+        t = titulos("src/Loja.Svc.Api/Pedidos/PedidosController.cs",
+                    "namespace Loja.Svc.Api.Pedidos;\npublic class PedidosController {\n  [HttpGet]\n  public int Obter(int id)\n  {\n"
+                    + corpo_15 + "    return 0;\n  }\n}")
+        checar("controller: o corpo grande continua estourando o limite", "controller só despacha" in t, t)
         # camadas: dentro da solução, para dentro; lib compartilhada e Facade não contam
         t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
                     "using Loja.Svc.Data.Repositorios;\n" + handler_ok)
@@ -581,6 +604,17 @@ def estrutura_solid(e, titulos) -> None:
     t = titulos("src/Loja.Svc.Data/Pedidos/PedidoRepository.cs",
                 "namespace Loja.Svc.Data.Pedidos;\npublic class PedidoRepository(LojaDbContext db) { public int Contar() => 1; }")
     checar("DIP: infraestrutura pode receber concreto (DbContext)", t == "", t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/ResumoDoPedido.cs",
+                ns_app + "public readonly record struct Cpf(string Numero);\n")
+    t = titulos("src/Loja.Svc.Application/Pedidos/ResumoDoPedido.cs",
+                ns_app + "public record ResumoDoPedido(Cpf Cliente, Dinheiro Total, StatusPedido Status);")
+    checar("DIP: record de dado com construtor primário recebendo objeto de valor não é injeção", "concreta" not in t, t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/CalculadoraDeFrete.cs",
+                ns_app + "public class CalculadoraDeFrete(Cpf cliente) { public int Calcular() => 1; }")
+    checar("DIP: classe com comportamento recebendo concreto continua acusada", "recebe a classe concreta Cpf" in t, t)
+    t = titulos("src/Loja.Svc.Application/Pedidos/PagamentoHandler.cs",
+                ns_app + "public sealed record PagamentoHandler(PedidoService servico) { public int Handle() => 1; }")
+    checar("DIP: record com papel de comportamento (Handler) continua medido", "recebe a classe concreta PedidoService" in t, t)
     t = titulos("src/Loja.Svc.Api/Program.cs",
                 "namespace Loja.Svc.Api;\npublic class Program { public Program(CadastroQuery q) { } public static void Main() { } }")
     checar("DIP: composition root não é medido", "concreta" not in t, t)
@@ -888,6 +922,14 @@ def executar_simulado() -> None:
             "veredito: pendente\n\n## Arquivos autorizados\n- `source/Loja.Svc.Api/Intruso.cs`\n", encoding="utf-8")
         codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
         checar("escopo: trabalho só pendente não autoriza", codigo == 7, saida[-300:])
+        (raiz / ".harness/trabalhos/outro.md").write_text(
+            "veredito: concluido\n\n## Arquivos autorizados\n- `source/Loja.Svc.Api/Intruso.cs`\n", encoding="utf-8")
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("escopo: trabalho concluído sem commit ainda autoriza os arquivos dele", codigo == 3, saida[-300:])
+        (raiz / ".harness/trabalhos/outro.md").write_text(
+            "veredito: cancelado\n\n## Arquivos autorizados\n- `source/Loja.Svc.Api/Intruso.cs`\n", encoding="utf-8")
+        codigo, saida = validar(f"## Arquivos autorizados\n- `{h}`\n")
+        checar("escopo: trabalho cancelado não autoriza", codigo == 7, saida[-300:])
         intruso.unlink()
         (raiz / ".harness/trabalhos/outro.md").unlink()
         # Ambiente quebrado (aqui: nenhuma .sln na raiz) sai com 5 sem gastar rodada do teto.
@@ -1031,6 +1073,84 @@ def direcionados() -> None:
         checar("fluxo: teste da lista verde segue para a bateria completa",
                codigo == 0 and completa and "testes direcionados (1 projeto(s), 1 classe(s)): 3, todos passando" in saida
                and "7 teste(s), todos passando" in saida, saida[-400:])
+
+        print("\n=== tempo esgotado, infraestrutura ausente e vermelho alheio (B5, B6, B7)")
+        trabalho = raiz / ".harness/trabalhos/t.md"
+        base_trabalho = f"veredito: aprovado\n\n## Arquivos autorizados\n- `{teste}`\n"
+        sql = ("Loja.Tests.PedidoRepositoryIntegracaoTests.Grava: Microsoft.Data.SqlClient.SqlException : "
+               "A network-related or instance-specific error occurred while establishing a connection")
+        logica = "Loja.Tests.AbrirPedidoHandlerTests.Aprova: Assert.Equal() Failure: esperado 1, obtido 2"
+        original = v.testes_dotnet
+
+        def estoura(*a, **k):
+            raise v.TempoEsgotado("tempo esgotado (1800s): dotnet test")
+        v.testes_dotnet = estoura
+        codigo, saida = validar()
+        rodadas = json.loads((raiz / ".harness/trabalhos/t.rodadas.json").read_text(encoding="utf-8"))
+        checar("tempo esgotado sai 5, diz que a rodada não conta e a devolve do teto",
+               codigo == 5 and "TEMPO ESGOTADO" in saida and "NÃO foi contada" in saida and rodadas == {"u": 0}, saida[-300:] + str(rodadas))
+
+        (raiz / ".harness/validacao.json").write_text('{"timeout_segundos": 7}', encoding="utf-8")
+        limite_anterior = v.TIMEOUT
+        validar()
+        checar("timeout_segundos do validacao.json vira o limite dos comandos", v.TIMEOUT == 7, str(v.TIMEOUT))
+        v.TIMEOUT = limite_anterior
+        (raiz / ".harness/validacao.json").unlink()
+
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": sql}], 7, None)
+        codigo, saida = validar()
+        checar("falha de banco ausente vira NÃO EXECUTADO e não reprova",
+               codigo == 0 and "NÃO EXECUTADO, exige infraestrutura (1)" in saida and "SqlException" in saida, saida[-400:])
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": sql}, {"titulo": logica}], 7, None)
+        codigo, saida = validar()
+        checar("falha de lógica ao lado da de infraestrutura continua reprovando (2) e lista as duas partes",
+               codigo == 2 and "Aprova" in saida and "NÃO EXECUTADO" in saida, saida[-500:])
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": "Loja.Tests.Cache.Le: valor inesperado"}], 7, None)
+        codigo, _ = validar()
+        checar("falha comum sem sinal de infraestrutura reprova", codigo == 2)
+        (raiz / ".harness/validacao.json").write_text(
+            json.dumps({"exige_infraestrutura": {"testes": ["*Cache.Le"]}}), encoding="utf-8")
+        codigo, saida = validar()
+        checar("nome declarado em validacao.json (com curinga) também é infraestrutura", codigo == 0
+               and "NÃO EXECUTADO" in saida, saida[-300:])
+        (raiz / ".harness/validacao.json").write_text(
+            json.dumps({"exige_infraestrutura": {"sinais_padrao": False}}), encoding="utf-8")
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": sql}], 7, None)
+        codigo, _ = validar()
+        checar("sinais_padrao=false desliga os sinais embutidos", codigo == 2)
+        (raiz / ".harness/validacao.json").unlink()
+
+        trabalho.write_text(base_trabalho + "\n## Testes que exigem infraestrutura\n- `PedidoRepositoryIntegracaoTests` — banco real\n",
+                            encoding="utf-8")
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": "Loja.Tests.PedidoRepositoryIntegracaoTests.Le: falhou"}], 7, None)
+        codigo, saida = validar()
+        checar("seção do trabalho sem decisão não vale", codigo == 2 and "ignorado, sem decisão" in saida, saida[-300:])
+        trabalho.write_text(base_trabalho + "\n## Testes que exigem infraestrutura\n"
+                            "- `PedidoRepositoryIntegracaoTests` — banco real — decisão: Walter 2026-11-12\n", encoding="utf-8")
+        codigo, saida = validar()
+        checar("seção do trabalho com decisão vale", codigo == 0 and "NÃO EXECUTADO" in saida, saida[-300:])
+
+        alheio = ("Loja.Tests.Fiscal.CalculaImposto: Expected 10 but was 12")
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": alheio}], 7, None)
+        trabalho.write_text(base_trabalho, encoding="utf-8")
+        codigo, _ = validar()
+        checar("vermelho de outro trabalho, sem declaração, reprova a unidade", codigo == 2)
+        trabalho.write_text(base_trabalho + "\n## Vermelho alheio\n- `Loja.Tests.Fiscal.CalculaImposto` — falha idêntica no HEAD "
+                            'a1b2c3d: "Expected 10 but was 12" — decisão: Walter 2026-11-12\n', encoding="utf-8")
+        codigo, saida = validar()
+        checar("vermelho alheio declarado, com evidência e decisão, não reprova e aparece na saída",
+               codigo == 0 and "vermelho alheio declarado" in saida and "CalculaImposto" in saida, saida[-300:])
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": "Loja.Tests.Fiscal.CalculaImposto: Expected 10 but was 99"}], 7, None)
+        codigo, _ = validar()
+        checar("se a falha mudou em relação à declarada, deixa de ser alheia", codigo == 2)
+        trabalho.write_text(base_trabalho + "\n## Vermelho alheio\n- `Loja.Tests.Fiscal.CalculaImposto` — já estava vermelho\n",
+                            encoding="utf-8")
+        v.testes_dotnet = lambda *a, **k: ([{"titulo": alheio}], 7, None)
+        codigo, saida = validar()
+        checar("vermelho alheio sem decisão e sem evidência de HEAD não vale",
+               codigo == 2 and "vermelho alheio ignorado" in saida, saida[-300:])
+        v.testes_dotnet = original
+        trabalho.write_text(base_trabalho, encoding="utf-8")
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 
@@ -1066,6 +1186,11 @@ def regras_arquitetura() -> None:
         ("region", "class A {\n#region Coisas\nvoid F() {}\n#endregion\n}", "class A { // #region só no comentário\n void F() {} }"),
         ("mensageria-tecnologia", "using RabbitMQ.Client;\nclass A { void F() { var c = new Confluent.Kafka.ProducerConfig(); } }",
          "using Empresa.Mensageria;\nclass A { }"),
+        ("erro-sem-campo", 'class A { void F(Notificacao n) { n.AddError("CPF inválido"); } string? Validar(Cliente c) => null; '
+                           'IActionResult G() => BadRequest("erro"); }',
+         'class A { void F(Notificacao n) { n.AddError("cpf", "CPF inválido"); n.AddWarning("x"); } '
+         'ValidationResult Validar(Cliente c) => null; IActionResult G() => BadRequest(new ValidationProblemDetails()); '
+         'IActionResult H() => NotFound("x"); }'),
     ]
     checar("um caso por detector do catálogo (contrato-papel tem casos próprios)",
            {c[0] for c in casos} == set(rc.DETECTORES) - {"contrato-papel"})
@@ -1073,6 +1198,23 @@ def regras_arquitetura() -> None:
         checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, "src/App/A.cs", detector)))
         checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, "src/App/A.cs", detector) == [],
                str(rc.detectar(negativo, "src/App/A.cs", detector)))
+    achados_erro = rc.detectar(casos[-1][1], "src/Api/A.cs", "erro-sem-campo")
+    checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
+           len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)
+           and any("devolve só texto" in x[1] for x in achados_erro) and any("fora do envelope" in x[1] for x in achados_erro),
+           str(achados_erro))
+    checar("erro-sem-campo: Validar com out string e lista de strings também",
+           len(rc.detectar("class A { bool Validar(Cliente c, out string erro) { erro = null; return true; } "
+                           "List<string> Validate(X x) => null; Task<string> Valida(X x) => null; }",
+                           "a.cs", "erro-sem-campo")) == 3)
+    checar("erro-sem-campo: o envelope do projeto vem de validacao.json → regras → erro_envelope",
+           rc.detectar("class A { IActionResult G() => BadRequest(new ErroResposta(campo, codigo)); }", "a.cs", "erro-sem-campo") != []
+           and rc.detectar("class A { IActionResult G() => BadRequest(new ErroResposta(campo, codigo)); }", "a.cs", "erro-sem-campo",
+                           rc.config_regras({"regras": {"erro_envelope": ["ErroResposta"]}})) == [])
+    checar("erro-sem-campo: os métodos aceitos também são configuráveis",
+           rc.detectar('class A { void F(N n) { n.Reportar("x"); } }', "a.cs", "erro-sem-campo") == []
+           and len(rc.detectar('class A { void F(N n) { n.Reportar("x"); } }', "a.cs", "erro-sem-campo",
+                               rc.config_regras({"regras": {"erro_metodos_sem_campo": ["Reportar"]}}))) == 1)
     positivo_sl, positivo_ci = casos[0][1], casos[1][1]
     for detector, codigo in (("service-locator", positivo_sl), ("concreto-instanciado", positivo_ci)):
         checar(f"detector {detector}: composition root (Program.cs) isento",
@@ -1110,8 +1252,30 @@ def regras_arquitetura() -> None:
         regra = rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter")
         gravada = json.loads((pasta / "decisoes-arquitetura.json").read_text(encoding="utf-8"))["regras"]["utc"]
         checar("registro grava id, titulo, escopo, detector, conserto, quem, data, ativa",
-               set(gravada) == {"id", "titulo", "escopo", "detector", "conserto", "quem", "data", "ativa"}
+               set(gravada) == {"id", "titulo", "escopo", "detector", "cobranca", "conserto", "quem", "data", "ativa"}
                and gravada["quem"] == "Walter" and gravada["ativa"] is True, str(gravada))
+        plano = rc.registrar(pasta, "erro-com-campo", None, "Erro de entrada com campo",
+                             "toda resposta de erro de validação identifica o campo e traz código estável", "Walter")
+        checar("regra sem detector: registrada como cobrada no plano, com quem e conserto",
+               plano["cobranca"] == "plano" and plano["detector"] is None and plano["quem"] == "Walter")
+        checar("regra cobrada no plano não entra nas medidas e aparece em regras_do_plano",
+               [r["id"] for r in rc.regras(pasta)] == ["utc"] and [r["id"] for r in rc.regras_do_plano(pasta)] == ["erro-com-campo"])
+        try:
+            rc.registrar(pasta, "erro-com-campo", None, "x", "y", "agente:claude")
+            recusou = False
+        except rc.RegraInvalida:
+            recusou = True
+        checar("regra cobrada no plano também exige humano em --quem", recusou)
+        cli = subprocess.run([sys.executable, str(NUCLEO / "arquitetura.py"), "--regra", "sem-detector", "--titulo", "t",
+                              "--conserto", "c", "--quem", "Walter"], cwd=raiz, env={**os.environ}, **UTF8)
+        checar("arquitetura.py --regra sem --detector nem --cobrada-no-plano é recusado",
+               cli.returncode == 2 and "--cobrada-no-plano" in cli.stdout, cli.stdout[-300:] + cli.stderr[-300:])
+        cli = subprocess.run([sys.executable, str(NUCLEO / "arquitetura.py"), "--regra", "x", "--detector", "region",
+                              "--cobrada-no-plano", "--titulo", "t", "--conserto", "c", "--quem", "Walter"],
+                             cwd=raiz, env={**os.environ}, **UTF8)
+        checar("arquitetura.py --detector e --cobrada-no-plano juntos é recusado",
+               cli.returncode == 2 and "não andam juntos" in cli.stdout, cli.stdout[-300:] + cli.stderr[-300:])
+        checar("a recusa não gravou nada no núcleo", not (NUCLEO / "decisoes-arquitetura.json").exists())
         cli = subprocess.run([sys.executable, str(NUCLEO / "arquitetura.py"), "--regra", "sem-region", "--detector", "region",
                               "--titulo", "Sem #region", "--conserto", "divida a classe"], cwd=raiz, env={**os.environ},
                              **UTF8)
@@ -1166,7 +1330,9 @@ def regras_arquitetura() -> None:
         titulos, _ = v.etapa_estrutura(raiz, ["src/Loja.Svc.Application/Pedidos/Relogio.cs"], {}, {})
         checar("regime: arquivo novo é medido", any("regra utc" in x["titulo"] for x in titulos))
         rc.desativar(pasta, "utc", "Walter")
-        titulos, _ = medir()
+        titulos, notas_plano = medir()
+        checar("validador avisa as regras cobradas no plano (sem medição) para o dossiê garantir",
+               any("cobradas no plano, sem medição (1): erro-com-campo" in n for n in notas_plano), str(notas_plano))
         checar("regra desativada não é medida", not any("regra utc" in t for t in titulos), str(titulos))
         rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter")
 
@@ -1269,6 +1435,84 @@ def regras_arquitetura() -> None:
            any("limite 300" in t for t in titulos("PedidoHelper", cfg_repo)))
 
 
+def contrato_de_erro_do_plano() -> None:
+    print("\n=== contrato de erro: plano com porta HTTP ou validação de entrada precisa da seção (A1)")
+    import argparse
+    import io
+    from contextlib import redirect_stdout
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-erro-"))
+    try:
+        pasta = raiz / ".harness"
+        (pasta / "trabalhos").mkdir(parents=True)
+        controller = "src/Loja.Api/Pedidos/PedidosController.cs"
+        servico = "src/Loja.Application/Pedidos/PrazoService.cs"
+        (raiz / controller).parent.mkdir(parents=True)
+        (raiz / servico).parent.mkdir(parents=True)
+        (raiz / controller).write_text("namespace Loja.Api.Pedidos;\n[ApiController]\npublic class PedidosController : ControllerBase\n"
+                                       "{\n    [HttpPost]\n    public IActionResult Criar() => Ok();\n}\n", encoding="utf-8")
+        (raiz / servico).write_text("namespace Loja.Application.Pedidos;\npublic class PrazoService { public int Dias() => 1; }\n",
+                                    encoding="utf-8")
+        trabalho = pasta / "trabalhos" / "t.md"
+        trabalho.write_text("veredito: aprovado\n\n## Arquivos autorizados\n", encoding="utf-8")
+        portas, faltas = v.contrato_de_erro(raiz, pasta, "t", [servico])
+        checar("plano sem porta HTTP nem validação não exige a seção", portas == [] and faltas == [])
+        portas, faltas = v.contrato_de_erro(raiz, pasta, "t", [controller, servico])
+        checar("plano com controller sem a seção: falta tudo", portas == [controller] and len(faltas) == 5, str(faltas))
+        trabalho.write_text("veredito: aprovado\n\n## Contrato de erro\n- formato: ProblemDetails (RFC 9457) com `errors`\n"
+                            "- campo: `errors[campo]` aponta a propriedade do corpo\n", encoding="utf-8")
+        _, faltas = v.contrato_de_erro(raiz, pasta, "t", [controller])
+        checar("seção incompleta lista só o que falta (código, status, front)",
+               faltas == ["código estável", "status HTTP", "o que o front faz"], str(faltas))
+        trabalho.write_text("veredito: aprovado\n\n## Contrato de erro\n- formato: ProblemDetails com `errors`\n"
+                            "- campo: `errors[campo]` aponta a propriedade\n- código estável: `PEDIDO_CLIENTE_INVALIDO`\n"
+                            "- status HTTP: 422\n- front: mostra a mensagem sob o campo e foca nele\n", encoding="utf-8")
+        _, faltas = v.contrato_de_erro(raiz, pasta, "t", [controller])
+        checar("seção completa passa", faltas == [], str(faltas))
+        (raiz / "src/Loja.Application/Pedidos/PedidoValidator.cs").write_text(
+            "namespace Loja.Application.Pedidos;\npublic class PedidoValidator : AbstractValidator<PedidoCommand> { }\n", encoding="utf-8")
+        trabalho.write_text("veredito: aprovado\n", encoding="utf-8")
+        portas, _ = v.contrato_de_erro(raiz, pasta, "t", ["src/Loja.Application/Pedidos/PedidoValidator.cs"])
+        checar("validator de entrada também exige o contrato de erro", len(portas) == 1)
+
+        v.detectar_pilha = lambda *a, **k: "dotnet"
+        v.checar_ambiente = lambda *a, **k: None
+        v.build_dotnet = lambda *a, **k: []
+        v.fora_do_escopo = lambda *a, **k: []
+        v.testes_dotnet = lambda *a, **k: ([], 1, None)
+        v.testes_direcionados = lambda *a, **k: None
+        v.etapa_estrutura = lambda *a, **k: ([], [])
+        v.etapa_estilo = lambda *a, **k: ([], [])
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        trabalho.write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{controller}`\n", encoding="utf-8")
+
+        def validar(fechamento: bool) -> tuple[int, str]:
+            (pasta / "trabalhos/t.rodadas.json").unlink(missing_ok=True)
+            args = argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None,
+                                      sem_cobertura=True, fechamento=fechamento)
+            saida = io.StringIO()
+            with redirect_stdout(saida):
+                codigo = v.executar(args)
+            return codigo, saida.getvalue()
+
+        codigo, saida = validar(False)
+        checar("rodada comum: avisa o contrato de erro faltando, mas segue",
+               codigo == 0 and "CONTRATO DE ERRO" in saida and "reprova com a saída 8" in saida, saida[-400:])
+        codigo, saida = validar(True)
+        checar("fechamento: plano de porta HTTP sem a seção sai 8", codigo == 8 and "CONTRATO DE ERRO" in saida, saida[-400:])
+        trabalho.write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{controller}`\n\n## Contrato de erro\n"
+                            "- formato: ProblemDetails\n- campo: `errors[campo]`\n- código: `CLIENTE_INVALIDO`\n"
+                            "- status: 422\n- front: destaca o campo\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fechamento com a seção completa segue", codigo == 0 and "contrato de erro: seção presente" in saida, saida[-400:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 if __name__ == "__main__":
     leitores()
     etapa_com_git()
@@ -1276,6 +1520,7 @@ if __name__ == "__main__":
     codigo_executavel()
     executar_simulado()
     direcionados()
+    contrato_de_erro_do_plano()
     regras_arquitetura()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")

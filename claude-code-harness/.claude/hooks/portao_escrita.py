@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 # Windows resolve stdout/stderr pelo locale (cp1252 em pt-BR), e o motivo do
@@ -136,6 +137,18 @@ SEPARADORES = re.compile(r";|&&|\|\||\|")
 
 
 LITERAL = re.compile(r"'[^']*'|\"[^\"]*\"")
+HEREDOC = re.compile(r"<<-?\s*(?P<q>['\"]?)(?P<tag>[A-Za-z_]\w*)(?P=q)")
+# Saída descartada não grava arquivo: `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>NUL`.
+SAIDA_DESCARTADA = re.compile(r"(?i)\d*&?>>?\s*(?:/dev/null|nul)\b")
+ALVO_DE_REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}\s*([^\s;&|<>]+)")
+INTERPRETADORES_DE_SCRIPT = {"python", "python3", "py", "node", "ruby", "perl"}
+INTERPRETADORES_DE_SHELL = {"bash", "sh", "zsh"}
+# Script lido do stdin (`python - <<EOF`) e comando de escrita de arquivo dentro dele: o corpo é código, não dado.
+ESCRITA_EM_SCRIPT = re.compile(
+    r"open\([^)]*['\"][wax+]b?['\"]|\.write_text\(|\.write_bytes\(|\.write\(|writeFile|appendFile|createWriteStream|"
+    r"shutil\.(?:copy|copy2|copyfile|move|rmtree|copytree)|os\.(?:remove|rename|replace|unlink|rmdir|makedirs|mkdir|"
+    r"truncate)|\.unlink\(|\.mkdir\(|\.rename\(|\.touch\(|File\.(?:Write|Append|Delete|Copy|Move)|"
+    r"Set-Content|Add-Content|Out-File|Remove-Item|\bFileUtils\b|File\.(?:open|write|delete)")
 
 
 class Bloqueio(Exception):
@@ -157,6 +170,59 @@ def sem_literais(comando: str) -> str:
 
 def segmentos(comando: str) -> list[str]:
     return [p.strip() for p in SEPARADORES.split(comando) if p.strip()]
+
+
+def separar_heredocs(comando: str) -> tuple[str, list[tuple[str, str]]]:
+    """(comando sem os corpos dos heredocs, [(linha do comando que os abre, corpo)]).
+
+    O corpo de `git commit -F - <<'EOF'` é a mensagem, e o de `cat <<'EOF'` é texto: dado, não comando. Lê-lo como
+    shell recusava `<noreply@...>` num trailer ("redirecionamento") e `a > b` num script de análise. O que o portão
+    julga é a linha que abre o heredoc; o corpo só é lido de novo quando é código (interpretador)."""
+    saida, corpos, pendentes = [], [], []
+    for linha in comando.split("\n"):
+        if pendentes:
+            if linha.strip() == pendentes[0]:
+                pendentes.pop(0)
+            else:
+                corpos[-len(pendentes)] = (corpos[-len(pendentes)][0], corpos[-len(pendentes)][1] + linha + "\n")
+            continue
+        saida.append(linha)
+        for marca in HEREDOC.finditer(linha):
+            pendentes.append(marca["tag"])
+            corpos.append((linha, ""))
+    return "\n".join(saida), corpos
+
+
+def interpretador_da_linha(linha: str) -> str:
+    """Primeiro comando do segmento que abre o heredoc, sem caminho nem extensão (`/usr/bin/python3` → python3)."""
+    for segmento in segmentos(sem_literais(linha)):
+        if "<<" in segmento:
+            for palavra in segmento.split():
+                if "=" in palavra and not palavra.startswith("-"):
+                    continue
+                return re.sub(r"\.exe$", "", Path(palavra).name.lower())
+    return ""
+
+
+def pastas_temporarias(entrada: dict) -> list[Path]:
+    """Pasta temporária da SESSÃO (scratchpad): `<tmp>/claude-*/<projeto>/<sessão>/scratchpad` e as que o humano declara
+    em HARNESS_PASTA_TEMP. Escrever ali não altera o repositório; o que o repositório sofrer por script lá gravado a
+    detecção depois da escrita (PostToolUse) acusa."""
+    pastas = [Path(p) for p in os.environ.get("HARNESS_PASTA_TEMP", "").split(os.pathsep) if p]
+    sessao = re.sub(r"[^\w-]", "", str(entrada.get("session_id") or ""))
+    if sessao:
+        for base in {Path(tempfile.gettempdir()), Path("/tmp")}:
+            if base.is_dir():
+                pastas += [p for p in base.glob(f"claude-*/*/{sessao}/scratchpad") if p.is_dir()]
+    return [p.resolve() for p in pastas]
+
+
+def dentro_de(alvo: Path, pastas: list[Path]) -> bool:
+    try:
+        resolvido = alvo.resolve()
+    except OSError:
+        return False
+    return any(resolvido == p or p in resolvido.parents for p in pastas)
 
 
 def resolver_raiz(cwd: Path, alvo: Path | None) -> Path:
@@ -293,8 +359,37 @@ def pede_confirmacao(alvo: Path, raiz: Path, trabalho: Path) -> bool:
     return any(RE_CONFIRMAR.search(linha) for linha in escopo.splitlines() if cita(linha, caminho, nome))
 
 
-def julgar_escrita(alvo: Path, raiz: Path) -> tuple[str, str]:
+def outro_repositorio(alvo: Path, raiz: Path) -> Path | None:
+    """A raiz de OUTRO repositório com harness que contém o alvo (nunca a própria)."""
+    try:
+        base = alvo.resolve()
+    except OSError:
+        return None
+    for p in (base, *base.parents):
+        if (p / ".harness").is_dir():
+            return None if p == raiz.resolve() else p
+    return None
+
+
+def raizes_adicionais() -> list[Path]:
+    """Raízes que o HUMANO declarou em HARNESS_RAIZES_ADICIONAIS (variável de ambiente dele, não arquivo do repositório:
+    o agente escreve em validacao.json, e uma raiz que ele mesmo pudesse acrescentar não seria portão)."""
+    return [Path(p).resolve() for p in os.environ.get("HARNESS_RAIZES_ADICIONAIS", "").split(os.pathsep) if p]
+
+
+def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None) -> tuple[str, str]:
     """(decisao, motivo) da escrita liberada: `allow`, ou `ask` para arquivo `[confirmar]`. Recusa levanta Bloqueio."""
+    if temporarias and dentro_de(alvo, temporarias):
+        return "allow", "portao do harness: pasta temporaria da sessao (fora do repositorio, nao o altera)"
+    outra = outro_repositorio(alvo, raiz)
+    if outra is not None:
+        if outra in raizes_adicionais():
+            return julgar_escrita(alvo, outra, temporarias)
+        raise Bloqueio(
+            f"{alvo} pertence a OUTRO repositorio com harness ({outra}); o portao desta sessao so libera a raiz dela ({raiz}). "
+            f"Abra uma sessao do Claude Code em {outra} e faca la o /reuso ou a escrita (o portao dela le a lista dela), "
+            "ou o humano declara essa pasta em HARNESS_RAIZES_ADICIONAIS (variavel de ambiente de quem abriu a sessao)."
+        )
     dentro = relativo_ao_harness(alvo, raiz)
     if dentro is not None:
         nome = Path(dentro).name
@@ -344,16 +439,30 @@ def julgar_escrita(alvo: Path, raiz: Path) -> tuple[str, str]:
     return "allow", f"portao do harness: autorizado por trabalhos/{trabalho.name}"
 
 
-def julgar_shell(comando: str) -> None:
-    for segmento in segmentos(sem_literais(comando)):
-        if DOTNET_IO.search(segmento) or REDIRECIONAMENTO.search(segmento):
+def julgar_shell(comando: str, temporarias: list[Path] | None = None) -> None:
+    sem_corpos, corpos = separar_heredocs(comando)
+    for segmento in segmentos(SAIDA_DESCARTADA.sub(" ", sem_literais(sem_corpos))):
+        alvos = ALVO_DE_REDIRECIONAMENTO.findall(segmento)
+        so_temporarios = bool(alvos) and bool(temporarias) and all(
+            Path(a).is_absolute() and dentro_de(Path(a), temporarias) for a in alvos)
+        if DOTNET_IO.search(segmento) or (REDIRECIONAMENTO.search(segmento) and not so_temporarios):
             raise Bloqueio(
                 "escrita em arquivo pelo shell (redirecionamento ou IO.File). "
-                "Use Write/Edit: so eles passam pelo portao."
+                "Use Write/Edit: so eles passam pelo portao. Redirecionar para /dev/null, para a pasta temporaria da "
+                "sessao (caminho absoluto) ou para heredoc sem alvo de arquivo e liberado."
             )
         if COMANDOS_DE_ESCRITA.match(segmento):
             raise Bloqueio(
                 f"comando de escrita pelo shell bloqueado: {segmento.split()[0]}. Use Write/Edit."
+            )
+    for linha, corpo in corpos:
+        interprete = interpretador_da_linha(linha)
+        if interprete in INTERPRETADORES_DE_SHELL:
+            julgar_shell(corpo, temporarias)
+        elif interprete in INTERPRETADORES_DE_SCRIPT and (achado := ESCRITA_EM_SCRIPT.search(corpo)):
+            raise Bloqueio(
+                f"o script lido do stdin ({interprete}) grava ou apaga arquivo (`{achado.group(0)}`): o portao nao "
+                "julga o alvo. Leia e analise por heredoc a vontade; para escrever, use Write/Edit."
             )
 
 
@@ -369,11 +478,11 @@ def main() -> int:
                 raise Bloqueio(f"{ferramenta} sem file_path: portao nao consegue julgar o alvo.")
             alvo = Path(caminho)
             alvo = alvo if alvo.is_absolute() else cwd / alvo
-            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo))
+            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo), pastas_temporarias(entrada))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
                                                      "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:
-            julgar_shell(argumentos.get("command", ""))
+            julgar_shell(argumentos.get("command", ""), pastas_temporarias(entrada))
         return 0
     except Bloqueio as erro:
         print(f"portao do harness: {erro}", file=sys.stderr)

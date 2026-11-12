@@ -35,8 +35,15 @@ def sujos(raiz: Path) -> set[str]:
     return set(_sujos(raiz))
 
 
+RE_VEREDITO_VIVO = re.compile(r"^\s*veredito:\s*(aprovado|concluido)\s*$", flags=re.MULTILINE)
+
+
 def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
-    """União dos arquivos citados pelos trabalhos aprovados, e quais trabalhos são."""
+    """União dos arquivos citados pelos trabalhos aprovados e pelos concluídos, e quais trabalhos são.
+
+    Só o que está sujo é comparado, então o concluído cujo commit ainda não saiu continua autorizando
+    os arquivos dele (concluir antes do commit não pode virar alarme), e o que já foi commitado nem
+    chega aqui. O portão de escrita continua lendo só os aprovados: concluído não autoriza escrita nova."""
     pasta = raiz / ".harness" / "trabalhos"
     arquivos: set[str] = set()
     slugs: list[str] = []
@@ -44,7 +51,7 @@ def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
         return arquivos, slugs
     for arquivo in pasta.glob("*.md"):
         texto = arquivo.read_text(encoding="utf-8", errors="replace")
-        if not re.search(r"^\s*veredito:\s*aprovado\s*$", texto, flags=re.MULTILINE):
+        if not RE_VEREDITO_VIVO.search(texto):
             continue
         slugs.append(arquivo.stem)
         escopo = (secao_arquivos(texto) or "").strip() or texto
@@ -95,7 +102,7 @@ def main() -> int:
     if not fora:
         return 0
 
-    alvo = f"trabalho(s) aprovado(s): {', '.join(slugs)}" if slugs else "nenhum trabalho aprovado nesta sessão"
+    alvo = f"trabalho(s) aprovado(s) ou concluído(s) sem commit: {', '.join(slugs)}" if slugs else "nenhum trabalho aprovado nesta sessão"
     print(
         "detecção do harness: arquivos mudaram nesta sessão fora da lista fechada — "
         + ", ".join(fora[:10])

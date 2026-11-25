@@ -120,6 +120,8 @@ RE_COMPOSICAO = re.compile(r"(^|/)(Program|Startup)\.cs$|DependencyInjection|(^|
 
 TIPOS_CS = {"class_declaration", "record_declaration", "interface_declaration", "struct_declaration", "enum_declaration"}
 METODOS_CS = {"method_declaration", "constructor_declaration"}
+MEMBROS_COM_INICIALIZADOR_CS = {"field_declaration", "property_declaration", "event_field_declaration", "event_declaration",
+                                "indexer_declaration"}
 MEMBROS_INTERFACE_CS = {"method_declaration", "property_declaration", "event_field_declaration", "event_declaration",
                         "indexer_declaration"}
 DECISAO_CS = {"if_statement", "while_statement", "for_statement", "foreach_statement", "do_statement",
@@ -303,6 +305,10 @@ def medir(texto: str, linguagem: str) -> dict:
             for filho in no.children:
                 visitar(filho, novo_tipo, profundidade_tipo + 1, namespace)
             return
+        if cs and tipo is not None and no.type in MEMBROS_COM_INICIALIZADOR_CS:
+            # `= Padrao();`, `=> Derivado()` e o corpo dos acessores também são ponto de entrada da classe: o privado
+            # que eles chamam é usado. Só os identificadores; o nome do próprio membro não conta como uso dele.
+            tipo.setdefault("identificadores_membros", set()).update(RE_IDENTIFICADOR.findall(_texto(no, src)))
         if no.type in metodos_alvo:
             nome = _texto(no.child_by_field_name("name"), src) or ("constructor" if "constructor" in no.type else "?")
             parametros = no.child_by_field_name("parameters")
@@ -616,7 +622,10 @@ def avaliar(caminho: str, atual: str, anterior: str | None, limites: dict,
             privados = {m["nome"] for m in metodos if m["visibilidade"] == "private" and not m["construtor"] and not m["override"]}
             if not privados:
                 continue
-            alcancados, fila = set(), [m for m in metodos if m["nome"] not in privados]
+            tipo_do_dono = next((t for t in agora["tipos"] if t["nome"] == dono), {})
+            alcancados = set(tipo_do_dono.get("identificadores_membros", set()) & privados)
+            fila = [m for m in metodos if m["nome"] not in privados]
+            fila += [m for m in metodos if m["nome"] in alcancados]
             while fila:
                 atual_m = fila.pop()
                 for alvo in atual_m["identificadores"] & privados:

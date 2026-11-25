@@ -504,6 +504,17 @@ def leitores() -> None:
         t = titulos("src/Loja.Svc.Application/Pedidos/CriarPedidoCommandHandler.cs",
                     handler_ok.replace("private int Base() => 1;", "private int Base() => 1;\n  private int Solto() => 3;"))
         checar("fusão: privado que nenhum ponto de entrada usa é recusado", "privado CriarPedidoCommandHandler.Solto" in t, t)
+        # privado chamado em inicializador de propriedade/campo, em propriedade com corpo e em acessor é usado
+        usos = ("public class Exemplo\n{\n    public int Valor { get; set; } = Padrao();\n    private int _outro = OutroPadrao();\n"
+                "    public int Calculado => Derivado();\n    public int Lazy { get { return Acessor(); } }\n"
+                "    public int Somar() => Valor + _outro;\n    private static int Padrao() => 1;\n"
+                "    private static int OutroPadrao() => 2;\n    private static int Derivado() => Encadeado();\n"
+                "    private static int Encadeado() => 3;\n    private static int Acessor() => 4;\n"
+                "    private static int Morto() => 5;\n}\n")
+        t = titulos("src/Loja.Svc.Application/Pedidos/Exemplo.cs", ns_app + usos)
+        checar("privado usado em inicializador de propriedade, de campo, em propriedade com corpo e em acessor não é acusado",
+               not any(f"Exemplo.{n} " in t for n in ("Padrao", "OutroPadrao", "Derivado", "Encadeado", "Acessor")), t)
+        checar("privado sem nenhuma chamada continua acusado", "privado Exemplo.Morto" in t, t)
         # repository: vários públicos da mesma responsabilidade
         t = titulos("src/Loja.Svc.Data/Pedidos/PedidoRepository.cs",
                     "namespace Loja.Svc.Data.Pedidos;\npublic class PedidoRepository {\n" +

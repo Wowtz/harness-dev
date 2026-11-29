@@ -342,6 +342,7 @@ def testar_extras() -> int:
         shutil_copy = __import__("shutil").copy2
         shutil_copy(Path(__file__).resolve().parents[3] / "harness-core" / "remover_criado.py", harness / "remover_criado.py")
         shutil_copy(Path(__file__).resolve().parents[3] / "harness-core" / "validar_entrega.py", harness / "validar_entrega.py")
+        shutil_copy(Path(__file__).resolve().parents[3] / "harness-core" / "arvore_trabalhos.py", harness / "arvore_trabalhos.py")
         (raiz / "src" / "Criado.cs").write_text("// criado nesta unidade\n", encoding="utf-8")
         (raiz / "src" / "Pasta").mkdir()
         (raiz / "src" / "Pasta" / "Novo.cs").write_text("// criado nesta unidade\n", encoding="utf-8")
@@ -380,6 +381,125 @@ def testar_extras() -> int:
     return falhas
 
 
+def criar_juncao(link: Path, alvo: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+        _winapi.CreateJunction(str(alvo), str(link))
+    else:
+        link.symlink_to(alvo, target_is_directory=True)
+
+
+def testar_arvore() -> int:
+    """Árvore do /reuso-granular: o raiz não autoriza, a parte autoriza no checkout dela e na vez dela."""
+    import os
+    import shutil
+    falhas = 0
+
+    def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
+        nonlocal falhas
+        falhas += not condicao
+        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
+
+    def hook(ferramenta: str, argumentos: dict, cwd: Path):
+        payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(cwd)})
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        return subprocess.run([sys.executable, str(HOOK)], input=payload, env=env, **UTF8)
+
+    def escrever(cwd: Path, alvo: Path):
+        return hook("Write", {"file_path": str(alvo)}, cwd)
+
+    print("\n=== árvore do /reuso-granular (raiz, parte, vez, worktree)")
+    nucleo = Path(__file__).resolve().parents[3] / "harness-core"
+    with tempfile.TemporaryDirectory() as tmp:
+        principal = Path(tmp) / "repo"
+        (principal / "src").mkdir(parents=True)
+        for nome in ("A.cs", "B.cs", "Solto.cs"):
+            (principal / "src" / nome).write_text("// x\n", encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=principal, capture_output=True)
+        (principal / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
+        h = principal / ".harness"
+        t = h / "trabalhos"
+        t.mkdir(parents=True)
+        shutil.copy2(nucleo / "arvore_trabalhos.py", h / "arvore_trabalhos.py")
+
+        def parte(slug: str, veredito: str, arquivo: str) -> None:
+            (t / f"{slug}.md").write_text(f"---\nveredito: {veredito}\npapel: parte\npai: cl\nonda: 0\n---\n"
+                                          f"## Arquivos autorizados\n- `{arquivo}`\n", encoding="utf-8")
+
+        def raiz_em(veredito: str) -> None:
+            (t / "cl.md").write_text(f"---\nveredito: {veredito}\npapel: raiz\nfilhos: [cl--a, cl--b]\n---\n"
+                                     "## Arquivos autorizados\n- `src/A.cs`\n- `src/B.cs`\n", encoding="utf-8")
+
+        raiz_em("aprovado")
+        parte("cl--a", "na-fila", "src/A.cs")
+        parte("cl--b", "na-fila", "src/B.cs")
+        r = escrever(principal, principal / "src/B.cs")
+        checar("raiz em `aprovado` com a lista não autoriza: quem autoriza é a parte",
+               r.returncode == 2 and "na-fila" in r.stderr, r.stderr[-300:])
+        raiz_em("particionado")
+        r = escrever(principal, principal / "src/A.cs")
+        checar("parte `na-fila` não escreve e o motivo diz a vez", r.returncode == 2 and "na vez dela" in r.stderr,
+               r.stderr[-300:])
+        parte("cl--a", "aprovado", "src/A.cs")
+        r = escrever(principal, principal / "src/A.cs")
+        checar("parte `aprovado` com o raiz `particionado` escreve o arquivo dela", r.returncode == 0, r.stderr[-300:])
+        checar("e não o da irmã", escrever(principal, principal / "src/B.cs").returncode == 2)
+        raiz_em("elaboracao")
+        r = escrever(principal, principal / "src/A.cs")
+        checar("raiz de volta a `elaboracao` trava a parte", r.returncode == 2 and "particionado" in r.stderr,
+               r.stderr[-300:])
+        raiz_em("particionado")
+        parte("cl--b", "aprovado", "src/B.cs")
+        r = escrever(principal, principal / "src/A.cs")
+        checar("duas partes `aprovado` no mesmo checkout travam as duas", r.returncode == 2 and "uma parte por vez" in r.stderr,
+               r.stderr[-300:])
+        parte("cl--b", "na-fila", "src/B.cs")
+        for nome, motivo in (("worktrees.json", "worktree.py"), ("trabalhos/cl--a.entrega.json", "--fechamento")):
+            r = escrever(principal, h / nome)
+            checar(f".harness/{nome} só muda pelo script", r.returncode == 2 and motivo in r.stderr, r.stderr[-300:])
+        (t / "solto.md").write_text("veredito: aprovado\n## Arquivos autorizados\n- `src/Solto.cs`\n", encoding="utf-8")
+        checar("trabalho fora da árvore segue autorizando no principal",
+               escrever(principal, principal / "src/Solto.cs").returncode == 0)
+
+        worktree = Path(tmp) / "repo.worktrees" / "cl--a"
+        subprocess.run(["git", "worktree", "add", "--detach", "-q", str(worktree), "HEAD"], cwd=principal, capture_output=True)
+        criar_juncao(worktree / ".harness", h)
+        r = escrever(worktree, worktree / "src/A.cs")
+        checar("parte sem registro de worktree não escreve no worktree", r.returncode == 2 and "ligada ao checkout" in r.stderr,
+               r.stderr[-300:])
+        (h / "worktrees.json").write_text(json.dumps({"cl--a": {"caminho": str(worktree.resolve()), "base": "HEAD"}}),
+                                          encoding="utf-8")
+        r = escrever(worktree, worktree / "src/A.cs")
+        checar("parte registrada escreve no worktree dela", r.returncode == 0, r.stderr[-300:])
+        r = escrever(principal, principal / "src/A.cs")
+        checar("e deixa de escrever no principal", r.returncode == 2 and "ligada ao checkout" in r.stderr, r.stderr[-300:])
+        r = escrever(worktree, worktree / "src/Solto.cs")
+        checar("no worktree, trabalho fora da árvore não autoriza", r.returncode == 2 and "worktree de parte" in r.stderr,
+               r.stderr[-300:])
+        r = escrever(worktree, worktree / ".harness/trabalhos/notas.md")
+        checar("trabalho escrito pelo worktree vai ao .harness do principal, sem virar 'outro repositório'",
+               r.returncode == 0, r.stderr[-300:])
+        r = escrever(worktree, principal / "src/A.cs")
+        checar("do worktree, o checkout principal é outro repositório", r.returncode == 2 and "OUTRO repositorio" in r.stderr,
+               r.stderr[-300:])
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import estado_sessao
+        checar("fotografia da sessão: uma por checkout",
+               estado_sessao.arquivo_baseline(principal).name == ".sessao-baseline.json"
+               and estado_sessao.arquivo_baseline(worktree).name.startswith(".sessao-baseline-"))
+        os.rmdir(worktree / ".harness")
+        subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=principal, capture_output=True)
+
+        (h / "arvore_trabalhos.py").unlink()
+        sys.modules.pop("arvore_trabalhos", None)
+        (h / "worktrees.json").unlink()
+        r = escrever(principal, principal / "src/A.cs")
+        checar("sem o módulo da árvore no núcleo, parte não autoriza (falha fechada)", r.returncode == 2, r.stderr[-300:])
+    return falhas
+
+
 def main() -> int:
     falhas = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -412,6 +532,7 @@ def main() -> int:
         falhas += testar_sessao(raiz)
 
     falhas += testar_extras()
+    falhas += testar_arvore()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

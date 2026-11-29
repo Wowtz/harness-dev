@@ -20,7 +20,7 @@ O `.mcp.json` aponta para o caminho relativo `.harness/mcp_harness.py`, resolvid
 Como acha o repositório, em ordem: parâmetro `raiz` → raiz fixada por `harness_usar` → HARNESS_ROOT (env) →
 pasta atual subindo até achar `.harness/catalogo.json` → único repo registrado em <HARNESS_HOME>/harness/repos.txt.
 """
-import json, os, re, subprocess, sys
+import hashlib, importlib.util, json, os, re, subprocess, sys, unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import Optional
@@ -259,6 +259,26 @@ def git(raiz: Path, *args) -> str:
     try: return subprocess.run(["git", *args], cwd=raiz, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout.strip()
     except Exception: return ""
 
+def _modulo_arvore(h: Path):
+    """O `arvore_trabalhos.py` do núcleo instalado no repositório (o servidor do power roda fora dele), ou None."""
+    caminho = h / "arvore_trabalhos.py"
+    if not caminho.is_file(): return None
+    nome = "arvore_trabalhos_mcp_" + hashlib.sha1(str(caminho.resolve()).encode()).hexdigest()[:10]
+    if nome not in sys.modules:
+        spec = importlib.util.spec_from_file_location(nome, caminho)
+        modulo = importlib.util.module_from_spec(spec)
+        sys.modules[nome] = modulo
+        spec.loader.exec_module(modulo)
+    return sys.modules[nome]
+
+def _recusa_worktree(r: Path, o_que: str) -> Optional[str]:
+    """No worktree de uma parte do /reuso-granular, `.harness` é o do checkout principal: gravar mapa ou curadoria
+    dali misturaria o código da parte com o do repositório."""
+    arvore = _modulo_arvore(r / ".harness")
+    if arvore is None or not arvore.em_worktree(r): return None
+    return (f"recusado: {o_que} grava no .harness do repositório e só roda no checkout principal "
+            f"({arvore.checkout_principal(r)}); {r} é worktree de parte. Registre a lacuna no trabalho da parte e trate-a no principal.")
+
 # ---------------------------------------------------------------- ferramentas
 import functools
 def guard(fn):
@@ -407,6 +427,10 @@ def _preflight(raiz: Optional[str] = None) -> str:
     if (h / "eventos-orfaos.md").exists(): prob.append("eventos-orfaos.md presente (hook recusou pipeline por envelope pendente)")
     for f in ("arquitetura.md", "saude.json", "transversais.md", "pendentes.md", "topologia-repos.md", "fluxos-e2e.md", "anotacoes.md", "regras.md"):
         info.append(f"{f}: {'ok' if (h / f).exists() else 'ausente'}")
+    arvore = _modulo_arvore(h)
+    if arvore is not None and arvore.em_worktree(r):
+        info.append(f"checkout: worktree da parte {arvore.slug_do_worktree(h, r) or '(nenhuma registrada)'} — o mapa é o do "
+                    f"checkout principal {arvore.checkout_principal(r)}; pipeline, /mapear e curadoria rodam só lá")
     estado = "obsoleto" if prob else "ok"
     return f"{estado}\n" + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
 
@@ -736,6 +760,8 @@ def harness_gravar_eventos(envelope: str, agente: str, modelo: str,
     chamada). Mande em lotes de até ~25 eventos. Escreve só em .harness/eventos-*.jsonl; símbolo que já está no
     envelope é recusado — linha gravada errada se corrige com Edit no próprio envelope."""
     base = raiz_de(raiz)
+    recusa = _recusa_worktree(base, "harness_gravar_eventos")
+    if recusa: return recusa
     pasta = (base / ".harness").resolve()
     caminho = Path(envelope).expanduser()
     caminho = (caminho if caminho.is_absolute() else base / caminho).resolve()
@@ -820,6 +846,8 @@ def harness_curar_aresta(de: str, para: str, tipo: str, evidencia: str, autor: s
     `autor`: 'agente:<quem>' (lacuna mecânica, evidência inequívoca) ou 'humano:<nome>' (resposta a uma pergunta).
     Dúvida de intenção (dois destinos possíveis, reflexão sem prova) NÃO se cura aqui: pergunte ao humano antes.
     Vale na hora para harness_fluxo/harness_impacto; se o código de uma ponta mudar, a ligação volta como suspeita."""
+    recusa = _recusa_worktree(raiz_de(raiz), "harness_curar_aresta")
+    if recusa: return recusa
     cf, pasta = _curadoria(raiz)
     try:
         item = cf.curar(pasta, de, para, tipo, evidencia, autor)
@@ -848,6 +876,8 @@ def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, r
     """Grava um padrão de fluxo ('classes que herdam de <base> tratam o argumento genérico N') — muda TODOS os fluxos.
     Só chame depois de o humano responder SIM explicitamente; `aprovado_por` é o nome dele, nunca um agente.
     Vale a partir da próxima extração (`python .harness/extrair.py`)."""
+    recusa = _recusa_worktree(raiz_de(raiz), "harness_aprovar_padrao")
+    if recusa: return recusa
     cf, pasta = _curadoria(raiz)
     try:
         p = cf.aprovar_padrao(pasta, base, int(trata_argumento), aprovado_por)
@@ -1278,16 +1308,71 @@ def harness_regras(termo: str, raiz: Optional[str] = None) -> str:
 
 @ferramenta()
 @guard
-def harness_trabalhos(slug: str = "", raiz: Optional[str] = None) -> str:
-    """Tarefas do harness (trabalhos/*.md): lista com veredito, ou o conteúdo de uma (bastão entre sessões). Passe o slug para ler."""
-    r = raiz_de(raiz); d = r / ".harness" / "trabalhos"
+def harness_trabalhos(slug: str = "", raiz: Optional[str] = None, secao: str = "") -> str:
+    """Tarefas do harness (trabalhos/*.md). Sem slug: a lista com veredito, e a árvore do /reuso-granular (raiz, partes,
+    onda, ordem, worktree). Com slug: o conteúdo (bastão entre sessões), cortado em 7.000 caracteres — o corte lista os
+    títulos. Com slug e `secao` (parte do título, sem acento ou caixa): só aquela seção, com as subseções."""
+    r = raiz_de(raiz); h = r / ".harness"; d = h / "trabalhos"
     if slug:
-        p = d / (slug if slug.endswith(".md") else slug + ".md"); return cortar(txt(p) or f"{p.name} não existe")
+        p = d / (slug if slug.endswith(".md") else slug + ".md"); t = txt(p)
+        if not t: return f"{p.name} não existe"
+        if secao:
+            return cortar(_secao_md(t, secao) or f"seção '{secao}' não existe em {p.name}. Títulos: " + "; ".join(_titulos_md(t)))
+        if len(t) > MAX:
+            return cortar(t) + "\nTítulos (leia o resto com secao=<título>): " + "; ".join(_titulos_md(t))
+        return t
+    arvore = _modulo_arvore(h)
+    if arvore is not None:
+        return _lista_em_arvore(h, arvore)
     out = []
     for p in sorted(d.glob("*.md")):
         if p.name == "README.md": continue
         t = txt(p); v = re.search(r"^veredito:\s*(.*)$", t, re.M)
         out.append(f"- {p.stem} · veredito: {v.group(1).strip() if v else '?'}")
+    return "\n".join(out) or "nenhum trabalho"
+
+def _normal(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).lower().strip(" #*")
+
+def _titulos_md(texto: str) -> list:
+    return [l.strip() for l in texto.splitlines() if re.match(r"^#{1,6}\s+\S", l)]
+
+def _secao_md(texto: str, nome: str) -> Optional[str]:
+    """De um título que contém `nome` até o próximo título de nível igual ou maior."""
+    alvo, linhas = _normal(nome), texto.splitlines()
+    for i, linha in enumerate(linhas):
+        m = re.match(r"^(#{1,6})\s+(.*)$", linha)
+        if not m or alvo not in _normal(m.group(2)): continue
+        fim = next((j for j in range(i + 1, len(linhas))
+                    if (n := re.match(r"^(#{1,6})\s", linhas[j])) and len(n.group(1)) <= len(m.group(1))), len(linhas))
+        return "\n".join(linhas[i:fim])
+    return None
+
+def _lista_em_arvore(h: Path, arvore) -> str:
+    todos, registros = arvore.trabalhos(h), arvore.worktrees(h)
+    def linha(t) -> str:
+        campos = [f"{t.slug} · veredito: {t.veredito or '?'}"]
+        if t.papel == "parte":
+            campos += [f"onda {t.onda}" if t.onda else "", f"ordem {t.ordem}" if t.ordem else ""]
+            if (registros.get(t.slug) or {}).get("caminho"): campos.append(f"worktree {registros[t.slug]['caminho']}")
+        return " · ".join(c for c in campos if c)
+    out, vistos = [], set()
+    for t in todos.values():
+        if t.papel != "raiz": continue
+        vistos.add(t.slug)
+        out.append(f"- {linha(t)} · raiz de {len(t.filhos)} parte(s)")
+        for s in t.filhos:
+            if s in todos:
+                vistos.add(s); out.append(f"  - {linha(todos[s])}")
+            else:
+                out.append(f"  - {s} · fora deste repositório (trabalho na sessão do repositório dela)")
+    for t in todos.values():
+        if t.slug in vistos: continue
+        sufixo = ""
+        if t.papel == "parte":
+            sufixo = (f" · parte de {t.pai}, fora de `filhos:` do raiz" if t.pai in todos
+                      else f" · parte de {t.pai or '?'} (raiz fora deste repositório)")
+        out.append(f"- {linha(t)}{sufixo}")
     return "\n".join(out) or "nenhum trabalho"
 
 @ferramenta()

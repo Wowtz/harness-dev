@@ -188,6 +188,7 @@ if [ -d "$H" ]; then
     "mapa-semantico.jsonl"
     "mapa-semantico.arquivado.jsonl"
     "erros-extrator.md"
+    "worktrees.json"
   )
   for relative in "${preserved_files[@]}"; do copy_preserved_file "$relative"; done
   if [ -d "$H/trabalhos" ]; then
@@ -1103,6 +1104,8 @@ hook_body='#!/bin/sh
 # kiro-harness-managed: reextrai, replaneja e republica arquitetura
 repo="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$repo" 2>/dev/null || exit 0
+# worktree de parte do /reuso-granular (.git é arquivo): o pipeline roda só no checkout principal
+[ -d .git ] || exit 0
 if [ -f .harness/extrair.py ]; then
   log=".harness/.pipeline-hook-$$.log"
   falha=".harness/falha-pipeline.md"

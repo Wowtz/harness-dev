@@ -150,6 +150,9 @@ permissions:
         - "**/.harness/topologia-repos.md"
         - "**/.harness/estado-docs.json"
         - "**/.harness/decisoes-arquitetura.json"
+        # /reuso-granular: só worktree.py e o --fechamento do validar_entrega.py gravam
+        - "**/.harness/worktrees.json"
+        - "**/.harness/trabalhos/*.entrega.json"
       effect: deny
     # ---- CÓDIGO DO REPOSITÓRIO: liberado. Perguntar a cada arquivo não protegia nada numa reforma de
     # centenas de arquivos: o humano clicava "allow" sem ler. O plano aprovado é a autorização; o freio

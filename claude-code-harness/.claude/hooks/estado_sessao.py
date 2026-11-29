@@ -11,6 +11,7 @@ Nunca bloqueia: erro aqui vira aviso, não parede — quem barra escrita é o po
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -18,6 +19,21 @@ import sys
 from pathlib import Path
 
 BASELINE = ".harness/.sessao-baseline.json"
+
+
+def arquivo_baseline(raiz: Path) -> Path:
+    """A fotografia é do checkout, não do `.harness/`.
+
+    No worktree de uma parte (/reuso-granular), `.harness` é uma junção para o do checkout principal: com o mesmo
+    nome, a sessão do worktree e a do principal gravariam uma fotografia por cima da outra."""
+    h = raiz / ".harness"
+    try:
+        principal, aqui = h.resolve().parent, raiz.resolve()
+    except OSError:
+        return h / ".sessao-baseline.json"
+    if principal == aqui:
+        return h / ".sessao-baseline.json"
+    return h / f".sessao-baseline-{hashlib.sha1(str(aqui).lower().encode()).hexdigest()[:12]}.json"
 
 # O preflight tem acento e `·`; no Windows o locale e cp1252 e o texto sairia
 # em bytes que nao sao UTF-8 valido.
@@ -32,7 +48,7 @@ class GitIndisponivel(Exception):
     pass
 
 
-def fotografia_vale(h: Path, origem: str, sessao: str | None) -> bool:
+def fotografia_vale(baseline: Path, origem: str, sessao: str | None) -> bool:
     """Compactação e retomada continuam a MESMA sessão: a fotografia dela continua valendo.
 
     O SessionStart roda também depois de compactar (`source: "compact"`) e ao retomar
@@ -43,7 +59,7 @@ def fotografia_vale(h: Path, origem: str, sessao: str | None) -> bool:
     if origem not in ("compact", "resume") or not sessao:
         return False
     try:
-        return json.loads((h / ".sessao-baseline.json").read_text(encoding="utf-8")).get("sessao") == sessao
+        return json.loads(baseline.read_text(encoding="utf-8")).get("sessao") == sessao
     except (OSError, ValueError):
         return False
 
@@ -154,6 +170,18 @@ def main() -> int:
         linhas.append(f"- ENVELOPE PENDENTE: {', '.join(pendentes[:6])} — aplique pelo planner antes de abrir nova onda")
 
     aprovados, abertos = trabalhos(raiz)
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from portao_escrita import carregar_arvore, trabalhos_aprovados
+        liberados = {p.stem for p in trabalhos_aprovados(raiz)}
+        aprovados = [a for a in aprovados if a in liberados]
+        arvore = carregar_arvore(raiz)
+        if arvore is not None and arvore.em_worktree(raiz):
+            parte = arvore.slug_do_worktree(h, raiz) or "nenhuma parte registrada"
+            linhas.append(f"- checkout: worktree da parte {parte}; o mapa e o pipeline são do checkout principal "
+                          f"{arvore.checkout_principal(raiz)}, e só esta parte escreve aqui")
+    except Exception as erro:
+        linhas.append(f"- árvore do /reuso-granular não lida ({erro.__class__.__name__}): confie no portão, não nesta lista")
     if aprovados:
         linhas.append(f"- trabalho aprovado (autoriza escrita): {', '.join(aprovados)}")
     if abertos:
@@ -166,8 +194,9 @@ def main() -> int:
         linhas.append("- par topológico velho: não afirme relação entre repositórios até refederar")
 
     try:
-        if not fotografia_vale(h, origem, sessao):
-            (h / ".sessao-baseline.json").write_text(
+        baseline = arquivo_baseline(raiz)
+        if not fotografia_vale(baseline, origem, sessao):
+            baseline.write_text(
                 json.dumps({"sessao": sessao, "sujos": sujos(raiz)}, ensure_ascii=False), encoding="utf-8"
             )
     except (GitIndisponivel, Exception):

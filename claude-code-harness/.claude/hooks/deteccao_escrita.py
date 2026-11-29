@@ -27,8 +27,8 @@ for _fluxo in (sys.stdout, sys.stderr):
 # lista fechada" (o portão autoriza por ela). Leituras diferentes nas duas metades faziam arquivo
 # liberado na entrada virar alarme na saída, e o contrário.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from estado_sessao import GitIndisponivel, sujos as _sujos  # noqa: E402
-from portao_escrita import secao_arquivos  # noqa: E402
+from estado_sessao import GitIndisponivel, arquivo_baseline, sujos as _sujos  # noqa: E402
+from portao_escrita import carregar_arvore, secao_arquivos  # noqa: E402
 
 
 def sujos(raiz: Path) -> set[str]:
@@ -43,15 +43,20 @@ def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
 
     Só o que está sujo é comparado, então o concluído cujo commit ainda não saiu continua autorizando
     os arquivos dele (concluir antes do commit não pode virar alarme), e o que já foi commitado nem
-    chega aqui. O portão de escrita continua lendo só os aprovados: concluído não autoriza escrita nova."""
+    chega aqui. O portão de escrita continua lendo só os aprovados: concluído não autoriza escrita nova.
+    No worktree de uma parte do /reuso-granular, só a parte ligada a ele conta."""
     pasta = raiz / ".harness" / "trabalhos"
     arquivos: set[str] = set()
     slugs: list[str] = []
     if not pasta.is_dir():
         return arquivos, slugs
+    arvore = carregar_arvore(raiz)
+    so_desta_parte = arvore.slug_do_worktree(raiz / ".harness", raiz) if arvore and arvore.em_worktree(raiz) else None
     for arquivo in pasta.glob("*.md"):
         texto = arquivo.read_text(encoding="utf-8", errors="replace")
         if not RE_VEREDITO_VIVO.search(texto):
+            continue
+        if arvore is not None and arvore.em_worktree(raiz) and arquivo.stem != so_desta_parte:
             continue
         slugs.append(arquivo.stem)
         escopo = (secao_arquivos(texto) or "").strip() or texto
@@ -69,7 +74,7 @@ def main() -> int:
     if not (h / "catalogo.json").exists():
         return 0
 
-    baseline_arquivo = h / ".sessao-baseline.json"
+    baseline_arquivo = arquivo_baseline(raiz)
     if not baseline_arquivo.exists():
         return 0  # sem fotografia inicial não há o que comparar; não invente alarme
     try:
@@ -90,7 +95,7 @@ def main() -> int:
         )
         return 2
 
-    novos = {c for c in agora - base if not c.startswith(".harness/")}
+    novos = {c for c in agora - base if c != ".harness" and not c.startswith(".harness/")}
     if not novos:
         return 0
 

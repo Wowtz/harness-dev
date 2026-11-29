@@ -241,6 +241,34 @@ def main() -> int:
         sem_receita = m.harness_receita("worker", raiz=str(local))
         checar("papel sem receita aponta o exemplo, com o sim do humano", "harness_exemplo" in sem_receita and "humano" in sem_receita)
 
+        print("\n=== harness_trabalhos: árvore do /reuso-granular e leitura por seção")
+        trabalhos = local / ".harness" / "trabalhos"
+        trabalhos.mkdir(parents=True, exist_ok=True)
+        (trabalhos / "cl.md").write_text("---\nveredito: particionado\npapel: raiz\nfilhos: [cl--back, cl--front]\n---\n"
+                                         "# cl\n## Partição\n- `src/A.cs` → cl--back\n## Integração\n- onda 0\n",
+                                         encoding="utf-8")
+        (trabalhos / "cl--back.md").write_text("---\nveredito: na-fila\npapel: parte\npai: cl\nonda: 0\nordem: 1\n---\n"
+                                               "# cl--back\n## Arquivos autorizados\n- `src/A.cs`\n", encoding="utf-8")
+        (trabalhos / "solto.md").write_text("veredito: aprovado\n# solto\n", encoding="utf-8")
+        legado = m.harness_trabalhos(raiz=str(local))
+        checar("sem o módulo da árvore no núcleo instalado, a lista fica como era",
+               "- cl · veredito: particionado" in legado and "  - " not in legado)
+        shutil.copy2(AQUI.parent / "harness-core" / "arvore_trabalhos.py", local / ".harness")
+        lista = m.harness_trabalhos(raiz=str(local))
+        checar("raiz com as partes aninhadas, onda e ordem",
+               "- cl · veredito: particionado · raiz de 2 parte(s)" in lista
+               and "  - cl--back · veredito: na-fila · onda 0 · ordem 1" in lista)
+        checar("parte de outro repositório aparece como tal", "  - cl--front · fora deste repositório" in lista)
+        checar("trabalho fora da árvore segue na lista", "- solto · veredito: aprovado" in lista)
+        secao = m.harness_trabalhos("cl", raiz=str(local), secao="particao")
+        checar("secao devolve só a seção, sem acento nem caixa", secao.startswith("## Partição") and "Integração" not in secao)
+        checar("seção inexistente lista os títulos", "## Integração" in m.harness_trabalhos("cl", raiz=str(local), secao="xyz"))
+        (trabalhos / "longo.md").write_text("# longo\n## Um\n" + "x" * 8000 + "\n## Dois\nfim\n", encoding="utf-8")
+        longo = m.harness_trabalhos("longo", raiz=str(local))
+        checar("trabalho cortado lista os títulos para ler o resto por seção", "cortado" in longo and "## Dois" in longo.split("Títulos")[-1])
+        checar("no checkout principal, as ferramentas que gravam não recusam por worktree",
+               m._recusa_worktree(local, "x") is None)
+
         print("\n=== anotações e teto do lote, pelo SDK real (o que o cliente recebe no tools/list)")
         real = anotacoes_reais()
         if real is None:

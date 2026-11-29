@@ -23,6 +23,13 @@ python claude-code-harness/.claude/hooks/testar_portao.py
 python harness-kiro/testar_portao.py            # precisa de PyYAML
 ```
 
+Alterou o harness direto num repositório onde ele está instalado? Traga de volta antes de editar aqui, ou a próxima instalação apaga o que foi feito lá:
+
+```
+python ferramentas/trazer_instalado.py --repo C:\Repo\<repo>            # mostra
+python ferramentas/trazer_instalado.py --repo C:\Repo\<repo> --aplicar  # copia
+```
+
 ## Levar para outra máquina sem git
 
 ```

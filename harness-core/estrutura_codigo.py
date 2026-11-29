@@ -851,9 +851,8 @@ def main() -> int:
     ap.add_argument("--inventario", action="store_true",
                     help="com --regras: por regra, os arquivos de produção que a violam hoje (não reprova nada)")
     args = ap.parse_args()
+    raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import arvore_trabalhos
-    raiz = Path(args.raiz).resolve() if args.raiz else arvore_trabalhos.raiz_do_script(__file__)
     if args.regras != args.inventario or (not args.arquivos and not args.regras):
         ap.error("use <arquivos> (diagnóstico de reforma) ou --regras --inventario")
     try:

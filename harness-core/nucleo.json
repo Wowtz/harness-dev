@@ -16,7 +16,6 @@
     "regras_codigo.py",
     "remover_criado.py",
     "arvore_trabalhos.py",
-    "worktree.py",
     "referencia-harness.md",
     "exemplos-padrao.md",
     "coletar_cloudwatch.py",
@@ -26,7 +25,8 @@
     "dominio-mapeamento.json",
     "taxonomia-mapeamento.md",
     "checklist-sessao.md",
-    "telemetria.md"
+    "telemetria.md",
+    "telemetria.py"
   ],
   "semente_humana": [
     "anotacoes.md",

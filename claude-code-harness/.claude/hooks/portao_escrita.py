@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -94,11 +95,11 @@ DO_INSTALADOR = {
 # ligação sem hash, que nunca viraria suspeita quando o código mudasse.
 SO_POR_SCRIPT = {"arestas-curadas.jsonl", "padroes-fluxo.json"}
 
-# Árvore do /reuso-granular: o registro diz em que worktree cada parte escreve, e a entrega
-# é o hash do que a parte entregou no --fechamento. Escritos à mão, liberariam escrita
-# de outra parte ou esconderiam arquivo de irmã alterado depois da entrega.
+# Árvore do /reuso-granular: o registro diz qual sessão é qual parte, e a entrega é o hash do
+# que a parte entregou no --fechamento. Escritos à mão, liberariam escrita de outra parte ou
+# esconderiam arquivo de parte alterado depois da entrega.
 POR_SCRIPT_DA_ARVORE = (
-    (re.compile(r"^worktrees\.json$"), "`python .harness/worktree.py criar|remover|integrar`"),
+    (re.compile(r"^sessoes-arvore\.json(\.tmp)?$"), "o hook de vínculo, ao digitar `/reuso-granular --parte <slug>`"),
     (re.compile(r"^trabalhos/[^/]+\.entrega\.json$"), "`python .harness/validar_entrega.py --fechamento` verde"),
 )
 RE_VEREDITO_APROVADO = re.compile(r"^\s*veredito:\s*aprovado\s*$", flags=re.MULTILINE)
@@ -134,49 +135,149 @@ COMANDOS_DE_ESCRITA = re.compile(
       set-content | add-content | clear-content | out-file | tee-object |
       new-item | copy-item | move-item | rename-item |
       cp | mv | tee | truncate | dd | install |
-      sed\s+-i | perl\s+-[a-z]*i |
-      python3?\s+-c | py\s+-c | node\s+-e | perl\s+-e | ruby\s+-e |
-      bash\s+-c | sh\s+-c | zsh\s+-c | cmd\s+/[ck] |
-      powershell\s+-(c|command) | pwsh\s+-(c|command) |
+      sed\s+-i | perl\s+-[a-z]*i | cmd\s+/[ck] |
       invoke-expression | iex
     )\b
     """
 )
+# O que vem antes do comando e não muda o que ele é: `VAR=x cp`, `env cp`, `nohup cp`. Lido só no início, deixava
+# `FOO=1 cp a b` passar.
+PREFIXO_DE_COMANDO = re.compile(r"^(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|time|exec|nice|sudo)\s+)+")
+# Quem executa outro comando: `xargs cp`, `find -exec mv`.
+EXECUTA_OUTRO = re.compile(r"(?:^|\s)(?:xargs(?:\s+-\S+)*|-exec(?:dir)?)\s+(?P<resto>.+)$")
+# Código inline (`python -c`, `node -e`, `bash -c`): julgado pelo conteúdo, como o script por heredoc.
+FLAG_DE_CODIGO = {"-c", "-e", "-command", "--command", "--eval", "-ce"}
 REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}(?!&)")
 DOTNET_IO = re.compile(r"(?i)\[(system\.)?io\.file\]::")
 SEPARADORES = re.compile(r";|&&|\|\||\|")
 
 
-LITERAL = re.compile(r"'[^']*'|\"[^\"]*\"")
 HEREDOC = re.compile(r"<<-?\s*(?P<q>['\"]?)(?P<tag>[A-Za-z_]\w*)(?P=q)")
 # Saída descartada não grava arquivo: `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>NUL`.
 SAIDA_DESCARTADA = re.compile(r"(?i)\d*&?>>?\s*(?:/dev/null|nul)\b")
 ALVO_DE_REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}\s*([^\s;&|<>]+)")
 INTERPRETADORES_DE_SCRIPT = {"python", "python3", "py", "node", "ruby", "perl"}
 INTERPRETADORES_DE_SHELL = {"bash", "sh", "zsh"}
-# Script lido do stdin (`python - <<EOF`) e comando de escrita de arquivo dentro dele: o corpo é código, não dado.
+# Script (heredoc ou `-c`) que grava, apaga ou executa outro programa: o corpo é código, e o portão não julga o alvo
+# de dentro dele. Executar outro programa (subprocess, os.system, child_process) ou código montado em tempo de
+# execução (exec, eval) esconderia a escrita do mesmo jeito.
 ESCRITA_EM_SCRIPT = re.compile(
     r"open\([^)]*['\"][wax+]b?['\"]|\.write_text\(|\.write_bytes\(|\.write\(|writeFile|appendFile|createWriteStream|"
     r"shutil\.(?:copy|copy2|copyfile|move|rmtree|copytree)|os\.(?:remove|rename|replace|unlink|rmdir|makedirs|mkdir|"
-    r"truncate)|\.unlink\(|\.mkdir\(|\.rename\(|\.touch\(|File\.(?:Write|Append|Delete|Copy|Move)|"
-    r"Set-Content|Add-Content|Out-File|Remove-Item|\bFileUtils\b|File\.(?:open|write|delete)")
+    r"truncate|open|system|popen|exec\w*|spawn\w*)\b|\.unlink\(|\.mkdir\(|\.rename\(|\.touch\(|"
+    r"File\.(?:Write|Append|Delete|Copy|Move)|"
+    r"Set-Content|Add-Content|Out-File|Remove-Item|\bFileUtils\b|File\.(?:open|write|delete)|"
+    r"\bsubprocess\b|\bPopen\b|\bpty\.|child_process|execSync|spawnSync|\bexec\(|\beval\(|"
+    r"__import__|importlib|\bsystem\(|\bStart-Process\b|Invoke-Expression")
 
 
 class Bloqueio(Exception):
     pass
 
 
-def sem_literais(comando: str) -> str:
-    """Esvazia strings entre aspas antes de procurar canal de escrita.
+def sem_literais(comando: str, barra_escapa: bool = True) -> str:
+    """Esvazia o texto entre aspas antes de procurar canal de escrita, e mantém o que é código.
 
-    `>` dentro de argumento citado nao redireciona nada, mas casava o padrao e
-    bloqueava trabalho legitimo: gravar decisao de arquitetura com
-    `--responder fluxo "Controller > Handler > Repo"` era recusado como
-    "escrita pelo shell", e em dominio de arquitetura a seta e a forma natural
-    de descrever fluxo. Esvaziar (em vez de remover) preserva as posicoes, entao
-    `echo "x" > f` continua com o `>` visivel e segue bloqueado.
-    """
-    return LITERAL.sub(lambda m: m.group(0)[0] * 2, comando)
+    `>` dentro de argumento citado nao redireciona nada, mas casava o padrao e bloqueava trabalho legitimo
+    (`--responder fluxo "Controller > Handler > Repo"`). Aspas aninhadas exigem ler como o shell lê: em
+    `"$(grep -E '<[^>]*>' f)"` o `$( )` dentro das aspas duplas é código, e as aspas simples dentro dele são
+    texto de novo. Uma expressão regular de aspas cortava no lugar errado e deixava o `>` da expressão como
+    redirecionamento. O conteúdo de `$( )` e de crases continua visível, então `"$(echo x > f)"` segue bloqueado.
+    `barra_escapa`: no bash `\"` não fecha a aspa; no PowerShell a barra é só caractere (caminho do Windows)."""
+    saida: list[str] = []
+    pilha, parenteses = ["codigo"], [0]
+    i, n = 0, len(comando)
+    while i < n:
+        c, topo = comando[i], pilha[-1]
+        if topo == "simples":
+            if c == "'":
+                pilha.pop()
+                saida.append(c)
+            i += 1
+            continue
+        if topo == "dupla":
+            if c == "\\" and barra_escapa and i + 1 < n:
+                i += 2
+                continue
+            if c == '"':
+                pilha.pop()
+                saida.append(c)
+            elif comando.startswith("$(", i):
+                pilha.append("sub")
+                parenteses.append(0)
+                saida.append("$(")
+                i += 2
+                continue
+            elif c == "`" and barra_escapa:
+                pilha.append("crase")
+                parenteses.append(0)
+                saida.append(c)
+            i += 1
+            continue
+        if c == "\\" and barra_escapa and i + 1 < n:
+            saida.append(comando[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            pilha.append("simples" if c == "'" else "dupla")
+        elif comando.startswith("$(", i):
+            pilha.append("sub")
+            parenteses.append(0)
+            saida.append("$(")
+            i += 2
+            continue
+        elif c == "(":
+            parenteses[-1] += 1
+        elif c == ")":
+            if parenteses[-1]:
+                parenteses[-1] -= 1
+            elif topo == "sub":
+                pilha.pop()
+                parenteses.pop()
+        elif c == "`" and barra_escapa:
+            if topo == "crase":
+                pilha.pop()
+                parenteses.pop()
+            else:
+                pilha.append("crase")
+                parenteses.append(0)
+        saida.append(c)
+        i += 1
+    return "".join(saida)
+
+
+def codigo_inline(comando: str) -> list[tuple[str, str]] | None:
+    """[(interpretador, código)] de `python -c '...'`, `node -e`, `bash -c` e afins, em qualquer ponto do comando
+    (inclusive depois de `VAR=x`). None quando o comando não se deixa ler e tem cara de código inline."""
+    try:
+        lexer = shlex.shlex(comando, posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        palavras = list(lexer)
+    except ValueError:
+        return None if re.search(r"(?i)\s-(c|e|command)\b", comando) else []
+    achados = []
+    for indice, palavra in enumerate(palavras[:-1]):
+        nome = re.sub(r"\.exe$", "", Path(palavra).name.lower())
+        if nome not in INTERPRETADORES_DE_SCRIPT | INTERPRETADORES_DE_SHELL | {"pwsh", "powershell"}:
+            continue
+        for seguinte in range(indice + 1, len(palavras) - 1):
+            flag = palavras[seguinte].lower()
+            if flag in FLAG_DE_CODIGO:
+                achados.append((nome, palavras[seguinte + 1]))
+                break
+            if not flag.startswith("-"):
+                break
+    return achados
+
+
+def comandos_do_segmento(segmento: str) -> list[str]:
+    """O comando do segmento sem prefixo (`VAR=x`, `env`, `nohup`) e o que `xargs`/`find -exec` executam."""
+    limpo = PREFIXO_DE_COMANDO.sub("", segmento.strip())
+    candidatos = [limpo]
+    outro = EXECUTA_OUTRO.search(limpo)
+    if outro:
+        candidatos.append(PREFIXO_DE_COMANDO.sub("", outro.group("resto")))
+    return candidatos
 
 
 def segmentos(comando: str) -> list[str]:
@@ -294,12 +395,12 @@ def carregar_arvore(raiz: Path):
     return _ARVORES[chave]
 
 
-def trabalhos_aprovados(raiz: Path) -> list[Path]:
-    """Trabalhos `aprovado` que autorizam escrita NESTE checkout.
+def trabalhos_aprovados(raiz: Path, sessao: str | None = None) -> list[Path]:
+    """Trabalhos `aprovado` que autorizam escrita para ESTA sessão.
 
-    Árvore do /reuso-granular: o raiz nunca autoriza; a parte autoriza com o raiz `particionado`, só no checkout
-    ligado a ela e sem irmã `aprovado` no mesmo checkout; no worktree de uma parte, só ela. Sem o módulo da árvore no
-    núcleo instalado, trabalho com `papel:` não autoriza nada (falha fechada)."""
+    Árvore do /reuso-granular: o raiz nunca autoriza; a parte autoriza com o raiz `particionado` e não pausado, e só
+    para a sessão ligada a ela (várias partes rodam juntas no mesmo checkout, cada uma nos seus arquivos). Sem o
+    módulo da árvore no núcleo instalado, trabalho com `papel:` não autoriza nada (falha fechada)."""
     pasta = raiz / ".harness" / "trabalhos"
     if not pasta.is_dir():
         return []
@@ -313,14 +414,15 @@ def trabalhos_aprovados(raiz: Path) -> list[Path]:
         if arvore is None:
             if RE_PAPEL_DA_ARVORE.search(texto):
                 continue
-        elif arquivo.stem in todos and arvore.motivo_sem_autoridade(todos[arquivo.stem], raiz / ".harness", raiz, todos):
+        elif arquivo.stem in todos and arvore.motivo_sem_autoridade(
+                todos[arquivo.stem], raiz / ".harness", todos, sessao=sessao, conferir_sessao=True):
             continue
         aprovados.append(arquivo)
     return aprovados
 
 
-def motivo_da_arvore(alvo: Path, raiz: Path) -> str | None:
-    """Por que o trabalho da árvore que lista este arquivo não o libera aqui (estado da parte, raiz, checkout)."""
+def motivo_da_arvore(alvo: Path, raiz: Path, sessao: str | None = None) -> str | None:
+    """Por que o trabalho da árvore que lista este arquivo não o libera para esta sessão (estado, raiz, sessão)."""
     arvore = carregar_arvore(raiz)
     if arvore is None:
         return None
@@ -333,12 +435,11 @@ def motivo_da_arvore(alvo: Path, raiz: Path) -> str | None:
         if not cita(lista_fechada(texto) or texto, caminho, nome):
             continue
         if trabalho.papel == "parte" and trabalho.veredito != "aprovado":
-            motivos.append(f"a parte {trabalho.slug} está em `{trabalho.veredito or '?'}` e só escreve em `aprovado`, "
-                           "na vez dela")
+            motivos.append(f"a parte {trabalho.slug} está em `{trabalho.veredito or '?'}` e só escreve em `aprovado`")
             continue
         if trabalho.papel not in ("raiz", "parte") and not RE_VEREDITO_APROVADO.search(texto):
             continue
-        motivo = arvore.motivo_sem_autoridade(trabalho, pasta, raiz, todos)
+        motivo = arvore.motivo_sem_autoridade(trabalho, pasta, todos, sessao=sessao, conferir_sessao=True)
         if motivo:
             motivos.append(motivo)
     return "; ".join(motivos) or None
@@ -409,9 +510,9 @@ def _caminho_e_nome(alvo: Path, raiz: Path) -> tuple[str, str]:
         return alvo.as_posix(), alvo.name
 
 
-def autorizado_por_trabalho(alvo: Path, raiz: Path) -> Path | None:
+def autorizado_por_trabalho(alvo: Path, raiz: Path, sessao: str | None = None) -> Path | None:
     caminho, nome = _caminho_e_nome(alvo, raiz)
-    for trabalho in trabalhos_aprovados(raiz):
+    for trabalho in trabalhos_aprovados(raiz, sessao):
         texto = trabalho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
         escopo = lista_fechada(texto) or texto
         if cita(escopo, caminho, nome):
@@ -445,17 +546,69 @@ def raizes_adicionais() -> list[Path]:
     return [Path(p).resolve() for p in os.environ.get("HARNESS_RAIZES_ADICIONAIS", "").split(os.pathsep) if p]
 
 
-def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None) -> tuple[str, str]:
+def pastas_de_memoria() -> list[Path]:
+    """Memória do Claude Code (`~/.claude/projects/<projeto>/memory/`): fora do repositório e nunca código dele."""
+    bases = [Path(os.environ["CLAUDE_CONFIG_DIR"])] if os.environ.get("CLAUDE_CONFIG_DIR") else []
+    bases.append(Path.home() / ".claude")
+    return [b.resolve() / "projects" for b in bases]
+
+
+def e_memoria(alvo: Path) -> bool:
+    try:
+        resolvido = alvo.resolve()
+    except OSError:
+        return False
+    for base in pastas_de_memoria():
+        try:
+            partes = resolvido.relative_to(base).parts
+        except ValueError:
+            continue
+        if len(partes) >= 3 and partes[1] == "memory":
+            return True
+    return False
+
+
+def trabalho_da_arvore_em_outro_repositorio(alvo: Path, raiz: Path, outra: Path, sessao: str | None) -> str | None:
+    """Sessão do raiz grava trabalho (`.harness/trabalhos/*.md`) nos repositórios listados em `repositorios:` do raiz.
+
+    É a permissão a mais do /reuso-granular: o raiz cria as partes, leva respostas e sincroniza em todos os
+    repositórios da árvore. Código, gerados e registros por script continuam fechados."""
+    arvore = carregar_arvore(raiz)
+    if arvore is None or not sessao:
+        return None
+    ligado = arvore.vinculo(raiz / ".harness", sessao)
+    if not ligado or ligado.get("papel") != "raiz":
+        return None
+    try:
+        relativo = alvo.resolve().relative_to((outra / ".harness" / "trabalhos").resolve())
+    except (ValueError, OSError):
+        return None
+    if len(relativo.parts) != 1 or relativo.suffix != ".md":
+        return None
+    todos = arvore.trabalhos(raiz / ".harness")
+    raizes = [todos[ligado["slug"]]] if ligado.get("slug") in todos else arvore.raizes_ativas(todos)
+    for trabalho in raizes:
+        if any(Path(r).expanduser().resolve() == outra.resolve() for r in trabalho.repositorios):
+            return trabalho.slug
+    return None
+
+
+def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None,
+                   sessao: str | None = None) -> tuple[str, str]:
     """(decisao, motivo) da escrita liberada: `allow`, ou `ask` para arquivo `[confirmar]`. Recusa levanta Bloqueio."""
     if temporarias and dentro_de(alvo, temporarias):
         return "allow", "portao do harness: pasta temporaria da sessao (fora do repositorio, nao o altera)"
-    # `.harness/` antes de "outro repositorio": no worktree de uma parte, `.harness` e uma juncao para o
-    # do checkout principal, e o alvo resolvido cairia la, como se fosse outro repositorio.
+    if e_memoria(alvo):
+        return "allow", "portao do harness: memoria do Claude Code (fora do repositorio, nao o altera)"
     dentro = relativo_ao_harness(alvo, raiz)
     outra = outro_repositorio(alvo, raiz) if dentro is None else None
     if outra is not None:
         if outra in raizes_adicionais():
-            return julgar_escrita(alvo, outra, temporarias)
+            return julgar_escrita(alvo, outra, temporarias, sessao)
+        do_raiz = trabalho_da_arvore_em_outro_repositorio(alvo, raiz, outra, sessao)
+        if do_raiz:
+            return "allow", (f"portao do harness: trabalho da arvore {do_raiz} em {outra.name}, gravado pela sessao do "
+                             "raiz")
         raise Bloqueio(
             f"{alvo} pertence a OUTRO repositorio com harness ({outra}); o portao desta sessao so libera a raiz dela ({raiz}). "
             f"Abra uma sessao do Claude Code em {outra} e faca la o /reuso ou a escrita (o portao dela le a lista dela), "
@@ -492,7 +645,7 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             "Se for GERADO ou do pipeline, nao escreva: rode o script que o produz. "
             "So acrescente ao portao se for um artefato humano novo, e declare por que."
         )
-    trabalho = autorizado_por_trabalho(alvo, raiz)
+    trabalho = autorizado_por_trabalho(alvo, raiz, sessao)
     if trabalho is None:
         try:
             alvo.resolve().relative_to(raiz.resolve())
@@ -502,7 +655,7 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             # alteraria o repo sem passar por este portao.
             onde = (f"{alvo} (fora do repositorio: o portao nao libera escrita fora dele, "
                     "nem em pasta temporaria)")
-        da_arvore = motivo_da_arvore(alvo, raiz)
+        da_arvore = motivo_da_arvore(alvo, raiz, sessao)
         raise Bloqueio(
             f"escrita em {onde} sem trabalho aprovado que autorize este arquivo. "
             f"Raiz do repositorio: {raiz}. "
@@ -515,9 +668,21 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
     return "allow", f"portao do harness: autorizado por trabalhos/{trabalho.name}"
 
 
-def julgar_shell(comando: str, temporarias: list[Path] | None = None) -> None:
+def julgar_shell(comando: str, temporarias: list[Path] | None = None, barra_escapa: bool = True) -> None:
     sem_corpos, corpos = separar_heredocs(comando)
-    for segmento in segmentos(SAIDA_DESCARTADA.sub(" ", sem_literais(sem_corpos))):
+    inline = codigo_inline(sem_corpos)
+    if inline is None:
+        raise Bloqueio("comando com codigo inline (-c/-e) que o portao nao consegue ler (aspas sem fechar). "
+                       "Use um heredoc ou Write/Edit.")
+    for interprete, codigo in inline:
+        if interprete in INTERPRETADORES_DE_SHELL | {"pwsh", "powershell"}:
+            julgar_shell(codigo, temporarias, interprete in INTERPRETADORES_DE_SHELL)
+        elif achado := ESCRITA_EM_SCRIPT.search(codigo):
+            raise Bloqueio(
+                f"o codigo inline de {interprete} grava, apaga ou executa outro programa (`{achado.group(0)}`): o "
+                "portao nao julga o alvo de dentro dele. Leia e analise a vontade; para escrever, use Write/Edit."
+            )
+    for segmento in segmentos(SAIDA_DESCARTADA.sub(" ", sem_literais(sem_corpos, barra_escapa))):
         alvos = ALVO_DE_REDIRECIONAMENTO.findall(segmento)
         so_temporarios = bool(alvos) and bool(temporarias) and all(
             Path(a).is_absolute() and dentro_de(Path(a), temporarias) for a in alvos)
@@ -527,18 +692,20 @@ def julgar_shell(comando: str, temporarias: list[Path] | None = None) -> None:
                 "Use Write/Edit: so eles passam pelo portao. Redirecionar para /dev/null, para a pasta temporaria da "
                 "sessao (caminho absoluto) ou para heredoc sem alvo de arquivo e liberado."
             )
-        if COMANDOS_DE_ESCRITA.match(segmento):
-            raise Bloqueio(
-                f"comando de escrita pelo shell bloqueado: {segmento.split()[0]}. Use Write/Edit."
-            )
+        for candidato in comandos_do_segmento(segmento):
+            if COMANDOS_DE_ESCRITA.match(candidato):
+                raise Bloqueio(
+                    f"comando de escrita pelo shell bloqueado: {candidato.split()[0]}. Use Write/Edit."
+                )
     for linha, corpo in corpos:
         interprete = interpretador_da_linha(linha)
         if interprete in INTERPRETADORES_DE_SHELL:
             julgar_shell(corpo, temporarias)
         elif interprete in INTERPRETADORES_DE_SCRIPT and (achado := ESCRITA_EM_SCRIPT.search(corpo)):
             raise Bloqueio(
-                f"o script lido do stdin ({interprete}) grava ou apaga arquivo (`{achado.group(0)}`): o portao nao "
-                "julga o alvo. Leia e analise por heredoc a vontade; para escrever, use Write/Edit."
+                f"o script lido do stdin ({interprete}) grava, apaga ou executa outro programa (`{achado.group(0)}`): "
+                "o portao nao julga o alvo de dentro dele. Leia e analise por heredoc a vontade; para escrever, use "
+                "Write/Edit."
             )
 
 
@@ -554,11 +721,12 @@ def main() -> int:
                 raise Bloqueio(f"{ferramenta} sem file_path: portao nao consegue julgar o alvo.")
             alvo = Path(caminho)
             alvo = alvo if alvo.is_absolute() else cwd / alvo
-            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo), pastas_temporarias(entrada))
+            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo), pastas_temporarias(entrada),
+                                             entrada.get("session_id"))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
                                                      "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:
-            julgar_shell(argumentos.get("command", ""), pastas_temporarias(entrada))
+            julgar_shell(argumentos.get("command", ""), pastas_temporarias(entrada), ferramenta != "PowerShell")
         return 0
     except Bloqueio as erro:
         print(f"portao do harness: {erro}", file=sys.stderr)

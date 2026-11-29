@@ -39,6 +39,8 @@ PIPELINE_CODIGO = ["*.py", "adaptadores/*.py", "requirements.txt", "modelos-mape
 PIPELINE_SEMENTE = ["anotacoes.md", "regras.md", "fluxos-e2e.md", "vocabulario.md", "jira.md",
                     "panorama.md", "mapa-semantico.jsonl"]
 PIPELINE_PASTAS = ["trabalhos", "transcricoes"]
+# Código que saiu do núcleo: apagado da instalação para não parecer que ainda vale.
+OBSOLETOS_DO_NUCLEO = ["worktree.py"]
 PUBLICAR_SONDA = False
 EXCLUDES = [".harness/", "CLAUDE.md", ".claude/", ".mcp.json"]
 
@@ -271,6 +273,11 @@ def instalar_pipeline(repo: Path, simular: bool) -> None:
     for nome in PIPELINE_PASTAS:
         if not simular:
             (destino / nome).mkdir(parents=True, exist_ok=True)
+    for nome in OBSOLETOS_DO_NUCLEO:
+        if (destino / nome).is_file():
+            if not simular:
+                (destino / nome).unlink()
+            print(f"  .harness/{nome}: removido (saiu do núcleo)")
     print(f"  .harness/: {novos} novo(s), {atualizados} atualizado(s), {preservados} preservado(s) "
           "(conhecimento humano nunca e sobrescrito)")
 

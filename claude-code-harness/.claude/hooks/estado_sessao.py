@@ -11,8 +11,8 @@ Nunca bloqueia: erro aqui vira aviso, não parede — quem barra escrita é o po
 """
 from __future__ import annotations
 
-import hashlib
 import json
+import time
 import re
 import subprocess
 import sys
@@ -21,19 +21,24 @@ from pathlib import Path
 BASELINE = ".harness/.sessao-baseline.json"
 
 
-def arquivo_baseline(raiz: Path) -> Path:
-    """A fotografia é do checkout, não do `.harness/`.
+DIAS_DA_FOTOGRAFIA = 7
 
-    No worktree de uma parte (/reuso-granular), `.harness` é uma junção para o do checkout principal: com o mesmo
-    nome, a sessão do worktree e a do principal gravariam uma fotografia por cima da outra."""
-    h = raiz / ".harness"
-    try:
-        principal, aqui = h.resolve().parent, raiz.resolve()
-    except OSError:
-        return h / ".sessao-baseline.json"
-    if principal == aqui:
-        return h / ".sessao-baseline.json"
-    return h / f".sessao-baseline-{hashlib.sha1(str(aqui).lower().encode()).hexdigest()[:12]}.json"
+
+def arquivo_baseline(raiz: Path, sessao: str | None = None) -> Path:
+    """A fotografia é da sessão: no /reuso-granular várias sessões rodam no mesmo checkout, e com um arquivo só a
+    que abrisse depois gravaria por cima da fotografia das outras."""
+    chave = re.sub(r"[^\w-]", "", str(sessao or ""))[:36]
+    return raiz / ".harness" / (f".sessao-baseline-{chave}.json" if chave else ".sessao-baseline.json")
+
+
+def podar_fotografias(h: Path) -> None:
+    limite = time.time() - DIAS_DA_FOTOGRAFIA * 86400
+    for velha in h.glob(".sessao-baseline-*.json"):
+        try:
+            if velha.stat().st_mtime < limite:
+                velha.unlink()
+        except OSError:
+            pass
 
 # O preflight tem acento e `·`; no Windows o locale e cp1252 e o texto sairia
 # em bytes que nao sao UTF-8 valido.
@@ -173,13 +178,13 @@ def main() -> int:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from portao_escrita import carregar_arvore, trabalhos_aprovados
-        liberados = {p.stem for p in trabalhos_aprovados(raiz)}
+        liberados = {p.stem for p in trabalhos_aprovados(raiz, sessao)}
         aprovados = [a for a in aprovados if a in liberados]
         arvore = carregar_arvore(raiz)
-        if arvore is not None and arvore.em_worktree(raiz):
-            parte = arvore.slug_do_worktree(h, raiz) or "nenhuma parte registrada"
-            linhas.append(f"- checkout: worktree da parte {parte}; o mapa e o pipeline são do checkout principal "
-                          f"{arvore.checkout_principal(raiz)}, e só esta parte escreve aqui")
+        ligado = arvore.vinculo(h, sessao) if arvore is not None else None
+        if ligado:
+            linhas.append(f"- /reuso-granular: esta sessão é {ligado.get('papel')} {ligado.get('slug') or ''}".rstrip()
+                          + (" — só os arquivos dela são liberados" if ligado.get("papel") == "parte" else ""))
     except Exception as erro:
         linhas.append(f"- árvore do /reuso-granular não lida ({erro.__class__.__name__}): confie no portão, não nesta lista")
     if aprovados:
@@ -194,7 +199,8 @@ def main() -> int:
         linhas.append("- par topológico velho: não afirme relação entre repositórios até refederar")
 
     try:
-        baseline = arquivo_baseline(raiz)
+        podar_fotografias(h)
+        baseline = arquivo_baseline(raiz, sessao)
         if not fotografia_vale(baseline, origem, sessao):
             baseline.write_text(
                 json.dumps({"sessao": sessao, "sujos": sujos(raiz)}, ensure_ascii=False), encoding="utf-8"

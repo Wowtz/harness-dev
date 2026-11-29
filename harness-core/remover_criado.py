@@ -41,12 +41,12 @@ def secao_arquivos(texto: str) -> str:
 
 
 def trabalhos(pasta: Path, slug: str | None, raiz: Path) -> list[Path]:
-    """Trabalhos vivos que valem neste checkout: o raiz do /reuso-granular nunca, a parte só no checkout dela."""
+    """Trabalhos vivos: o raiz do /reuso-granular nunca (a lista dele é a das partes), a parte com o raiz em vigor."""
     alvos = [pasta / "trabalhos" / f"{slug}.md"] if slug else sorted((pasta / "trabalhos").glob("*.md"))
     vivos = [t for t in alvos if t.is_file() and RE_VIVO.search(t.read_text(encoding="utf-8", errors="replace"))]
     todos = arvore_trabalhos.trabalhos(pasta)
     return [t for t in vivos if t.stem not in todos
-            or arvore_trabalhos.motivo_sem_autoridade(todos[t.stem], pasta, raiz, todos,
+            or arvore_trabalhos.motivo_sem_autoridade(todos[t.stem], pasta, todos,
                                                       arvore_trabalhos.ESTADOS_DO_PAI_PARA_VALIDAR) is None]
 
 
@@ -101,7 +101,7 @@ def main() -> int:
     ap.add_argument("--trabalho", default=None, help="slug do trabalho que criou o arquivo (padrão: qualquer vivo)")
     ap.add_argument("--simular", action="store_true")
     a = ap.parse_args()
-    raiz = arvore_trabalhos.raiz_do_script(__file__)
+    raiz = AQUI.parent
     codigo = 0
     for arquivo in a.arquivos:
         ok, msg = remover(raiz, arquivo, a.trabalho, a.simular)

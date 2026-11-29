@@ -5324,9 +5324,6 @@ def main() -> int:
         ),
     )
     argumentos = parser.parse_args()
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from arvore_trabalhos import recusar_em_worktree
-    recusar_em_worktree(__file__, "planejar_mapeamento.py")
     raiz = Path(argumentos.raiz).expanduser().resolve() if argumentos.raiz else Path(__file__).resolve().parent.parent
     pasta = Path(argumentos.harness_dir).expanduser().resolve() if argumentos.harness_dir else None
     try:

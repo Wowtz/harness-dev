@@ -139,9 +139,6 @@ def main():
     ap.add_argument("--logs", default=None)
     ap.add_argument("--top", type=int, default=20)
     a = ap.parse_args()
-    sys.path.insert(0, str(AQUI))
-    from arvore_trabalhos import recusar_em_worktree
-    recusar_em_worktree(__file__, "saude.py (gera saude.json)")
     raiz = AQUI.parent
     cat = json.loads((AQUI / "catalogo.json").read_text(encoding="utf-8")) if (AQUI / "catalogo.json").exists() else None
     if not cat: print("sem catalogo.json — rode python .harness/extrair.py antes"); sys.exit(1)

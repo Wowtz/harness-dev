@@ -28,7 +28,7 @@ for _fluxo in (sys.stdout, sys.stderr):
 # liberado na entrada virar alarme na saída, e o contrário.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from estado_sessao import GitIndisponivel, arquivo_baseline, sujos as _sujos  # noqa: E402
-from portao_escrita import carregar_arvore, secao_arquivos  # noqa: E402
+from portao_escrita import secao_arquivos  # noqa: E402
 
 
 def sujos(raiz: Path) -> set[str]:
@@ -44,19 +44,16 @@ def autorizados(raiz: Path) -> tuple[set[str], list[str]]:
     Só o que está sujo é comparado, então o concluído cujo commit ainda não saiu continua autorizando
     os arquivos dele (concluir antes do commit não pode virar alarme), e o que já foi commitado nem
     chega aqui. O portão de escrita continua lendo só os aprovados: concluído não autoriza escrita nova.
-    No worktree de uma parte do /reuso-granular, só a parte ligada a ele conta."""
+    No /reuso-granular, as partes das outras sessões estão em `aprovado` e entram aqui: o arquivo que a sessão
+    vizinha escreveu não é alarme desta. Quem escreve em arquivo de outra parte é o portão que barra."""
     pasta = raiz / ".harness" / "trabalhos"
     arquivos: set[str] = set()
     slugs: list[str] = []
     if not pasta.is_dir():
         return arquivos, slugs
-    arvore = carregar_arvore(raiz)
-    so_desta_parte = arvore.slug_do_worktree(raiz / ".harness", raiz) if arvore and arvore.em_worktree(raiz) else None
     for arquivo in pasta.glob("*.md"):
         texto = arquivo.read_text(encoding="utf-8", errors="replace")
         if not RE_VEREDITO_VIVO.search(texto):
-            continue
-        if arvore is not None and arvore.em_worktree(raiz) and arquivo.stem != so_desta_parte:
             continue
         slugs.append(arquivo.stem)
         escopo = (secao_arquivos(texto) or "").strip() or texto
@@ -74,7 +71,7 @@ def main() -> int:
     if not (h / "catalogo.json").exists():
         return 0
 
-    baseline_arquivo = arquivo_baseline(raiz)
+    baseline_arquivo = arquivo_baseline(raiz, entrada.get("session_id"))
     if not baseline_arquivo.exists():
         return 0  # sem fotografia inicial não há o que comparar; não invente alarme
     try:

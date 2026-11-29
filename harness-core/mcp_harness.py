@@ -271,14 +271,6 @@ def _modulo_arvore(h: Path):
         spec.loader.exec_module(modulo)
     return sys.modules[nome]
 
-def _recusa_worktree(r: Path, o_que: str) -> Optional[str]:
-    """No worktree de uma parte do /reuso-granular, `.harness` é o do checkout principal: gravar mapa ou curadoria
-    dali misturaria o código da parte com o do repositório."""
-    arvore = _modulo_arvore(r / ".harness")
-    if arvore is None or not arvore.em_worktree(r): return None
-    return (f"recusado: {o_que} grava no .harness do repositório e só roda no checkout principal "
-            f"({arvore.checkout_principal(r)}); {r} é worktree de parte. Registre a lacuna no trabalho da parte e trate-a no principal.")
-
 # ---------------------------------------------------------------- ferramentas
 import functools
 def guard(fn):
@@ -427,10 +419,9 @@ def _preflight(raiz: Optional[str] = None) -> str:
     if (h / "eventos-orfaos.md").exists(): prob.append("eventos-orfaos.md presente (hook recusou pipeline por envelope pendente)")
     for f in ("arquitetura.md", "saude.json", "transversais.md", "pendentes.md", "topologia-repos.md", "fluxos-e2e.md", "anotacoes.md", "regras.md"):
         info.append(f"{f}: {'ok' if (h / f).exists() else 'ausente'}")
-    arvore = _modulo_arvore(h)
-    if arvore is not None and arvore.em_worktree(r):
-        info.append(f"checkout: worktree da parte {arvore.slug_do_worktree(h, r) or '(nenhuma registrada)'} — o mapa é o do "
-                    f"checkout principal {arvore.checkout_principal(r)}; pipeline, /mapear e curadoria rodam só lá")
+    nucleo = h / "nucleo.json"
+    try: info.append(f"versão do harness: {json.loads(nucleo.read_text(encoding='utf-8-sig')).get('versao', '?')}")
+    except Exception: info.append("versão do harness: nucleo.json ilegível ou ausente")
     estado = "obsoleto" if prob else "ok"
     return f"{estado}\n" + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
 
@@ -760,8 +751,6 @@ def harness_gravar_eventos(envelope: str, agente: str, modelo: str,
     chamada). Mande em lotes de até ~25 eventos. Escreve só em .harness/eventos-*.jsonl; símbolo que já está no
     envelope é recusado — linha gravada errada se corrige com Edit no próprio envelope."""
     base = raiz_de(raiz)
-    recusa = _recusa_worktree(base, "harness_gravar_eventos")
-    if recusa: return recusa
     pasta = (base / ".harness").resolve()
     caminho = Path(envelope).expanduser()
     caminho = (caminho if caminho.is_absolute() else base / caminho).resolve()
@@ -846,8 +835,6 @@ def harness_curar_aresta(de: str, para: str, tipo: str, evidencia: str, autor: s
     `autor`: 'agente:<quem>' (lacuna mecânica, evidência inequívoca) ou 'humano:<nome>' (resposta a uma pergunta).
     Dúvida de intenção (dois destinos possíveis, reflexão sem prova) NÃO se cura aqui: pergunte ao humano antes.
     Vale na hora para harness_fluxo/harness_impacto; se o código de uma ponta mudar, a ligação volta como suspeita."""
-    recusa = _recusa_worktree(raiz_de(raiz), "harness_curar_aresta")
-    if recusa: return recusa
     cf, pasta = _curadoria(raiz)
     try:
         item = cf.curar(pasta, de, para, tipo, evidencia, autor)
@@ -876,8 +863,6 @@ def harness_aprovar_padrao(base: str, trata_argumento: int, aprovado_por: str, r
     """Grava um padrão de fluxo ('classes que herdam de <base> tratam o argumento genérico N') — muda TODOS os fluxos.
     Só chame depois de o humano responder SIM explicitamente; `aprovado_por` é o nome dele, nunca um agente.
     Vale a partir da próxima extração (`python .harness/extrair.py`)."""
-    recusa = _recusa_worktree(raiz_de(raiz), "harness_aprovar_padrao")
-    if recusa: return recusa
     cf, pasta = _curadoria(raiz)
     try:
         p = cf.aprovar_padrao(pasta, base, int(trata_argumento), aprovado_por)
@@ -1310,7 +1295,7 @@ def harness_regras(termo: str, raiz: Optional[str] = None) -> str:
 @guard
 def harness_trabalhos(slug: str = "", raiz: Optional[str] = None, secao: str = "") -> str:
     """Tarefas do harness (trabalhos/*.md). Sem slug: a lista com veredito, e a árvore do /reuso-granular (raiz, partes,
-    onda, ordem, worktree). Com slug: o conteúdo (bastão entre sessões), cortado em 7.000 caracteres — o corte lista os
+    onda, ordem, sessão, decisões abertas e as partes de outro repositório). Com slug: o conteúdo (bastão entre sessões), cortado em 7.000 caracteres — o corte lista os
     títulos. Com slug e `secao` (parte do título, sem acento ou caixa): só aquela seção, com as subseções."""
     r = raiz_de(raiz); h = r / ".harness"; d = h / "trabalhos"
     if slug:
@@ -1349,23 +1334,30 @@ def _secao_md(texto: str, nome: str) -> Optional[str]:
     return None
 
 def _lista_em_arvore(h: Path, arvore) -> str:
-    todos, registros = arvore.trabalhos(h), arvore.worktrees(h)
-    def linha(t) -> str:
+    todos = arvore.trabalhos(h)
+    def linha(t, repositorio: Optional[Path] = None) -> str:
         campos = [f"{t.slug} · veredito: {t.veredito or '?'}"]
+        if t.papel == "raiz" and t.pausado: campos.append(f"PAUSADO ({t.pausado})")
         if t.papel == "parte":
             campos += [f"onda {t.onda}" if t.onda else "", f"ordem {t.ordem}" if t.ordem else ""]
-            if (registros.get(t.slug) or {}).get("caminho"): campos.append(f"worktree {registros[t.slug]['caminho']}")
+            if repositorio is not None and repositorio.resolve() != h.resolve().parent: campos.append(f"em {repositorio.name}")
+            sessao = arvore.sessao_da_parte((repositorio or h.parent) / ".harness", t.slug)
+            campos.append(f"sessão {sessao[:8]}…" if sessao else "sem sessão")
+        abertas = len(arvore.RE_DECISAO_ABERTA.findall(t.texto))
+        if abertas: campos.append(f"{abertas} decisão(ões) aberta(s)")
         return " · ".join(c for c in campos if c)
     out, vistos = [], set()
     for t in todos.values():
         if t.papel != "raiz": continue
         vistos.add(t.slug)
         out.append(f"- {linha(t)} · raiz de {len(t.filhos)} parte(s)")
-        for s in t.filhos:
-            if s in todos:
-                vistos.add(s); out.append(f"  - {linha(todos[s])}")
+        _, partes = arvore.arvore_completa(h, t.slug)
+        for s, repositorio, parte in partes:
+            vistos.add(s)
+            if parte is None:
+                out.append(f"  - {s} · não encontrada: liste o repositório dela em `repositorios:` do raiz")
             else:
-                out.append(f"  - {s} · fora deste repositório (trabalho na sessão do repositório dela)")
+                out.append(f"  - {linha(parte, repositorio)}")
     for t in todos.values():
         if t.slug in vistos: continue
         sufixo = ""

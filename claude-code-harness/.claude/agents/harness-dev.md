@@ -23,4 +23,4 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - Tecnologia nova, contrato público, rota, tópico ou arquivo fora do plano: pare e pergunte, uma pergunta por turno.
 
 ## Encerrar
-Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Linha em `telemetria.md` com quantas perguntas a pessoas a tarefa exigiu.
+Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Telemetria por `python .harness/telemetria.py` (campos em `.harness/telemetria.md`), com quantas perguntas a pessoas a tarefa exigiu; se falhar, guarde a linha no bastão e siga.

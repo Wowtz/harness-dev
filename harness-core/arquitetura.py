@@ -1566,10 +1566,6 @@ def main():
     ap.add_argument("--record", choices=("sim", "nao"))
     a = ap.parse_args()
     raiz = AQUI.parent
-    sys.path.insert(0, str(AQUI))
-    if not (a.regras or a.papeis):
-        from arvore_trabalhos import recusar_em_worktree
-        recusar_em_worktree(__file__, "arquitetura.py (gera arquitetura.md e grava decisões humanas)")
     import regras_codigo
     if a.regras:
         for r in regras_codigo.regras(AQUI, so_ativas=False):

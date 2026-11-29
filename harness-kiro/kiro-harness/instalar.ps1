@@ -266,8 +266,10 @@ try {
       # Lacunas de fluxo fechadas no uso: curadoria e padrões aprovados pelo humano.
       "arestas-curadas.jsonl",
       "padroes-fluxo.json",
-      # /reuso-granular: onde cada parte escreve. Sem ele, worktree vivo perde a autorização.
-      "worktrees.json"
+      # /reuso-granular: qual sessão é qual parte. Sem ele, a parte em andamento perde a autorização.
+      "sessoes-arvore.json",
+      # Telemetria das tarefas (telemetria.py): registro humano, não volta do pacote.
+      "telemetria-tarefas.jsonl"
     )
     foreach ($relative in $PreservedFiles) { Copy-PreservedFile $relative }
 
@@ -1233,8 +1235,6 @@ else:
 # kiro-harness-managed: reextrai, replaneja e republica arquitetura
 repo="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 cd "$repo" 2>/dev/null || exit 0
-# worktree de parte do /reuso-granular (.git é arquivo): o pipeline roda só no checkout principal
-[ -d .git ] || exit 0
 if [ -f .harness/extrair.py ]; then
   log=".harness/.pipeline-hook-$$.log"
   falha=".harness/falha-pipeline.md"

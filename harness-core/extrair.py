@@ -6005,9 +6005,6 @@ def main():
                                                for opcao in comandos_sem_extracao)
            for arg in argv):
         return _main_impl()
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from arvore_trabalhos import recusar_em_worktree
-    recusar_em_worktree(__file__, "extrair.py (troca a geração do catálogo)")
     caminhos = argparse.ArgumentParser(add_help=False)
     caminhos.add_argument("--raiz", default=None)
     caminhos.add_argument("--harness-dir", default=None)

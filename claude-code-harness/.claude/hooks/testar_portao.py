@@ -85,7 +85,7 @@ CASOS = [
     ("shell: append no mapa", "Bash", {"command": "echo x >> .harness/mapa-semantico.jsonl"}, True),
     ("shell: Set-Content", "Bash", {"command": "Set-Content src/Program.cs x"}, True),
     ("shell: sed -i", "Bash", {"command": "sed -i 's/a/b/' src/Program.cs"}, True),
-    ("shell: python -c", "Bash", {"command": 'python -c "open(\'a.cs\',\'w\')"'}, True),
+    ("shell: python -c que grava", "Bash", {"command": 'python -c "open(\'a.cs\',\'w\')"'}, True),
     ("shell: IO.File", "Bash", {"command": "[IO.File]::WriteAllText('a.cs','x')"}, True),
     ("shell: escrita depois de comando legítimo", "Bash", {"command": "git status && cp /tmp/x src/Program.cs"}, True),
     ("shell: build", "Bash", {"command": "dotnet build"}, False),
@@ -139,6 +139,26 @@ CASOS = [
      {"command": "python - <<'EOF'\nopen('src/Program.cs', 'w').write('x')\nEOF"}, True),
     ("heredoc: python do stdin com write_text continua barrado", "Bash",
      {"command": "python3 - <<'EOF'\nfrom pathlib import Path\nPath('a.cs').write_text('x')\nEOF"}, True),
+    # CL-617: aspas aninhadas, código inline julgado pelo conteúdo, prefixo de comando
+    ("aspas aninhadas: busca só de leitura com \"$(grep -E \"<[^>]*>\" ...)\" passa", "Bash",
+     {"command": 'for f in $(git grep -l Coleta); do n="$(grep -cE "class <[^>]*Coleta" "$f")"; echo "$f $n"; done'}, False),
+    ("aspas aninhadas: $( ) dentro de aspas que redireciona continua barrado", "Bash",
+     {"command": 'x="$(echo "a" > src/Program.cs)"'}, True),
+    ("python -c só de leitura passa", "Bash",
+     {"command": 'python -c "import json; print(json.load(open(\'.harness/catalogo.json\')))"'}, False),
+    ("python -c que chama outro programa é barrado", "Bash",
+     {"command": 'python -c "import subprocess; subprocess.run([\'cp\', \'a\', \'b\'])"'}, True),
+    ("variável antes de python -c que grava não escapa", "Bash", {"command": 'FOO=1 python -c "open(\'a.cs\',\'w\')"'}, True),
+    ("variável antes de cp não escapa", "Bash", {"command": "FOO=1 cp src/a.cs src/b.cs"}, True),
+    ("xargs cp é barrado", "Bash", {"command": "git ls-files | xargs cp -t /tmp/x"}, True),
+    ("find -exec mv é barrado", "Bash", {"command": "find . -name '*.cs' -exec mv {} /tmp/x ;"}, True),
+    ("bash -c julgado pelo conteúdo: leitura passa", "Bash", {"command": 'bash -c "git status && grep -n x src"'}, False),
+    ("bash -c julgado pelo conteúdo: redirecionamento barrado", "Bash", {"command": 'bash -c "echo x > src/a.cs"'}, True),
+    ("heredoc python que chama os.system é barrado", "Bash",
+     {"command": "python3 - <<'EOF'\nimport os\nos.system('cp a b')\nEOF"}, True),
+    ("telemetria por script passa", "Bash",
+     {"command": 'python .harness/telemetria.py task="CL-617 (parte, implementação)" reuso=sim perguntas=2'}, False),
+    ("telemetria.jsonl é conhecimento humano", "Write", {"file_path": ".harness/telemetria-tarefas.jsonl"}, False),
     ("heredoc: bash do stdin com redirecionamento no corpo é barrado", "Bash",
      {"command": "bash <<'EOF'\necho x > src/Program.cs\nEOF"}, True),
     ("heredoc: cat > arquivo <<EOF continua barrado", "Bash",
@@ -210,14 +230,14 @@ def testar_sessao(raiz: Path) -> int:
     (raiz / "src" / "Compacta.cs").write_text("// alterado antes de compactar\n", encoding="utf-8")
     compactada = rodar_hook("estado_sessao.py", {"source": "compact", "session_id": "s1"}, raiz)
     checar("reinjeta o preflight depois de compactar", "reinjetado depois da compactação" in compactada.stdout)
-    depois = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz)
+    depois = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "s1"}, raiz)
     checar("compactação não absorve o que a sessão já alterou", depois.returncode == 2 and "Compacta.cs" in depois.stderr)
     rodar_hook("estado_sessao.py", {"source": "resume", "session_id": "s1"}, raiz)
     checar("retomada da mesma sessão também mantém a fotografia",
-           "Compacta.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz).stderr)
+           "Compacta.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "s1"}, raiz).stderr)
     rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "s2"}, raiz)
     checar("sessão nova refaz a fotografia",
-           "Compacta.cs" not in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, raiz).stderr)
+           "Compacta.cs" not in rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "s2"}, raiz).stderr)
 
     print("\n=== fotografia: caminho com espaço inicial, acento e renomeação; lista com subtítulos")
     repo = Path(tempfile.mkdtemp())
@@ -235,19 +255,19 @@ def testar_sessao(raiz: Path) -> int:
     (repo / "src" / "Conciliação.cs").write_text("// alterado antes da sessão\n", encoding="utf-8")
     subprocess.run(["git", "mv", "src/velho.cs", "src/novo.cs"], cwd=repo, capture_output=True)
     rodar_hook("estado_sessao.py", {"source": "startup", "session_id": "f1"}, repo)
-    foto = json.loads((repo / ".harness" / ".sessao-baseline.json").read_text(encoding="utf-8"))["sujos"]
+    foto = json.loads((repo / ".harness" / ".sessao-baseline-f1.json").read_text(encoding="utf-8"))["sujos"]
     checar("fotografia guarda o 1º caminho inteiro, com acento e o destino da renomeação",
            foto == sorted(["src/0.cs", "src/a.cs", "src/Conciliação.cs", "src/novo.cs"]))
     checar("o que o humano já tinha alterado não vira alarme",
-           rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo).returncode == 0)
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "f1"}, repo).returncode == 0)
     (repo / ".harness" / "trabalhos" / "t.md").write_text(
         "veredito: aprovado\n\n## Arquivos autorizados\n### Produção\n- `src/X.cs`\n\n"
         "## Fora do escopo\n- não altere `src/appsettings.json`\n", encoding="utf-8")
     (repo / "src" / "X.cs").write_text("// autorizado\n", encoding="utf-8")
     checar("detecção lê a lista com subtítulo como o portão (arquivo autorizado não alarma)",
-           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo).returncode == 0)
     (repo / "src" / "appsettings.json").write_text("{}\n", encoding="utf-8")
-    fora = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
+    fora = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "f1"}, repo)
     checar("arquivo só citado FORA da seção alarma", fora.returncode == 2 and "appsettings.json" in fora.stderr)
     (repo / "src" / "appsettings.json").write_text("// base\n", encoding="utf-8")
     # pasta nova inteira, com todos os arquivos autorizados: o git a resume num item só sem -uall
@@ -259,9 +279,9 @@ def testar_sessao(raiz: Path) -> int:
         "veredito: aprovado\n\n## Arquivos autorizados\n- `src/X.cs`\n"
         + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
     checar("pasta nova com todos os arquivos autorizados não alarma",
-           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo).returncode == 0)
     (repo / "src" / "vencimentos" / "Intruso.cs").write_text("// fora da lista\n", encoding="utf-8")
-    intruso = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash"}, repo)
+    intruso = rodar_hook("deteccao_escrita.py", {"tool_name": "Bash", "session_id": "f1"}, repo)
     checar("arquivo novo fora da lista, dentro da mesma pasta, alarma sozinho",
            intruso.returncode == 2 and "Intruso.cs" in intruso.stderr and "Calculadora.cs" not in intruso.stderr)
 
@@ -271,19 +291,19 @@ def testar_sessao(raiz: Path) -> int:
         "veredito: concluido\n\n## Arquivos autorizados\n- `src/X.cs`\n"
         + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
     checar("concluído sem commit continua autorizando os arquivos dele",
-           rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).returncode == 0)
+           rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo).returncode == 0)
     (repo / ".harness" / "trabalhos" / "bug.md").write_text(
         "veredito: concluido\n\n## Arquivos autorizados\n- `src/Conciliação.cs`\n- `src/Corrigido.cs`\n", encoding="utf-8")
     (repo / ".harness" / "trabalhos" / "t.md").write_text(
         "veredito: aprovado\n\n## Arquivos autorizados\n- `src/X.cs`\n"
         + "".join(f"- `{rel}`\n" for rel in novos), encoding="utf-8")
     (repo / "src" / "Corrigido.cs").write_text("// bugfix concluído no meio de outro trabalho\n", encoding="utf-8")
-    meio = rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo)
+    meio = rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo)
     checar("arquivo do bugfix concluído não vira alarme no trabalho aprovado em andamento",
            meio.returncode == 0 and "Corrigido.cs" not in meio.stderr)
     (repo / ".harness" / "trabalhos" / "bug.md").write_text("veredito: cancelado\n\n- `src/Corrigido.cs`\n", encoding="utf-8")
     checar("trabalho cancelado não autoriza",
-           "Corrigido.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Write"}, repo).stderr)
+           "Corrigido.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo).stderr)
     return falhas
 
 
@@ -321,6 +341,14 @@ def testar_extras() -> int:
                    hook("Bash", {"command": f"dotnet test > {raiz}/src/Program.cs"}, raiz).returncode == 2)
             checar("pasta declarada em HARNESS_PASTA_TEMP também vale",
                    hook("Write", {"file_path": str(Path(fora) / "y.txt")}, raiz, {"HARNESS_PASTA_TEMP": fora}).returncode == 0)
+            config = {"CLAUDE_CONFIG_DIR": fora}
+            memoria = Path(fora) / "projects" / "-repo" / "memory" / "notas.md"
+            r = hook("Write", {"file_path": str(memoria)}, raiz, config)
+            checar("memória do Claude Code (projects/<projeto>/memory) passa", r.returncode == 0 and "memoria" in r.stdout,
+                   r.stderr[-200:])
+            checar("o resto da pasta do Claude Code continua barrado",
+                   hook("Write", {"file_path": str(Path(fora) / "projects" / "-repo" / "x.jsonl")}, raiz, config).returncode == 2
+                   and hook("Write", {"file_path": str(Path(fora) / "settings.json")}, raiz, config).returncode == 2)
         finally:
             import shutil as _sh
             _sh.rmtree(Path(tempfile.gettempdir()) / "claude-teste", ignore_errors=True)
@@ -381,16 +409,8 @@ def testar_extras() -> int:
     return falhas
 
 
-def criar_juncao(link: Path, alvo: Path) -> None:
-    if sys.platform == "win32":
-        import _winapi
-        _winapi.CreateJunction(str(alvo), str(link))
-    else:
-        link.symlink_to(alvo, target_is_directory=True)
-
-
 def testar_arvore() -> int:
-    """Árvore do /reuso-granular: o raiz não autoriza, a parte autoriza no checkout dela e na vez dela."""
+    """Árvore do /reuso-granular: partes em paralelo no mesmo checkout, cada sessão presa aos arquivos da sua parte."""
     import os
     import shutil
     falhas = 0
@@ -400,102 +420,102 @@ def testar_arvore() -> int:
         falhas += not condicao
         print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
 
-    def hook(ferramenta: str, argumentos: dict, cwd: Path):
-        payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(cwd)})
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+
+    def hook(ferramenta: str, argumentos: dict, cwd: Path, sessao: str | None = None):
+        payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(cwd), "session_id": sessao})
         return subprocess.run([sys.executable, str(HOOK)], input=payload, env=env, **UTF8)
 
-    def escrever(cwd: Path, alvo: Path):
-        return hook("Write", {"file_path": str(alvo)}, cwd)
+    def escrever(cwd: Path, alvo: Path, sessao: str | None = None):
+        return hook("Write", {"file_path": str(alvo)}, cwd, sessao)
 
-    print("\n=== árvore do /reuso-granular (raiz, parte, vez, worktree)")
+    def digitar(cwd: Path, prompt: str, sessao: str):
+        payload = json.dumps({"prompt": prompt, "cwd": str(cwd), "session_id": sessao})
+        return subprocess.run([sys.executable, str(HOOK.parent / "vinculo_sessao.py")], input=payload, env=env, **UTF8)
+
+    print("\n=== árvore do /reuso-granular (raiz, partes em paralelo, vínculo de sessão, pausa, outro repositório)")
     nucleo = Path(__file__).resolve().parents[3] / "harness-core"
     with tempfile.TemporaryDirectory() as tmp:
-        principal = Path(tmp) / "repo"
-        (principal / "src").mkdir(parents=True)
+        principal, front = Path(tmp) / "repo", Path(tmp) / "front"
+        for repo in (principal, front):
+            (repo / "src").mkdir(parents=True)
+            (repo / ".harness" / "trabalhos").mkdir(parents=True)
         for nome in ("A.cs", "B.cs", "Solto.cs"):
             (principal / "src" / nome).write_text("// x\n", encoding="utf-8")
-        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
-                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
-            subprocess.run(comando, cwd=principal, capture_output=True)
-        (principal / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
         h = principal / ".harness"
         t = h / "trabalhos"
-        t.mkdir(parents=True)
         shutil.copy2(nucleo / "arvore_trabalhos.py", h / "arvore_trabalhos.py")
 
         def parte(slug: str, veredito: str, arquivo: str) -> None:
             (t / f"{slug}.md").write_text(f"---\nveredito: {veredito}\npapel: parte\npai: cl\nonda: 0\n---\n"
                                           f"## Arquivos autorizados\n- `{arquivo}`\n", encoding="utf-8")
 
-        def raiz_em(veredito: str) -> None:
-            (t / "cl.md").write_text(f"---\nveredito: {veredito}\npapel: raiz\nfilhos: [cl--a, cl--b]\n---\n"
-                                     "## Arquivos autorizados\n- `src/A.cs`\n- `src/B.cs`\n", encoding="utf-8")
+        def raiz_em(veredito: str, pausado: str = "") -> None:
+            (t / "cl.md").write_text(f"---\nveredito: {veredito}\npapel: raiz\nfilhos: [cl--a, cl--b, cl--front]\n"
+                                     f"repositorios: [{front}]\n" + (f"pausado: {pausado}\n" if pausado else "")
+                                     + "---\n## Arquivos autorizados\n- `src/A.cs`\n- `src/B.cs`\n", encoding="utf-8")
 
         raiz_em("aprovado")
         parte("cl--a", "na-fila", "src/A.cs")
         parte("cl--b", "na-fila", "src/B.cs")
-        r = escrever(principal, principal / "src/B.cs")
+        r = escrever(principal, principal / "src/B.cs", "sb")
         checar("raiz em `aprovado` com a lista não autoriza: quem autoriza é a parte",
                r.returncode == 2 and "na-fila" in r.stderr, r.stderr[-300:])
         raiz_em("particionado")
-        r = escrever(principal, principal / "src/A.cs")
-        checar("parte `na-fila` não escreve e o motivo diz a vez", r.returncode == 2 and "na vez dela" in r.stderr,
-               r.stderr[-300:])
         parte("cl--a", "aprovado", "src/A.cs")
-        r = escrever(principal, principal / "src/A.cs")
-        checar("parte `aprovado` com o raiz `particionado` escreve o arquivo dela", r.returncode == 0, r.stderr[-300:])
-        checar("e não o da irmã", escrever(principal, principal / "src/B.cs").returncode == 2)
+        parte("cl--b", "aprovado", "src/B.cs")
+        r = escrever(principal, principal / "src/A.cs", "sa")
+        checar("parte `aprovado` sem sessão ligada não escreve, e o motivo diz como abrir",
+               r.returncode == 2 and "/reuso-granular --parte cl--a" in r.stderr, r.stderr[-300:])
+        r = digitar(principal, "/reuso-granular --parte cl--a", "sa")
+        checar("o hook liga a sessão à parte e avisa", r.returncode == 0 and "parte cl--a" in r.stdout, r.stdout + r.stderr)
+        digitar(principal, "/reuso-granular --parte cl--b", "sb")
+        r = escrever(principal, principal / "src/A.cs", "sa")
+        checar("sessão da parte escreve o arquivo dela", r.returncode == 0, r.stderr[-300:])
+        checar("ao mesmo tempo, a sessão da irmã escreve o dela (paralelo no mesmo checkout)",
+               escrever(principal, principal / "src/B.cs", "sb").returncode == 0)
+        r = escrever(principal, principal / "src/B.cs", "sa")
+        checar("e não o arquivo da irmã", r.returncode == 2 and "da parte cl--b" in r.stderr, r.stderr[-300:])
+        checar("sessão sem vínculo também não", escrever(principal, principal / "src/A.cs", "outra").returncode == 2)
+        digitar(principal, "/reuso-granular --parte cl--a", "sa2")
+        checar("abrir a parte em outra sessão transfere o vínculo: um escritor por parte",
+               escrever(principal, principal / "src/A.cs", "sa2").returncode == 0
+               and escrever(principal, principal / "src/A.cs", "sa").returncode == 2)
+        raiz_em("particionado", pausado="Walter 2026-11-29, reinstalação")
+        r = escrever(principal, principal / "src/A.cs", "sa2")
+        checar("raiz pausado trava as partes", r.returncode == 2 and "pausado" in r.stderr, r.stderr[-300:])
         raiz_em("elaboracao")
-        r = escrever(principal, principal / "src/A.cs")
+        r = escrever(principal, principal / "src/A.cs", "sa2")
         checar("raiz de volta a `elaboracao` trava a parte", r.returncode == 2 and "particionado" in r.stderr,
                r.stderr[-300:])
         raiz_em("particionado")
-        parte("cl--b", "aprovado", "src/B.cs")
-        r = escrever(principal, principal / "src/A.cs")
-        checar("duas partes `aprovado` no mesmo checkout travam as duas", r.returncode == 2 and "uma parte por vez" in r.stderr,
-               r.stderr[-300:])
-        parte("cl--b", "na-fila", "src/B.cs")
-        for nome, motivo in (("worktrees.json", "worktree.py"), ("trabalhos/cl--a.entrega.json", "--fechamento")):
-            r = escrever(principal, h / nome)
+        for nome, motivo in (("sessoes-arvore.json", "vínculo"), ("trabalhos/cl--a.entrega.json", "--fechamento")):
+            r = escrever(principal, h / nome, "sa2")
             checar(f".harness/{nome} só muda pelo script", r.returncode == 2 and motivo in r.stderr, r.stderr[-300:])
         (t / "solto.md").write_text("veredito: aprovado\n## Arquivos autorizados\n- `src/Solto.cs`\n", encoding="utf-8")
-        checar("trabalho fora da árvore segue autorizando no principal",
-               escrever(principal, principal / "src/Solto.cs").returncode == 0)
+        checar("trabalho fora da árvore segue autorizando qualquer sessão",
+               escrever(principal, principal / "src/Solto.cs", "qualquer").returncode == 0)
 
-        worktree = Path(tmp) / "repo.worktrees" / "cl--a"
-        subprocess.run(["git", "worktree", "add", "--detach", "-q", str(worktree), "HEAD"], cwd=principal, capture_output=True)
-        criar_juncao(worktree / ".harness", h)
-        r = escrever(worktree, worktree / "src/A.cs")
-        checar("parte sem registro de worktree não escreve no worktree", r.returncode == 2 and "ligada ao checkout" in r.stderr,
+        alvo = front / ".harness" / "trabalhos" / "cl--front.md"
+        r = escrever(principal, alvo, "sa2")
+        checar("sessão de parte não grava trabalho em outro repositório", r.returncode == 2 and "OUTRO" in r.stderr,
                r.stderr[-300:])
-        (h / "worktrees.json").write_text(json.dumps({"cl--a": {"caminho": str(worktree.resolve()), "base": "HEAD"}}),
-                                          encoding="utf-8")
-        r = escrever(worktree, worktree / "src/A.cs")
-        checar("parte registrada escreve no worktree dela", r.returncode == 0, r.stderr[-300:])
-        r = escrever(principal, principal / "src/A.cs")
-        checar("e deixa de escrever no principal", r.returncode == 2 and "ligada ao checkout" in r.stderr, r.stderr[-300:])
-        r = escrever(worktree, worktree / "src/Solto.cs")
-        checar("no worktree, trabalho fora da árvore não autoriza", r.returncode == 2 and "worktree de parte" in r.stderr,
-               r.stderr[-300:])
-        r = escrever(worktree, worktree / ".harness/trabalhos/notas.md")
-        checar("trabalho escrito pelo worktree vai ao .harness do principal, sem virar 'outro repositório'",
-               r.returncode == 0, r.stderr[-300:])
-        r = escrever(worktree, principal / "src/A.cs")
-        checar("do worktree, o checkout principal é outro repositório", r.returncode == 2 and "OUTRO repositorio" in r.stderr,
-               r.stderr[-300:])
+        digitar(principal, "/reuso-granular --continuar cl", "sr")
+        r = escrever(principal, alvo, "sr")
+        checar("sessão do raiz grava trabalho no repositório listado em `repositorios:`", r.returncode == 0, r.stderr[-300:])
+        checar("mas não código de lá", escrever(principal, front / "src" / "x.ts", "sr").returncode == 2)
+        checar("nem registro por script de lá",
+               escrever(principal, front / ".harness" / "trabalhos" / "cl--front.entrega.json", "sr").returncode == 2)
+        checar("nem código deste repositório", escrever(principal, principal / "src/A.cs", "sr").returncode == 2)
+
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import estado_sessao
-        checar("fotografia da sessão: uma por checkout",
-               estado_sessao.arquivo_baseline(principal).name == ".sessao-baseline.json"
-               and estado_sessao.arquivo_baseline(worktree).name.startswith(".sessao-baseline-"))
-        (os.unlink if (worktree / ".harness").is_symlink() else os.rmdir)(worktree / ".harness")
-        subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=principal, capture_output=True)
+        checar("fotografia da sessão: uma por sessão (várias rodam no mesmo checkout)",
+               estado_sessao.arquivo_baseline(principal, "sa").name == ".sessao-baseline-sa.json"
+               and estado_sessao.arquivo_baseline(principal).name == ".sessao-baseline.json")
 
         (h / "arvore_trabalhos.py").unlink()
-        sys.modules.pop("arvore_trabalhos", None)
-        (h / "worktrees.json").unlink()
-        r = escrever(principal, principal / "src/A.cs")
+        r = escrever(principal, principal / "src/A.cs", "sa2")
         checar("sem o módulo da árvore no núcleo, parte não autoriza (falha fechada)", r.returncode == 2, r.stderr[-300:])
     return falhas
 

@@ -123,7 +123,7 @@ permissions:
         - "**/.harness/fluxos-e2e.md"
         - "**/.harness/vocabulario-pendente.md"
         - "**/.harness/erros-extrator.md"
-        - "**/.harness/telemetria.md"
+        - "**/.harness/telemetria-tarefas.jsonl"
         - "**/.harness/panorama.md"
       effect: allow
     # ---- gerados e overlay: NUNCA à mão. deny é irreversível.
@@ -150,8 +150,8 @@ permissions:
         - "**/.harness/topologia-repos.md"
         - "**/.harness/estado-docs.json"
         - "**/.harness/decisoes-arquitetura.json"
-        # /reuso-granular: só worktree.py e o --fechamento do validar_entrega.py gravam
-        - "**/.harness/worktrees.json"
+        # /reuso-granular: só o hook de vínculo (Claude) e o --fechamento do validar_entrega.py gravam
+        - "**/.harness/sessoes-arvore.json"
         - "**/.harness/trabalhos/*.entrega.json"
       effect: deny
     # ---- CÓDIGO DO REPOSITÓRIO: liberado. Perguntar a cada arquivo não protegia nada numa reforma de
@@ -183,4 +183,4 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - Tecnologia nova, contrato público, rota, tópico ou arquivo fora do plano: pare e pergunte, uma pergunta por turno.
 
 ## Encerrar
-Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Linha em `telemetria.md` com quantas perguntas a pessoas a tarefa exigiu.
+Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Telemetria por `python .harness/telemetria.py` (campos em `.harness/telemetria.md`), com quantas perguntas a pessoas a tarefa exigiu; se falhar, guarde a linha no bastão e siga.

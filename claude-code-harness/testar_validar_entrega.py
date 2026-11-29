@@ -775,31 +775,25 @@ def _git_base(raiz: Path) -> None:
     (raiz / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
 
 
-def _juncao(link: Path, alvo: Path) -> None:
-    if sys.platform == "win32":
-        import _winapi
-        _winapi.CreateJunction(str(alvo), str(link))
-    else:
-        link.symlink_to(alvo, target_is_directory=True)
-
-
 def _trabalho(pasta: Path, slug: str, cabecalho: str, corpo: str) -> None:
     (pasta / "trabalhos" / f"{slug}.md").write_text(f"---\n{cabecalho}\n---\n# {slug}\n{corpo}", encoding="utf-8")
 
 
-def _parte(pasta: Path, slug: str, veredito: str, *arquivos: str, onda: int = 0, extra: str = "") -> None:
-    _trabalho(pasta, slug, f"veredito: {veredito}\npapel: parte\npai: cl\nonda: {onda}",
+def _parte(pasta: Path, slug: str, veredito: str, *arquivos: str, onda: int = 0, extra: str = "",
+           cabecalho: str = "") -> None:
+    _trabalho(pasta, slug, f"veredito: {veredito}\npapel: parte\npai: cl\nonda: {onda}" + cabecalho,
               "## Arquivos autorizados\n" + "".join(f"- `{a}`\n" for a in arquivos) + extra)
 
 
 def arvore_de_trabalhos() -> None:
-    print("\n=== árvore do /reuso-granular no validador (lista do raiz, partição, vez, escopo entre irmãs, worktree)")
+    print("\n=== árvore do /reuso-granular no validador (paralelo por arquivo, validação no fim, integração)")
     import argparse
     import io
     from contextlib import redirect_stdout
     spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
     v = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(v)
+    arvore = v._arvore()
 
     def recusa(funcao, trecho: str) -> bool:
         try:
@@ -808,8 +802,8 @@ def arvore_de_trabalhos() -> None:
             return trecho in str(exc)
         return False
 
-    raiz = Path(tempfile.mkdtemp(prefix="validar-arvore-"))
-    worktree = raiz.parent / f"{raiz.name}.worktrees" / "cl--a"
+    base = Path(tempfile.mkdtemp(prefix="validar-arvore-"))
+    raiz, outro = base / "back", base / "front"
     try:
         a, b, novo, solto = "src/Pedidos/A.cs", "src/Pedidos/B.cs", "src/Pedidos/Novo.cs", "src/Solto.cs"
         for rel in (a, b, solto):
@@ -819,13 +813,16 @@ def arvore_de_trabalhos() -> None:
         pasta = raiz / ".harness"
         (pasta / "trabalhos").mkdir(parents=True)
 
-        def raiz_em(veredito: str) -> None:
-            _trabalho(pasta, "cl", f"veredito: {veredito}\npapel: raiz\nfilhos: [cl--a, cl--b, cl--front]",
-                      "## Partição\n- tabela de donos\n")
+        def raiz_em(veredito: str, extra: str = "") -> None:
+            _trabalho(pasta, "cl", f"veredito: {veredito}\npapel: raiz\nfilhos: [cl--a, cl--b, cl--front]\n"
+                      f"repositorios: [{outro}]" + extra,
+                      "## Partição\n| arquivo | parte |\n|---|---|\n| `src/Pedidos/A.cs` | cl--a |\n"
+                      "| `src/Pedidos/B.cs` | cl--b |\n\n## Critérios de aceite\n- C1: QUANDO x, o sistema DEVE y\n"
+                      "\n## Critérios em outros repositórios\n- C2 (front)\n")
 
         raiz_em("particionado")
         _parte(pasta, "cl--a", "aprovado", a, extra="\n## Exceções estruturais\n- `src/Pedidos/A.cs` — reforma-adiada — "
-               "legado — decisão: Walter 2026-11-26\n\n## Alterações alheias\n- `docs/x.md`\n")
+               "legado — decisão: Walter 2026-11-26\n\n## Alterações alheias\n- `docs/x.md`\n\nC1\n")
         _parte(pasta, "cl--b", "cancelado", b, novo)
         checar("raiz: parte cancelada sai da união", v.arquivos_autorizados(pasta, "cl") == [a],
                str(v.arquivos_autorizados(pasta, "cl")))
@@ -837,169 +834,101 @@ def arvore_de_trabalhos() -> None:
         excecoes, _ = v.excecoes_estruturais(pasta, "cl")
         checar("raiz: exceção humana da parte vale na validação integrada, sem cópia", excecoes["reforma-adiada"] == {a},
                str(excecoes))
-        checar("parte sozinha em aprovado, raiz particionado: valida", v.checar_arvore(raiz, pasta, "cl--a") == [])
+        checar("parte em aprovado, raiz particionado: valida", v.checar_arvore(raiz, pasta, "cl--a") == [])
         raiz_em("pendente")
         checar("raiz fora de particionado trava a parte", recusa(lambda: v.checar_arvore(raiz, pasta, "cl--a"), "particionado"))
         raiz_em("particionado")
         _parte(pasta, "cl--b", "aprovado", b, novo)
-        checar("duas partes em aprovado no mesmo checkout travam",
-               recusa(lambda: v.checar_arvore(raiz, pasta, "cl--a"), "uma parte por vez"))
-        _parte(pasta, "cl--b", "na-fila", b, novo, a)
+        checar("duas partes em aprovado no mesmo checkout: paralelo por arquivo, valida",
+               v.checar_arvore(raiz, pasta, "cl--a") == [] and v.checar_arvore(raiz, pasta, "cl--b") == [])
+        _parte(pasta, "cl--b", "aprovado", b, novo, a)
         checar("arquivo em duas partes para o raiz e a parte",
                recusa(lambda: v.checar_arvore(raiz, pasta, "cl"), "src/Pedidos/A.cs em cl--a, cl--b")
                and recusa(lambda: v.checar_arvore(raiz, pasta, "cl--a"), "partição"))
-        _parte(pasta, "cl--b", "na-fila", b, novo)
+        _parte(pasta, "cl--b", "aprovado", b, novo)
         (raiz / a).write_text("// a mudou\n", encoding="utf-8")
         (raiz / b).write_text("// b mudou\n", encoding="utf-8")
+        (raiz / solto).write_text("// solto mudou\n", encoding="utf-8")
         (raiz / "docs").mkdir()
         (raiz / "docs" / "x.md").write_text("x\n", encoding="utf-8")
         fora = v.fora_do_escopo(raiz, pasta, "cl--a", [a])
-        checar("irmã na-fila não soma: arquivo dela alterado é escopo, e a alteração alheia declarada vale",
-               fora == [b], str(fora))
+        checar("parte: a irmã que escreve ao mesmo tempo soma; o resto é escopo, e a alheia declarada vale",
+               fora == [solto], str(fora))
+        _parte(pasta, "cl--b", "na-fila", b, novo)
+        checar("parte: irmã na-fila também soma (a partição já é dela)", v.fora_do_escopo(raiz, pasta, "cl--a", [a]) == [solto])
+        (raiz / solto).write_text("// x\n", encoding="utf-8")
+        _parte(pasta, "cl--a", "concluido", a, extra="\n## Alterações alheias\n- `docs/x.md`\n\nC1\n")
         _parte(pasta, "cl--b", "concluido", b, novo)
-        fora = v.fora_do_escopo(raiz, pasta, "cl--a", [a])
-        checar("irmã concluída sem registro de entrega não soma", len(fora) == 1 and "sem registro de entrega" in fora[0],
+        fora = v.fora_do_escopo(raiz, pasta, "cl", v.arquivos_autorizados(pasta, "cl"))
+        checar("raiz: parte concluída sem registro de entrega é escopo na integração",
+               len(fora) == 3 and all("sem registro de entrega" in f for f in fora), str(fora))
+        v.registrar_entrega(raiz, pasta, "cl--a")
+        v.registrar_entrega(raiz, pasta, "cl--b")
+        checar("raiz: com as entregas, a união e as alheias das partes cobrem tudo",
+               v.fora_do_escopo(raiz, pasta, "cl", v.arquivos_autorizados(pasta, "cl")) == [])
+        (raiz / b).write_text("// b mudou de novo\n", encoding="utf-8")
+        fora = v.fora_do_escopo(raiz, pasta, "cl", v.arquivos_autorizados(pasta, "cl"))
+        checar("raiz: arquivo de parte mudado depois da entrega é escopo", len(fora) == 1 and "depois do fechamento" in fora[0],
                str(fora))
         v.registrar_entrega(raiz, pasta, "cl--b")
-        checar("irmã concluída: o conteúdo entregue soma", v.fora_do_escopo(raiz, pasta, "cl--a", [a]) == [])
-        (raiz / b).write_text("// b mudou de novo\n", encoding="utf-8")
-        fora = v.fora_do_escopo(raiz, pasta, "cl--a", [a])
-        checar("arquivo da irmã mudado depois da entrega é escopo", len(fora) == 1 and "depois do fechamento" in fora[0],
-               str(fora))
-        checar("na validação integrada do raiz, a união e as alheias das partes cobrem tudo",
-               v.fora_do_escopo(raiz, pasta, "cl", v.arquivos_autorizados(pasta, "cl")) == [])
-        cascata, v._cascata = v._cascata, lambda args: 0
+        _parte(pasta, "cl--b", "aprovado", b, novo)
+        checar("integração final recusa parte local não concluída",
+               recusa(lambda: v.checar_arvore(raiz, pasta, "cl", fechamento=True), "cl--b"))
+
+        estrutura, pilha = v.etapa_estrutura, v.detectar_pilha
+        v.etapa_estrutura = lambda *args, **kw: ([], [])
+        v.detectar_pilha = lambda *args, **kw: (_ for _ in ()).throw(AssertionError("parte não detecta pilha"))
         try:
             saida = io.StringIO()
             with redirect_stdout(saida):
-                codigo = v.executar(argparse.Namespace(raiz=str(raiz), trabalho="cl--a", fechamento=True))
-            checar("fechamento verde de parte grava a entrega", codigo == 0
-                   and (pasta / "trabalhos" / "cl--a.entrega.json").exists() and "entrega registrada" in saida.getvalue())
+                codigo = v.executar(argparse.Namespace(raiz=str(raiz), trabalho="cl--b", fechamento=False, unidade="u",
+                                                       nova_unidade=True, meta=None, sem_cobertura=False, timeout=None))
+            checar("parte valida só estrutura: sem build nem testes, e diz que o resto é na integração",
+                   codigo == 0 and "integração do raiz" in saida.getvalue(), saida.getvalue()[-400:])
             (pasta / "trabalhos" / "solto.md").write_text("veredito: aprovado\n## Arquivos autorizados\n- `src/Solto.cs`\n",
                                                           encoding="utf-8")
+            cascata, v._cascata = v._cascata, lambda args: 0
             with redirect_stdout(io.StringIO()):
+                v.executar(argparse.Namespace(raiz=str(raiz), trabalho="cl--b", fechamento=True))
                 v.executar(argparse.Namespace(raiz=str(raiz), trabalho="solto", fechamento=True))
-            checar("trabalho fora da árvore não grava entrega", not (pasta / "trabalhos" / "solto.entrega.json").exists())
-        finally:
             v._cascata = cascata
-        subprocess.run(["git", "worktree", "add", "--detach", "-q", str(worktree), "HEAD"], cwd=raiz, check=True, **UTF8)
-        _juncao(worktree / ".harness", pasta)
-        dentro = worktree / ".harness"
-        checar("raiz só valida no checkout principal",
-               recusa(lambda: v.checar_arvore(worktree, dentro, "cl"), "checkout principal"))
-        checar("parte sem registro de worktree não valida nele",
-               recusa(lambda: v.checar_arvore(worktree, dentro, "cl--a"), "ligada ao checkout"))
-        (pasta / "worktrees.json").write_text(json.dumps({"cl--a": {"caminho": str(worktree.resolve())}}), encoding="utf-8")
-        checar("parte registrada valida no worktree dela", v.checar_arvore(worktree, dentro, "cl--a") == [])
-        checar("e não mais no principal", recusa(lambda: v.checar_arvore(raiz, pasta, "cl--a"), "ligada ao checkout"))
-        checar("trabalho fora da árvore não valida no worktree",
-               recusa(lambda: v.checar_arvore(worktree, dentro, "solto"), "worktree de parte"))
-        (worktree / a).write_text("// a no worktree\n", encoding="utf-8")
-        (worktree / solto).write_text("// solto no worktree\n", encoding="utf-8")
-        fora = v.fora_do_escopo(worktree, dentro, "cl--a", [a])
-        checar("no worktree só a lista da parte vale (o .harness ligado não aparece)", fora == [solto], str(fora))
+            checar("fechamento verde de parte grava a entrega; trabalho fora da árvore não",
+                   (pasta / "trabalhos" / "cl--b.entrega.json").exists()
+                   and not (pasta / "trabalhos" / "solto.entrega.json").exists())
+        finally:
+            v.etapa_estrutura, v.detectar_pilha = estrutura, pilha
+
+        f = "web/src/tela.ts"
+        (outro / "web" / "src").mkdir(parents=True)
+        (outro / f).write_text("export const x = 1;\n", encoding="utf-8")
+        _git_base(outro)
+        pasta2 = outro / ".harness"
+        (pasta2 / "trabalhos").mkdir(parents=True)
+        _parte(pasta2, "cl--front", "aprovado", f, cabecalho=f"\nrepositorio-pai: {raiz}",
+               extra="\n## Critérios de aceite\n- C2: QUANDO a tela abrir, o sistema DEVE mostrar y\n")
+        checar("--integracao no repositório sem o raiz: a parte e as irmãs locais",
+               v.grupo_local(pasta2, "cl--front") == ["cl--front"])
+        v._GRUPO["cl--front"] = v.grupo_local(pasta2, "cl--front")
+        checar("--integracao final recusa parte local não concluída",
+               recusa(lambda: v.checar_arvore(outro, pasta2, "cl--front", fechamento=True), "cl--front"))
+        criterios = v.rastreio_criterios(outro, pasta2, "cl--front", [])[0]
+        checar("--integracao: os critérios são os das partes locais", [i for i, _ in criterios] == ["C2"], str(criterios))
+        v._GRUPO.clear()
+
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import arvore_trabalhos as a; "
+                            "from pathlib import Path; p, n = a.checar(Path(sys.argv[2]), 'cl'); print(p); print(n)",
+                            str(NUCLEO), str(pasta)], capture_output=True, text=True, encoding="utf-8")
+        checar("checagem da partição: parte de outro repositório lida por `repositorios:`, critérios com parte e acréscimo "
+               "da regra 2", "acréscimo da regra 2" in r.stdout and "src/Pedidos/Novo.cs" in r.stdout
+               and "não encontrada" not in r.stdout and "critério" not in r.stdout.split("\n")[0], r.stdout + r.stderr)
+        _parte(pasta, "cl--b", "aprovado", b, novo, solto)
+        problemas, _ = arvore.checar(pasta, "cl")
+        checar("checagem da partição: arquivo existente fora da Partição é problema",
+               any("src/Solto.cs" in p and "falta na Partição" in p for p in problemas), str(problemas))
+        texto = "\n".join(arvore.status(pasta, "cl"))
+        checar("status: parte de outro repositório com veredito, e a versão por repositório",
+               "cl--front | front | aprovado" in texto and "versão do harness" in texto, texto)
     finally:
-        if (worktree / ".harness").exists():
-            (os.unlink if (worktree / ".harness").is_symlink() else os.rmdir)(worktree / ".harness")
-        subprocess.run(["git", "worktree", "remove", "--force", str(worktree)], cwd=raiz, **UTF8)
-        shutil.rmtree(raiz, ignore_errors=True)
-        shutil.rmtree(worktree.parent, ignore_errors=True)
-
-
-def worktree_de_parte() -> None:
-    print("\n=== worktree.py: criar, integrar e remover o worktree de uma parte; pipeline recusa no worktree")
-    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
-    v = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(v)
-    base = Path(tempfile.mkdtemp(prefix="worktree-"))
-    principal = base / "repo"
-    caminho = base / "repo.worktrees" / "cl--a"
-    try:
-        a, b, novo = "src/A.cs", "src/B.cs", "src/Novo.cs"
-        (principal / "src").mkdir(parents=True)
-        for rel in (a, b):
-            (principal / rel).write_text("// x\n", encoding="utf-8")
-        _git_base(principal)
-        h = principal / ".harness"
-        (h / "trabalhos").mkdir(parents=True)
-        for nome in ("worktree.py", "arvore_trabalhos.py", "validar_entrega.py"):
-            shutil.copy2(NUCLEO / nome, h / nome)
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=principal, **UTF8).stdout.strip()
-        (h / "catalogo.json").write_text(json.dumps({"geracao": {"head": head}}), encoding="utf-8")
-        (h / "sonda.py").write_text("import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).resolve()"
-                                    ".parent))\nfrom arvore_trabalhos import recusar_em_worktree\n"
-                                    "recusar_em_worktree(__file__, 'sonda')\nprint('rodou')\n", encoding="utf-8")
-        _trabalho(h, "cl", "veredito: particionado\npapel: raiz\nfilhos: [cl--a, cl--b]", "## Partição\n")
-        _parte(h, "cl--a", "na-fila", a, novo)
-        _parte(h, "cl--b", "na-fila", b, onda=1)
-
-        def wt(*args: str, cwd: Path = principal):
-            return subprocess.run([sys.executable, str(cwd / ".harness" / "worktree.py"), *args], cwd=cwd, **UTF8)
-
-        (h / "catalogo.json").write_text(json.dumps({"geracao": {"head": "0" * 40}}), encoding="utf-8")
-        r = wt("criar", "cl--a")
-        checar("criar recusa com o mapa de outro HEAD", r.returncode == 2 and "rode o" in r.stderr, r.stderr[-300:])
-        (h / "catalogo.json").write_text(json.dumps({"geracao": {"head": head}}), encoding="utf-8")
-        r = wt("criar", "cl--a")
-        registro = json.loads((h / "worktrees.json").read_text(encoding="utf-8")) if (h / "worktrees.json").exists() else {}
-        checar("criar: worktree fora do principal, .harness ligado ao do principal e registro",
-               r.returncode == 0 and (caminho / ".harness" / "catalogo.json").exists() and "cl--a" in registro,
-               r.stdout + r.stderr)
-        status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=caminho, **UTF8).stdout
-        checar("criar: o worktree nasce limpo (a ligação fica fora do git)", status.strip() == "", status)
-        checar("criar de novo recusa", wt("criar", "cl--a").returncode == 2)
-        r = wt("estado", cwd=caminho)
-        checar("chamado do worktree, o script manda ao principal", r.returncode == 2 and "checkout principal" in r.stderr,
-               r.stderr[-300:])
-        r = subprocess.run([sys.executable, ".harness/sonda.py"], cwd=caminho, **UTF8)
-        checar("pipeline chamado do worktree recusa (saída 2)",
-               r.returncode == 2 and "só roda no checkout principal" in r.stderr, r.stdout + r.stderr)
-        r = subprocess.run([sys.executable, ".harness/sonda.py"], cwd=principal, **UTF8)
-        checar("e roda no principal", r.returncode == 0 and "rodou" in r.stdout, r.stderr[-300:])
-        (caminho / a).write_text("// a da parte\n", encoding="utf-8")
-        (caminho / novo).write_text("// novo\n", encoding="utf-8")
-        r = wt("integrar", "cl")
-        checar("integrar recusa parte não concluída", r.returncode == 2 and "não concluída" in r.stderr, r.stderr[-300:])
-        _parte(h, "cl--a", "concluido", a, novo)
-        r = wt("integrar", "cl")
-        checar("integrar recusa parte sem registro de entrega", r.returncode == 2 and "entrega" in r.stderr, r.stderr[-300:])
-        v.registrar_entrega(caminho, caminho / ".harness", "cl--a")
-        r = wt("integrar", "cl", "--simular")
-        checar("--simular mostra e não copia", r.returncode == 0 and "src/A.cs" in r.stdout
-               and (principal / a).read_text(encoding="utf-8") == "// x\n", r.stdout + r.stderr)
-        r = wt("integrar", "cl")
-        checar("integrar copia para o principal, sem commit", r.returncode == 0
-               and (principal / a).read_text(encoding="utf-8") == "// a da parte\n" and (principal / novo).exists(),
-               r.stdout + r.stderr)
-        r = wt("criar", "cl--b")
-        checar("onda seguinte não nasce com a integração anterior sem commit", r.returncode == 2 and "onda anterior" in r.stderr,
-               r.stderr[-300:])
-        (caminho / a).write_text("// mexi depois\n", encoding="utf-8")
-        r = wt("integrar", "cl")
-        checar("mudança depois do fechamento recusa a integração inteira",
-               r.returncode == 2 and "depois do --fechamento" in r.stderr, r.stderr[-300:])
-        r = wt("remover", "cl--a")
-        checar("remover recusa com mudança que o principal não tem", r.returncode == 2 and "integre antes" in r.stderr,
-               r.stderr[-300:])
-        (caminho / a).write_text("// a da parte\n", encoding="utf-8")
-        (principal / a).write_text("// alguém mexeu no principal\n", encoding="utf-8")
-        r = wt("integrar", "cl")
-        checar("arquivo mexido no principal por fora recusa", r.returncode == 2 and "por fora" in r.stderr, r.stderr[-300:])
-        (principal / a).write_text("// a da parte\n", encoding="utf-8")
-        checar("repetir a integração substitui a anterior", wt("integrar", "cl").returncode == 0)
-        (caminho / b).write_text("// b não é desta parte\n", encoding="utf-8")
-        r = wt("integrar", "cl")
-        checar("arquivo fora da lista da parte recusa", r.returncode == 2 and "fora da lista" in r.stderr, r.stderr[-300:])
-        (caminho / b).write_text("// x\n", encoding="utf-8")
-        r = wt("remover", "cl--a")
-        registro = json.loads((h / "worktrees.json").read_text(encoding="utf-8"))
-        checar("remover: some o worktree e o registro, e o .harness do principal fica intacto",
-               r.returncode == 0 and not caminho.exists() and (h / "catalogo.json").exists() and "cl--a" not in registro,
-               r.stdout + r.stderr)
-    finally:
-        if (caminho / ".harness").exists():
-            (os.unlink if (caminho / ".harness").is_symlink() else os.rmdir)(caminho / ".harness")
-        subprocess.run(["git", "worktree", "remove", "--force", str(caminho)], cwd=principal, **UTF8)
         shutil.rmtree(base, ignore_errors=True)
 
 
@@ -1769,7 +1698,6 @@ if __name__ == "__main__":
     contrato_de_erro_do_plano()
     regras_arquitetura()
     arvore_de_trabalhos()
-    worktree_de_parte()
     integracao_dotnet()
     print(f"\nfalhas: {falhas}")
     raise SystemExit(1 if falhas else 0)

@@ -8,7 +8,7 @@ Um arquivo por tarefa: `<slug>.md`. O `/reuso` cria, entrevista, revisa e conduz
 
 `cancelado` é terminal alternativo.
 
-No `/reuso-granular`, o trabalho tem `papel:`. Raiz: `elaboracao → pendente → particionado → concluido`, e não autoriza escrita. Parte: `elaboracao → pendente → na-fila → aprovado → concluido`; `na-fila` é a parte aprovada que espera a vez.
+No `/reuso-granular`, o trabalho tem `papel:`. Raiz: `elaboracao → pendente → particionado → concluido`, e não autoriza escrita. Parte: `elaboracao → pendente → na-fila → aprovado → concluido`; `na-fila` é a parte aprovada que espera a onda dela; as partes da mesma onda ficam `aprovado` juntas, cada sessão nos seus arquivos.
 
 - `elaboracao`: levantamento ou lacuna aberta.
 - `pendente`: zero decisões abertas, cobertura `critério → evidência/alteração → validação` completa e arquivos fechados.

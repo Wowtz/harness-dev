@@ -31,14 +31,14 @@ Vale em **todos** os comandos. Se a ação depende de uma pendência, pare e col
 1. Com slug, registre antes `decisão: aberta` em `trabalhos/<slug>.md` (evidência e ponto de retomada).
 2. Mostre a evidência e por que código/build/teste não resolvem, e o impacto de cada opção.
 3. Pergunte com `AskUserQuestion` (opções clicáveis): até 3 alternativas + `Pular — manter aberta`; **exatamente uma pergunta**. Sem a ferramenta, texto com `A`, `B`, `C`.
-4. **Encerre a resposta** logo após: nenhuma outra ferramenta no turno, nenhuma análise, nenhuma opção executada.
-5. Na resposta, registre literal, quem e data; marque `respondida`; retome do ponto.
+4. **Nada entre a pergunta e a resposta**: nenhuma outra ferramenta, nenhuma análise, nenhuma opção executada. Com `AskUserQuestion` a resposta volta no mesmo turno; sem a ferramenta, encerre a resposta e espere.
+5. Com a resposta em mãos, o **primeiro** passo é registrá-la no trabalho (literal, quem, data, `respondida`); só depois retome do ponto. `Pular` registra que ficou aberta.
 
 Recomendação pode ser mostrada, nunca vale como resposta. Silêncio, aprovação genérica ou Autopilot não decidem. `Pular` mantém aberta: nada que dependa dela avança.
 
 **4.3 Pontos incertos.** `(otimista)`, `suspeito`, `fora-do-mapa` ou sem anotação: classifique (4.1) antes de perguntar. Hipótese irredutível: 2–3 hipóteses com evidência e o que derrubaria cada uma, depois 4.2.
 
-**4.4 Estados.** `elaboracao → pendente → aprovado → concluido` (`cancelado` é terminal). Só o humano aprova; o agente aplica a escolha na mensagem seguinte. Descoberta que muda escopo de um `aprovado` volta a `elaboracao`. Aprovação guiada completa: referência §4.4.
+**4.4 Estados.** `elaboracao → pendente → aprovado → concluido` (`cancelado` é terminal). Só o humano aprova; o agente aplica a escolha depois de registrar a resposta (4.2, passo 5). Descoberta que muda escopo de um `aprovado` volta a `elaboracao`. Aprovação guiada completa: referência §4.4.
 
 ### 5. Transversais
 Middleware, filtro, pipeline, handler de exceção, job e hubs: a anotação deles é a resposta; não abra o arquivo, salvo para alterar o próprio transversal (e aí `/impacto` antes).

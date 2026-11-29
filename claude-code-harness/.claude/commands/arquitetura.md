@@ -10,14 +10,14 @@ Fonte: `.harness/arquitetura.md`, GERADO por `python .harness/arquitetura.py` a 
 
 Topologia e saúde são opcionais. Topologia só vale como o par indivisível `topologia-repos.json` + `topologia-repos.md`, com JSON `schema_version=2` e geração local completa `{id, origem, head, dirty, catalogo_hash}` coincidente com a atual; o Markdown é resumo derivado da mesma publicação. Saúde só vale quando seu JSON traz a geração local completa atual; seu Markdown é resumo. Par topológico ausente/parcial/obsoleto não sustenta identidade multi-repo, ownership ou direção. Saúde ausente/obsoleta é `sem dados` e nunca escolhe pattern, tecnologia ou canônico.
 
-Obedeça integralmente ao **Protocolo obrigatório de decisão humana** de `CLAUDE.md`. Neste comando, perguntar significa sempre: uma pergunta, encerrar imediatamente o turno e só gravar a resposta na mensagem seguinte do humano.
+Obedeça integralmente ao **Protocolo obrigatório de decisão humana** de `CLAUDE.md`. Neste comando, perguntar significa sempre: uma pergunta, nada entre ela e a resposta, e só gravar a resposta depois que o humano a der (com `AskUserQuestion` ela volta no mesmo turno).
 
 ## Loop de perguntas — coração do comando
 Ao ser invocado sem argumento, depois do resumo, vá à seção 7 do arquivo e conduza o loop:
 1. Escolha a primeira pergunta ainda aberta — ou a primeira respondida cuja evidência mudou.
 2. Mostre a evidência, as opções e o efeito de cada escolha.
-3. Faça exatamente uma pergunta e encerre a resposta. Não rode `--responder` e não avance para a seguinte no mesmo turno.
-4. Na mensagem seguinte, aceite a resposta explícita, `não sei` ou `pula`. Só então grave uma resposta efetiva com `python .harness/arquitetura.py --responder <chave> "<valor>" --quem <nome>`; `não sei`/`pula` não gravam escolha e mantêm a pergunta aberta.
+3. Faça exatamente uma pergunta (com `AskUserQuestion`, a resposta volta no mesmo turno; sem ela, encerre a resposta). Nada entre a pergunta e a resposta: não rode `--responder` antes dela.
+4. Com a resposta em mãos, aceite a resposta explícita, `não sei` ou `pula`. Só então grave uma resposta efetiva com `python .harness/arquitetura.py --responder <chave> "<valor>" --quem <nome>`; `não sei`/`pula` não gravam escolha e mantêm a pergunta aberta.
 5. Regenere o relatório, informe em uma linha o que foi registrado e prossiga até a próxima pergunta. Ao emitir a próxima, pare novamente.
 
 Nunca grave sem resposta explícita e nunca responda pelo humano. Resposta gravada não é perguntada de novo em `/reuso` nem em `/explicar`. Ela volta em dois casos: revisão explícita via `/arquitetura` — uma decisão por turno — ou evidência alterada, marcada pelo arquivo.

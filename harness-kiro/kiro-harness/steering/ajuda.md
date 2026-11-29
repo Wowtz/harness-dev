@@ -31,6 +31,8 @@ Os passos 3 e 4 são o caminho obrigatório para escrever código: o portão de 
 
 Depois de `git pull` ou merge, regenere o mapa antes de confiar nele, nesta ordem: `python .harness/extrair.py` → `python .harness/planejar_mapeamento.py` → `python .harness/arquitetura.py`.
 
+Feature grande, emergencial ou que exige paralelismo (às vezes em mais de um repositório): `/reuso-granular <tarefa>`. Um raiz planeja e divide o trabalho em partes por arquivo; as partes rodam em sequência dentro de cada repositório, e a validação completa roda no fim, na integração. `/reuso-granular --status <raiz>` mostra onde cada parte está.
+
 ## Quando precisar
 
 - `/mapear` — aprofunda o mapa semântico quando o que você precisa ainda não foi lido. Pare no marco de suficiência; varredura completa é opcional.

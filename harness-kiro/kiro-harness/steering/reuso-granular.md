@@ -1,112 +1,150 @@
 ---
 inclusion: manual
 ---
-# /reuso-granular — dossiê raiz que se divide em partes planejadas e implementadas em sessões separadas
+# /reuso-granular — um raiz que planeja, abre e conduz partes em paralelo; validação completa no fim
+
+Para feature grande, emergencial ou que exige paralelismo, às vezes em mais de um repositório. É esporádico e tem mais
+permissão que o fluxo normal: o raiz abre e acompanha as sessões das partes e grava trabalho em todos os repositórios
+da árvore. As partes escrevem ao mesmo tempo, no mesmo checkout, cada uma só nos arquivos dela. Nenhuma parte entrega
+uma coisa completa sozinha; o todo é validado no fim, na integração.
+
+**No Kiro**, uma sessão não abre outra e a permissão de escrita não sabe qual sessão é qual parte. Por isso, aqui, as
+partes do **mesmo repositório rodam uma de cada vez**, pela `onda` e pela ordem em `filhos:`; partes de repositórios
+diferentes rodam juntas, cada uma no seu workspace. A divisão por arquivo e a validação no fim valem igual.
+
 Entrada:
-- `/reuso-granular <tarefa em linguagem de negócio>` inicia um trabalho raiz;
-- `/reuso-granular --continuar <slug-raiz> [complemento]` retoma o raiz: levantamento, portão do raiz, sincronização das partes e portão das partes;
-- `/reuso-granular --parte <slug-parte>` abre a sessão de uma parte, de planejamento ou de implementação, conforme o estado dela;
-- `/reuso-granular --integrar <slug-raiz>` integra e valida uma onda concluída e, depois da última, o todo.
-Saída: um raiz e suas partes, sem arquivo com dois donos, com o contrato entre as partes fechado no raiz, um brief de partida por sessão e, no fim, a validação integrada. O raiz não escreve código. Valem integralmente o **Protocolo obrigatório de decisão humana**, o **Preflight comum dos gerados** e o portão de escrita de `harness.md`, e o `/reuso` inteiro. Este comando acrescenta regras e troca uma só: o portão de aprovação de cada parte acontece no raiz, em lote.
+- `/reuso-granular <tarefa em linguagem de negócio>` inicia um raiz.
+- `/reuso-granular --continuar <slug-raiz> [complemento]` planeja o raiz: levantamento, forma, partição, contrato e briefs, até `pendente`.
+- `/reuso-granular --aprovar <slug-raiz>` faz o próximo portão pendente: **o do raiz primeiro**, depois o das partes.
+- `/reuso-granular --abrir <slug-raiz>` abre ou retoma as sessões da vez e registra o id de cada uma.
+- `/reuso-granular --sincronizar <slug-raiz>` traz para o raiz o que as partes decidiram e acrescentaram, e roda as checagens da partição.
+- `/reuso-granular --status <slug-raiz>` só lê: estado de cada parte (inclusive de outro repositório), decisões abertas, sessões, versão do harness por repositório e o próximo passo.
+- `/reuso-granular --responder <slug-parte> <decisão>` leva à parte uma decisão respondida no raiz.
+- `/reuso-granular --pausar <slug-raiz>` e `--retomar <slug-raiz>` param e retomam a árvore inteira.
+- `/reuso-granular --parte <slug-parte>` é a sessão de uma parte (planejamento ou implementação, conforme o estado dela).
+- `/reuso-granular --integrar <slug-raiz>` integra e valida uma onda e, depois da última, o todo.
+
+`--sincronizar`, `--abrir` e `--status` o raiz roda sozinho, sem perguntar. `--aprovar`, `--responder` e o fim de
+`--integrar` dependem sempre de resposta humana. Valem o **Protocolo obrigatório de decisão humana**, o **Preflight
+comum dos gerados** e o portão de escrita de `harness.md`, e o `/reuso` inteiro, exceto onde este comando diz outra coisa.
+Toda pergunta é uma só, em texto com as letras (`A`, `B`…, `Outro`, `Pular`), e o turno termina nela; na resposta, o primeiro passo é registrá-la.
+
 ## Vocabulário
-- **Raiz**: o trabalho que planeja o todo. **Parte**: o trabalho de um pedaço, dona exclusiva dos arquivos da lista dela.
-- **Geração é sessão, não arquivo.** A árvore de trabalhos tem dois níveis, raiz e partes. A **geração do meio** é a sessão que planeja uma parte; a **folha** é a sessão que implementa uma parte. Em duas gerações, o raiz escreve as partes prontas e as folhas só implementam. Em três, ao menos uma parte passa por uma sessão de planejamento antes da folha.
-- **Checkout da parte**: onde ela escreve e valida. É o checkout principal, ou o worktree que `python .harness/worktree.py criar <slug-parte>` cria e registra em `.harness/worktrees.json`. Parte registrada só escreve e valida no worktree dela.
+- **Raiz**: o trabalho que planeja e conduz o todo. Não escreve código.
+- **Parte**: o trabalho de um pedaço, dona exclusiva dos arquivos da lista dela.
+- **Sessão da parte**: a sessão em que se digitou `/reuso-granular --parte <slug>`. No mesmo repositório, só uma parte em `aprovado` por vez.
+- **Geração do meio**: a sessão que planeja uma parte. **Folha**: a sessão que a implementa.
+- **Onda**: partes que podem ser escritas ao mesmo tempo. A onda seguinte começa com a anterior integrada.
+
 ## O que o harness garante sozinho
-Não repita à mão o que o código já faz; confira pela saída dele.
-- O portão do Claude e o `validar_entrega.py` (saída `5`) recusam: raiz como autorização de escrita; parte com o raiz fora de `particionado` (para validar, `particionado` ou `concluido`); parte fora do checkout dela; duas partes `aprovado` no mesmo checkout; arquivo listado por duas partes.
-- A lista do raiz no validador é a união das listas das partes do repositório dele, na ordem de `filhos:`. As `Exceções estruturais`, `Alterações alheias`, `Vermelho alheio` e testes de infraestrutura das partes valem na validação do raiz sem cópia.
-- O `--fechamento` verde de uma parte grava `trabalhos/<slug-parte>.entrega.json` com o hash de cada arquivo dela. Na saída `7` de uma irmã, arquivo de parte `concluido` só passa com o conteúdo entregue; irmã `aprovado` ou `na-fila` e o raiz não somam.
-- No worktree de uma parte, pipeline (`extrair.py`, `planejar_mapeamento.py`, `arquitetura.py`, `saude.py`), curadoria de fluxo e `harness_gravar_eventos` recusam. O mapa é o do checkout principal, lido pela junção `.harness`.
-- `harness_trabalhos` sem slug mostra a árvore (raiz, partes, onda, ordem, worktree); com `secao=` lê uma seção do trabalho sem o corte de 7.000 caracteres, e o corte lista os títulos.
-## Limites declarados
-- Uma sessão não abre outra sessão nem escolhe o modelo de outra. O raiz escreve os trabalhos e os briefs, e o humano abre cada sessão no modelo indicado. Se a sessão tiver ferramenta de delegação com escolha de modelo, o raiz só a usa quando o humano pedir, e o resto do contrato não muda.
-- Só o humano aprova. Aprovar em lote é permitido, mas é resposta explícita a uma pergunta, nunca silêncio.
-- Cada trabalho mora em `.harness/trabalhos/` do repositório dos arquivos dele, e só uma sessão aberta naquele repositório o escreve. O raiz lê parte de outro repositório por `harness_trabalhos` com `raiz=`, sem escrever nela; a parte lê o raiz do mesmo jeito.
-- No Kiro, a permissão de escrita não lê a árvore: quem freia é o `validar_entrega.py` de cada unidade. O worktree é uma pasta de workspace própria, aberta pelo humano.
-- **Paralelo no mesmo repositório só com worktree.** Sem ele, as partes rodam uma de cada vez no checkout principal, pela `ordem`. Com ele, partes da mesma onda rodam juntas, cada uma no seu. O `worktree.py criar` exige o mapa gerado no HEAD da base e recusa enquanto arquivo de parte de onda anterior estiver sem commit no principal: o worktree nasce de um commit. Entre uma onda e a seguinte, o humano commita a integração (o agente não commita).
+Confira pela saída dele; não repita à mão.
+- No Kiro, a permissão de escrita não lê a árvore: quem freia é o `validar_entrega.py` (escopo, dona única, entrega). Escrever em arquivo de outra parte aparece na integração como escopo.
+- Validador: a parte valida **só a estrutura** dos arquivos dela, porque as irmãs estão escrevendo no mesmo checkout e dois builds ao mesmo tempo disputam `obj/` e `bin/`. O `--fechamento` verde da parte grava `trabalhos/<slug-parte>.entrega.json`.
+- Validador: o raiz valida a união das partes locais com build, estrutura, estilo, testes, cobertura, critérios e escopo. Arquivo de parte que mudou depois da entrega é escopo. O `--fechamento` do raiz exige toda parte local `concluido`. Arquivo listado por duas partes para tudo (saída `5`).
+- `python .harness/arvore_trabalhos.py checar <slug-raiz>`: dona única, tabela da **Partição** contra as listas das partes, todo critério com parte, acréscimos da regra 2 a copiar. `status <slug-raiz>`: a árvore inteira, com as partes de outro repositório lidas pelos `repositorios:` do raiz.
+- `harness_trabalhos` sem slug mostra a árvore (veredito, onda, ordem, sessão, decisões abertas, partes de outro repositório); com `secao=` lê só uma seção.
+- Telemetria por `python .harness/telemetria.py`; falha nunca para o trabalho.
+
+## Permissões e limites
+- O raiz escreve os briefs, e o humano abre cada sessão no modelo indicado. O raiz grava trabalho nos repositórios de `repositorios:` (criação de parte, respostas, estado) quando o workspace os alcança.
+- O raiz lê qualquer repositório da árvore e roda nele os scripts do harness (status, checagem, validação de integração).
+- Só o humano aprova, decide e commita. Aprovar em lote é permitido, mas é resposta explícita a uma pergunta.
+- Cada trabalho mora em `.harness/trabalhos/` do repositório dos arquivos dele. A parte nunca escreve no raiz nem em outra parte; o raiz escreve nas partes só o que este comando manda (criação, respostas, estado).
+- Antes de abrir parte num repositório, confira a versão do harness (`status` mostra): versões diferentes entre os repositórios param a abertura até o humano reinstalar.
+
 ## Passo zero
 Só em `/reuso-granular <tarefa>`, igual ao `/reuso`: a primeira ação é uma pergunta (A. Bugfix / B. Feature), e o turno termina nela. As partes herdam o `tipo` do raiz. Em bugfix, "corrigir no lugar" vale para a árvore inteira: nenhuma parte cria fluxo paralelo.
-## Estado
-1. `trabalhos/<slug-raiz>.md` tem `veredito`, `tipo`, `papel: raiz`, `geracoes: 2|3`, `filhos: [<slug-parte>, …]` (todas as partes, inclusive as de outro repositório) e as seções do dossiê do `/reuso`, mais **Forma da árvore**, **Partição**, **Contrato entre partes**, **Critérios em outros repositórios**, **Arquivos em outros repositórios**, **Briefs de partida**, **Aprovação das partes** e **Integração**.
-2. Cada parte é `trabalhos/<slug-raiz>--<parte>.md`, com `papel: parte`, `pai: <slug-raiz>`, `repositorio-pai: <caminho>` (quando o raiz mora em outro repositório), `onda: <n>`, `ordem: <n>` (posição na sequência do checkout), `geracao-do-meio: sim|nao`, `modelo-planejamento` (com geração do meio), `modelo-implementacao` e as seções do dossiê do `/reuso`, com a lista fechada dela em `## Arquivos autorizados`.
-3. Raiz: `elaboracao → pendente → particionado → concluido` (`cancelado` é terminal). `particionado` é o aprovado do raiz: o humano aprovou raiz e partição. Não autoriza escrita de código. O raiz fica `concluido` com a **Integração** do todo verde.
-4. Parte: `elaboracao → pendente → na-fila → aprovado → concluido` (`cancelado` é terminal). `na-fila` é a parte aprovada pelo humano que espera a vez, e não autoriza escrita. Em cada checkout há no máximo uma parte `aprovado` por vez. Rodada de descida devolve parte `concluido` a `na-fila` ou a `elaboracao`.
-5. Parte que volta a `elaboracao` por descoberta de escopo (arquivo existente, contrato ou critério fora dela) devolve o raiz a `elaboracao`, porque a partição deixou de valer. Decisão local que cabe nos arquivos da parte não devolve o raiz.
-6. O raiz não tem `## Arquivos autorizados`: a lista dele é a das partes. `Critérios de aceite` aparece uma vez, como título da própria seção, e nenhuma linha anterior começa com esse nome, porque o validador lê a primeira linha que começa assim.
-## Levantamento do raiz
-Faça o levantamento completo do `/reuso`: preflight, vocabulário, busca, nós, procedência, receitas, fluxo forward de toda porta, impacto de todo contrato, matriz de testes e reforma medida por `estrutura_codigo.py`. O raiz precisa enxergar o todo para dividir; parte planejada sem esse levantamento herda a cegueira.
-Tarefa que atravessa repositórios (front e back): consulte `harness_topologia` e `harness_repos` e levante o outro repositório pelas mesmas ferramentas com `raiz=`, só leitura. Repositório sem harness vai para **Não está no mapa**, e o contrato com ele sai só do lado mapeado, com essa limitação escrita. O raiz mora no repositório da sessão em que nasce; abra-o no repositório dono do contrato (o back, quando o front consome o back).
-## Forma da árvore (decidida com números, não por gosto)
-Meça e registre em **Forma da árvore**:
-- `N_arquivos`: arquivos autorizados, de produção e de teste, em todos os repositórios;
-- `N_partes`: partes da partição proposta;
-- por parte: repositório, checkout (principal ou worktree), arquivos, arquivos que o raiz ainda não abriu, decisões locais abertas, arquivos com reforma ainda não desenhada, portas e contratos tocados.
-Regras:
-1. **Sem árvore** quando `N_arquivos ≤ 8` ou `N_partes = 1`: retire `papel`, `geracoes` e `filhos`, escreva `## Arquivos autorizados` no próprio trabalho, registre o motivo em **Forma da árvore** e siga o `/reuso` deste ponto; o levantamento feito vale.
-2. **A parte desce direto para a folha** quando o raiz consegue escrevê-la no formato completo do `/reuso` (lista fechada, matriz de testes, reforma desenhada, critérios com teste, contrato de erro quando houver porta, fotografia), sem decisão local aberta e sem abrir arquivo além dos que já abriu.
-3. **A parte ganha geração do meio** quando tem levantamento que o raiz não fez: mais de seis arquivos a abrir, decisão local, ou reforma acima da régua ainda não desenhada. Parte em outro repositório também ganha, porque o raiz não escreve lá.
-4. `geracoes: 2` quando nenhuma parte tem geração do meio; `geracoes: 3` quando alguma tem.
-5. **Modelo por papel**, recomendado com o motivo:
-   - raiz: o mais forte disponível (hoje, Opus), porque partição, contrato entre partes e condução das decisões são onde um erro se espalha pela árvore. O médio só com `N_partes ≤ 3` e sem contrato entre partes, com o motivo registrado;
-   - geração do meio: o médio (hoje, Sonnet);
-   - folha: o menor (hoje, Haiku), só quando a parte traz, para cada tipo novo, o esqueleto de `harness_receita <papel> nome=<Novo>`; para cada arquivo estendido, o exemplar; e para cada critério, o caso de teste escrito. Faltando um deles, a folha roda no médio: folha que precisaria decidir forma sobe um nível.
-6. **Worktree** só para partes da mesma onda e do mesmo repositório que o humano quer em paralelo. Recomende quando houver duas ou mais partes assim, cada uma com build e testes próprios demorados; senão, sequência no principal.
-7. A forma é decisão humana só na fronteira, quando um arquivo ou uma parte a mais ou a menos muda a regra aplicada. Fora disso é mecânica: siga e registre.
-## Partição (o que garante zero conflito de arquivo)
-1. **Cada arquivo autorizado pertence a exatamente uma parte**, a dona dele. Arquivo de teste vai para a parte do arquivo de produção que ele testa.
-2. **Arquivo de ponto único** (composition root, `DbContext`, migration, catálogo de enum, mapeamento compartilhado, configuração) tem uma dona só. As outras partes recebem o que ele expõe pelo **Contrato entre partes**, nunca editando o arquivo.
-3. **Agrupe por acoplamento, não por camada.** Pelo `harness_impacto`, arquivos com dependente de primeiro nível em comum e mudança na mesma assinatura ficam na mesma parte. A divisão inicial é front | back núcleo (regra, agregado, command, handler) | back periferia (DTO, mapping, configuração, migration, registro), e o acoplamento medido corrige essa divisão.
-4. **Ondas.** Parte que consome um tipo que precisa existir para compilar (interface, DTO, enum, coluna) entra na onda seguinte à da dona, ou a criação do tipo vira parte própria na onda 0. Consumir só contrato escrito entre repositórios (rota, verbo, JSON) não pede onda seguinte: o consumidor implementa contra a forma do contrato. Na mesma onda, partes de repositórios diferentes rodam em paralelo; as do mesmo repositório, em sequência pela `ordem` ou em paralelo com worktree. Uma onda só começa com a anterior integrada.
-5. **Critérios.** Os ids (`C1`…) são únicos no raiz, e todo critério pertence a ao menos uma parte, com o mesmo id e o mesmo texto. Critério que depende dos dois lados (tela e API) vira dois, um por repositório, porque cada um precisa de teste que o cite no repositório onde é provado.
-6. Partição que não fecha nesses termos, com um arquivo que duas partes precisam editar de verdade, junta as duas partes em uma. Não vira exceção.
-7. **Onde fica cada lista.** Cada parte tem a sua em `## Arquivos autorizados`. O raiz tem em **Partição** a tabela `arquivo | parte dona` de todo arquivo, e em `## Arquivos em outros repositórios` as listas das partes de outro repositório. `## Critérios de aceite` do raiz traz só os critérios provados no repositório dele, e `## Critérios em outros repositórios` os demais, com repositório e parte.
-8. **Checagens da partição**, refeitas a cada sincronização: (a) a tabela de **Partição** do raiz bate com as listas das partes; (b) todo critério tem parte; (c) todo elemento compartilhado está no **Contrato entre partes**, com dona e onda. A interseção vazia o validador confere sozinho; as outras três são suas.
+
+## Estado e tamanho do raiz
+1. `trabalhos/<slug-raiz>.md` tem `veredito`, `tipo`, `papel: raiz`, `geracoes: 2|3`, `filhos: [<slug-parte>, …]` (todas, inclusive de outro repositório), `repositorios: [<caminho>, …]` (os outros repositórios da árvore) e, quando pausado, `pausado: <quem> | <data> | <motivo>`.
+2. **O raiz começa por `## Estado atual`**, curto (até ~60 linhas): veredito, onda em curso, tabela `parte | repositório | veredito | sessão`, decisões abertas e próximo passo. Depois vêm as seções do dossiê do `/reuso`, mais **Forma da árvore**, **Partição**, **Contrato entre partes**, **Critérios em outros repositórios**, **Arquivos em outros repositórios**, **Briefs de partida**, **Sessões**, **Aprovação das partes** e **Integração**.
+3. **Histórico fora do raiz.** Decisão respondida já aplicada, rodada de integração encerrada e sincronização antiga vão para `trabalhos/historico/<slug-raiz>.md` (só acrescente). O raiz guarda o que vale agora; leia-o por seção (`harness_trabalhos <slug> secao=estado`), nunca inteiro sem motivo.
+4. Cada parte é `trabalhos/<slug-raiz>--<parte>.md`, com `papel: parte`, `pai: <slug-raiz>`, `repositorio-pai: <caminho>` (quando o raiz mora em outro repositório), `onda: <n>`, `geracao-do-meio: sim|nao`, `modelo-planejamento` (com geração do meio), `modelo-implementacao` e as seções do dossiê do `/reuso`, com a lista fechada dela em `## Arquivos autorizados`.
+5. Raiz: `elaboracao → pendente → particionado → concluido` (`cancelado` é terminal). `particionado` é o aprovado do raiz e não autoriza código.
+6. Parte: `elaboracao → pendente → na-fila → aprovado → concluido` (`cancelado` é terminal). `na-fila` espera a onda dela; as partes de uma onda passam juntas a `aprovado`. Rodada de descida devolve parte `concluido` a `na-fila` ou a `elaboracao`.
+7. Parte que volta a `elaboracao` por descoberta de escopo (arquivo existente, contrato ou critério fora dela) devolve o raiz a `elaboracao`. Decisão local que cabe nos arquivos da parte não devolve.
+8. O raiz não tem `## Arquivos autorizados`: a lista dele é a das partes. `Critérios de aceite` aparece uma vez, como título da própria seção.
+
+## Levantamento do raiz (`<tarefa>` e `--continuar`)
+Faça o levantamento completo do `/reuso`: preflight, vocabulário, busca, nós, procedência, receitas, fluxo forward de toda porta, impacto de todo contrato, matriz de testes e reforma medida por `estrutura_codigo.py` (teste fica fora da régua, como no validador). O raiz precisa enxergar o todo para dividir.
+Tarefa que atravessa repositórios: `harness_topologia` e `harness_repos`, e o outro repositório pelas mesmas ferramentas com `raiz=`. Repositório sem harness vai para **Não está no mapa**. Abra o raiz no repositório dono do contrato (o back, quando o front consome o back) e liste os outros em `repositorios:`.
+
+## Forma da árvore (com números)
+Registre em **Forma da árvore** `N_arquivos`, `N_partes` e, por parte: repositório, onda, arquivos, arquivos que o raiz ainda não abriu, decisões locais abertas, reforma ainda não desenhada, portas e contratos tocados.
+1. **Sem árvore** quando `N_arquivos ≤ 8` ou `N_partes = 1`: retire `papel`, `geracoes`, `filhos` e `repositorios`, escreva `## Arquivos autorizados` no próprio trabalho e siga o `/reuso`.
+2. **A parte desce direto para a folha** quando o raiz consegue escrevê-la no formato completo do `/reuso`, sem decisão local aberta e sem abrir arquivo além dos que já abriu.
+3. **A parte ganha geração do meio** com mais de seis arquivos a abrir, decisão local ou reforma acima da régua não desenhada. Parte em outro repositório também.
+4. `geracoes: 2` sem geração do meio; `geracoes: 3` com alguma.
+5. **Modelo por papel**, com o motivo: raiz no mais forte (hoje Opus); geração do meio no médio (hoje Sonnet); folha no menor (hoje Haiku) só quando a parte traz, para cada tipo novo, o esqueleto de `harness_receita <papel> nome=<Novo>` **ou, sem receita para o papel, o exemplar do repositório (`arquivo:linha`) ou o `harness_exemplo` com a forma escrita**; para cada arquivo estendido, o exemplar; e para cada critério, o caso de teste. Faltando um deles, a folha roda no médio.
+6. **Paralelo entre repositórios, sequência dentro de um.** Partes da mesma onda em repositórios diferentes rodam juntas; no mesmo repositório, uma de cada vez, pela ordem em `filhos:`. A divisão por arquivo continua: é ela que deixa a validação para o fim.
+7. A forma é decisão humana só na fronteira; fora disso é mecânica: siga e registre.
+
+## Partição (zero arquivo com duas donas)
+1. **Cada arquivo autorizado pertence a exatamente uma parte.** Teste vai com o arquivo de produção que testa.
+2. **Arquivo de ponto único** (composition root, `DbContext`, migration, catálogo de enum, mapeamento compartilhado, configuração, rotas do front) tem uma dona só; as outras recebem o que ele expõe pelo **Contrato entre partes**. Prefira dá-lo a uma parte pequena da onda 0, ou à última onda.
+3. **Agrupe por acoplamento, não por camada.** Pelo `harness_impacto`, arquivos com dependente de primeiro nível em comum e mudança na mesma assinatura ficam na mesma parte.
+4. **Ondas.** Parte que precisa de um tipo existente para compilar (interface, DTO, enum, coluna) entra na onda seguinte à da dona, ou a criação do tipo vira parte própria na onda 0. Consumir só contrato escrito (rota, verbo, JSON) não pede onda seguinte.
+5. **Critérios.** Ids (`C1`…) únicos no raiz; todo critério pertence a ao menos uma parte, com o mesmo id e texto. Critério que depende dos dois lados vira dois, um por repositório.
+6. Arquivo que duas partes precisam editar de verdade junta as duas partes em uma. Não vira exceção.
+7. A **Partição** do raiz tem a tabela `| arquivo | parte |` de todo arquivo; `## Arquivos em outros repositórios`, as listas das partes de lá.
+8. **Checagens por script**, a cada sincronização: `python .harness/arvore_trabalhos.py checar <slug-raiz>`. O contrato entre partes (todo elemento compartilhado com dona e onda) é conferência sua.
+
 ## Contrato entre partes
-Uma linha por elemento compartilhado: `elemento | parte dona | partes consumidoras | forma exata (assinatura, campos e tipos, rota+verbo, forma serializada JSON com casing) | critérios (C…) | onda`. Inclui o contrato com o front: corpo, resposta, envelope e o `## Contrato de erro` do raiz. A parte consumidora trata a forma escrita aqui como verdade e não a redesenha; divergência descoberta é escopo e volta ao raiz. A forma vem do mapa ou do código aberto, nunca de suposição, e elemento público novo (rota, tópico, contrato) é decisão humana, como no `/reuso`. Parte que cria ou toca porta HTTP ou validação de entrada copia o `## Contrato de erro` do raiz, porque o `--fechamento` dela o exige.
+Uma linha por elemento compartilhado: `elemento | parte dona | partes consumidoras | forma exata (assinatura, campos e tipos, rota+verbo, JSON com casing) | critérios | onda`. Inclui o contrato com o front e o `## Contrato de erro` do raiz. A consumidora implementa contra a forma escrita aqui, mesmo antes de a dona terminar, e não a redesenha; divergência é escopo e volta ao raiz. Elemento público novo é decisão humana.
+
 ## Briefs de partida
-Para cada sessão que o humano vai abrir, escreva em **Briefs de partida** e mostre no chat:
-- slug, sessão (planejamento ou implementação), repositório, checkout, onda, `ordem` e modelo recomendado com o motivo;
-- para implementação em worktree, o comando que o humano roda antes no checkout principal: `python .harness/worktree.py criar <slug-parte>` (ele imprime a pasta);
-- o comando exato, `/reuso-granular --parte <slug-parte>`, numa sessão aberta no checkout da parte (no worktree, a pasta dele como workspace);
-- de que partes depende, que onda precisa estar integrada e que parte do mesmo checkout precisa estar `concluido` antes;
-- para parte de outro repositório, o caminho do raiz e o que a sessão precisa para criar o próprio trabalho: lista, critérios com o texto, linhas do contrato, e os nós e a fotografia que o raiz levantou.
-A sessão de planejamento de uma parte da onda `n+1` só abre com a onda `n` integrada, para a fotografia dela nascer sobre o código já escrito. Planejamento roda sempre no checkout principal; o worktree nasce para implementar.
+Para cada sessão, em **Briefs de partida**: slug, sessão (planejamento ou implementação), repositório (pasta), onda, modelo e motivo, o prompt exato (`/reuso-granular --parte <slug-parte>`), de que partes depende e que onda precisa estar integrada, e, para parte de outro repositório, o que a sessão precisa para criar o trabalho (lista, critérios, linhas do contrato, nós e fotografia que o raiz levantou). O raiz pode criar ele mesmo o trabalho da parte no outro repositório.
+
+## Aprovação (`--aprovar`)
+1. **Ordem: o raiz pendente vem antes de qualquer parte.** Com raiz e partes pendentes ao mesmo tempo, a pergunta deste turno é o portão do raiz.
+2. O raiz fecha como o `/reuso` (zero lacunas, critérios em EARS, cobertura dos critérios, matriz, reforma, contrato de erro, constituição, fotografia) mais `arvore_trabalhos.py checar` limpo, a **Forma da árvore** com os números e um brief por sessão.
+3. **Portão do raiz** (uma pergunta): A. Aprovar raiz e partição / B. Solicitar ajustes / C. Manter pendente / D. Cancelar / Outro / Pular. Aprovar o raiz não aprova parte nenhuma. Registrada a resposta: `veredito: particionado`, `aprovação: <quem> | <data> | portão do raiz`; crie as partes (as que descem direto, completas e `pendente`; as de geração do meio, em `elaboracao`), inclusive as de outro repositório.
+4. **Portão das partes** (uma pergunta, com parte `pendente` e o raiz já `particionado`): revisão compacta de cada uma (lista, acréscimos da regra 2, critérios, reforma, matriz, modelo) e: A. Aprovar todas / B. Aprovar estas e ajustar aquelas / C. Manter pendentes / Outro / Pular. Registre em **Aprovação das partes** `slug | resposta literal | quem | data`; nas partes aprovadas, `veredito: na-fila` e a linha `aprovação:`. Parte a ajustar volta a `elaboracao`.
+
+## Abrir as sessões (`--abrir`)
+1. `status` primeiro: raiz `particionado`, não pausado, mesma versão do harness nos repositórios da vez.
+2. **A vez:** a onda mais baixa ainda não integrada; dentro dela, por repositório, a primeira parte pela ordem em `filhos:` que não está `concluido`. Ela passa de `na-fila` a `aprovado` (registre a troca). Partes em `elaboracao` abrem para planejamento.
+3. Mostre ao humano, por parte da vez, o brief e o prompt (`/reuso-granular --parte <slug-parte>`), a pasta e o modelo. Registre em **Sessões** `parte | repositório | aberta em` quando o humano disser que abriu.
+
 ## Sessão da parte (`--parte <slug-parte>`)
-1. Leia o raiz antes de tudo (`harness_trabalhos <slug-raiz>` com `secao=`): critérios da parte, **Contrato entre partes**, **Partição** e **Aprovação das partes**. Raiz fora de `particionado`: diga o estado e pare.
-2. Parte de outro repositório ainda sem trabalho: crie `trabalhos/<slug-parte>.md` no repositório desta sessão, a partir do brief, com `veredito: elaboracao`.
-3. Se a sessão sabe o próprio modelo e ele difere do recomendado no brief, diga em uma linha e siga: a recomendação é do raiz, a escolha é do humano.
-4. `harness_preflight` diz o checkout. Num worktree, confira que ele é desta parte; não é: diga qual parte ele serve e pare.
-5. Siga pelo estado da parte:
-   - `elaboracao` (planejamento, no principal): leia o texto instalado do `/reuso` (`~/.kiro/steering/reuso.md`, ou `$KIRO_HOME/steering/reuso.md`) e siga-o como `--continuar <slug-parte>`, com as Regras da parte, até `pendente`, sem o portão de aprovação dele. Encerre indicando `/reuso-granular --continuar <slug-raiz>` na sessão do raiz.
-   - `pendente`: se **Aprovação das partes** do raiz já registra a aprovação desta parte, escreva `veredito: na-fila` e `aprovação: <resposta literal> | <quem> | <data> | portão das partes de <slug-raiz>` e siga como `na-fila`; senão, indique o portão no raiz e encerre.
-   - `na-fila`: confira a vez. A onda anterior está integrada (**Integração** do raiz); no checkout principal, toda parte de `ordem` menor da mesma onda está `concluido` e nenhuma outra parte está `aprovado`; no worktree, ele existe e é desta parte. Na vez, escreva `veredito: aprovado`, registre a troca e siga como `aprovado`; fora dela, diga por quem espera e encerre.
-   - `aprovado` (implementação): leia o texto instalado do `/implementar` (`~/.kiro/steering/implementar.md`) e siga-o como `/implementar <slug-parte>`, com as Regras da parte. Finding de rodada de descida registrado na parte entra como a primeira unidade.
-   - `concluido`: se a **Integração** do raiz traz finding desta parte ainda não aplicado, copie-o para a parte com a saída e o trecho, aplique o destino registrado e siga pelo novo estado. Se pede revalidação desta parte, rode `python .harness/validar_entrega.py --trabalho <slug-parte> --unidade revalidacao-r<k> --nova-unidade --fechamento`, sem mudar código, e registre a saída no bastão. Senão, mostre o bastão e, com a onda inteira concluída, indique `/reuso-granular --integrar <slug-raiz>` na sessão do raiz.
-## Regras da parte (planejamento e implementação)
-1. A parte não acrescenta arquivo existente à lista. Arquivo existente fora dela, contrato diferente do **Contrato entre partes** ou critério que não cabe nela é descoberta de escopo: registre `decisão: aberta` na parte, volte-a a `elaboracao`, indique `/reuso-granular --continuar <slug-raiz>` e pare.
-2. No planejamento, arquivo **novo** (ausente no HEAD) que o desenho ou a reforma da parte cria entra na lista dela sem voltar ao raiz, desde que fique numa pasta onde a parte já tem arquivo, que nenhuma outra parte liste o mesmo caminho e que registrá-lo não exija editar ponto único de outra parte. O raiz mostra o acréscimo no portão das partes.
-3. Decisão que só afeta arquivos da parte é perguntada e respondida na sessão dela (protocolo 4.2) e fica registrada nela. Decisão que afeta o contrato, outra parte ou a partição sobe: registre `decisão: aberta` na parte, indique o raiz e pare.
-4. A parte nunca escreve no raiz nem em outra parte.
-5. **Revalidação prevista.** Na revalidação do `/implementar`, hash diferente em símbolo de arquivo de outra parte já `concluido`, com a forma nova igual à do **Contrato entre partes**, é a mudança prevista: registre a comparação com a linha do contrato e siga. Forma diferente é descoberta de escopo (regra 1).
-6. **No worktree**, o fechamento do `/implementar` muda: atualize anotações, regras e fluxos no `.harness` (ele é o do principal), mas não rode o pipeline, que recusa ali; ele roda no principal depois da integração. Lacuna de fluxo que pediria `harness_curar_aresta` vira nota no trabalho da parte. O resto do fechamento vale inteiro.
-7. A folha termina com o `/implementar` completo no checkout dela: `--fechamento` com saída `0` (que grava a entrega), `veredito: concluido` e bastão (pronto | falta | assumido), com a linha final do `--fechamento` copiada no bastão. Arquivo da parte alterado depois do fechamento invalida a entrega: rode o `--fechamento` de novo.
-## Sincronização do raiz (`--continuar`, depois do portão do raiz)
-1. Leia cada parte (`harness_trabalhos` sem slug mostra a árvore) e copie para o raiz as decisões respondidas, os arquivos novos da regra 2 na tabela de **Partição** e o estado. Declarações humanas das partes locais não precisam de cópia: o validador as lê.
-2. Refaça as checagens da partição. Checagem que falha, ou parte que voltou a `elaboracao` por escopo, devolve o raiz a `elaboracao`.
-3. Com partes em `pendente`, siga para o portão das partes.
-## Aprovação
-1. O raiz fecha como o `/reuso` (zero lacunas, critérios em EARS, cobertura dos critérios, matriz, reforma, contrato de erro, checagem da constituição, fotografia) e acrescenta as checagens da partição, a **Forma da árvore** com os números, checkout, modelo e motivo por parte, e um brief completo por sessão.
-2. **Portão do raiz** (uma pergunta): A. Aprovar raiz e partição / B. Solicitar ajustes / C. Manter pendente / D. Cancelar / Outro / Pular. Aprovar o raiz não aprova parte nenhuma. Na mensagem seguinte ao A: escreva `veredito: particionado` e `aprovação: <quem> | <data> | portão do raiz`; crie as partes do repositório do raiz (as que descem direto, completas e em `pendente`; as de geração do meio, em `elaboracao` com o que o raiz levantou); mostre os briefs. Parte de outro repositório nasce na sessão dela. Com parte já `pendente`, a pergunta deste turno é o portão das partes.
-3. **Portão das partes** (uma pergunta, sempre que houver parte `pendente`): mostre a revisão compacta de cada uma (lista, acréscimos da regra 2, critérios, reforma, matriz, checkout, modelo) e pergunte: A. Aprovar todas / B. Aprovar estas e ajustar aquelas (o humano lista) / C. Manter pendentes / Outro / Pular. Na mensagem seguinte, registre em **Aprovação das partes** `slug | resposta literal | quem | data`. Nas partes do repositório do raiz, escreva `veredito: na-fila` e a linha `aprovação:`; as de outro repositório aplicam na própria sessão. Parte a ajustar volta a `elaboracao` com o ajuste registrado. Mostre a ordem de partida: por checkout, a primeira parte da onda, o `worktree.py criar` quando houver e o comando da sessão.
-## Integração (`--integrar <slug-raiz>`, no checkout principal)
-1. Confira que toda parte da onda está `concluido`, em cada repositório. Faltando alguma, diga qual e encerre.
-2. **Partes com worktree.** `python .harness/worktree.py integrar <slug-raiz> --onda <n>` copia para o principal, sem commit, o que cada uma mudou. Ele recusa tudo, sem cópia pela metade, quando: arquivo mudado fora da lista da parte; arquivo mudado em duas partes; conteúdo diferente do entregue no `--fechamento`; arquivo do principal mexido por fora. Recusa por conflito entre partes prova falha de partição: o raiz volta a `elaboracao`. Recusa por arquivo mexido no principal: mostre e pergunte ao humano (protocolo 4.2).
-3. **Repositório do raiz.** Onda intermediária: `python .harness/validar_entrega.py --trabalho <slug-raiz> --unidade onda-<n>-r<k>`; os arquivos das ondas seguintes ainda não existem e saem como nota. Última onda: `python .harness/validar_entrega.py --trabalho <slug-raiz> --unidade integracao-r<k> --fechamento`, até a saída `0`. `k` é a rodada de descida, a partir de 0, e `--nova-unidade` entra só na primeira validação de cada `k`. Com a validação verde, rode o pipeline no principal (`extrair.py` → `planejar_mapeamento.py` → `arquitetura.py`).
-4. **Outros repositórios.** A prova é o `--fechamento` com saída `0` no bastão de cada parte. O da última `ordem` roda com todas as outras do repositório concluídas, e por isso o build e a bateria completa dele cobrem o repositório inteiro. Com worktree lá, a sessão daquele repositório integra e valida do mesmo jeito. Se uma parte reabre e fecha depois disso, registre em **Integração** o pedido de revalidação da última parte e inclua no brief da rodada a sessão dela (`/reuso-granular --parte <slug>` em `concluido`).
-5. **Contrato entre repositórios.** Com os pipelines dos dois lados em dia, toda linha do contrato que cruza repositórios aparece ligada no mapa: HTTP com chamada e endpoint ligados, mesma rota e verbo dos dois lados (`harness_topologia`, `harness_impacto_federado`); mensageria com `publica-em` + `consome-de` no mesmo canal. Sem ligação no mapa, leia os dois lados no `arquivo:linha` e registre a prova, porque o mapa afirma presença, nunca ausência. Forma diferente da do contrato é erro da parte cujo lado diverge.
-6. Cada erro vai para a parte dona do arquivo onde ele aparece. Registre em **Integração** `parte | rodada | saída e trecho | destino`, com destino `na-fila` (correção dentro da lista) ou `elaboracao` (escopo, e o raiz volta junto). Nas partes do repositório do raiz, abra o finding nela e aplique o destino; as de outro repositório o aplicam na própria sessão. A correção de parte com worktree volta a ser feita no worktree dela, e a integração repetida substitui a cópia anterior. Gere o brief da nova rodada só para as partes atingidas.
-7. No máximo três rodadas de descida por parte. Na quarta, o problema não está na folha: replaneje a parte ou a partição no raiz e pergunte ao humano (protocolo 4.2).
-8. Onda verde: registre em **Integração** `onda <n> integrada | data | comando | saída`, peça ao humano o commit da onda quando a seguinte usar worktree, e mostre os briefs da onda seguinte. Última onda verde: `veredito: concluido` no raiz, e liste os worktrees a remover (`python .harness/worktree.py remover <slug-parte>`, que recusa enquanto o principal não tiver o conteúdo do worktree).
+1. Leia o raiz por seção (`harness_trabalhos <slug-raiz> secao=...`): estado atual, critérios da parte, **Contrato entre partes**, **Partição**. Raiz fora de `particionado` ou pausado: diga e pare.
+2. Parte de outro repositório ainda sem trabalho: crie `trabalhos/<slug-parte>.md` aqui, a partir do brief, em `elaboracao`.
+3. Modelo diferente do brief: diga em uma linha e siga.
+4. Pelo estado:
+   - `elaboracao` (planejamento): siga o texto instalado do `/reuso` (`~/.kiro/steering/reuso.md`, ou `$KIRO_HOME/steering/reuso.md`) como `--continuar <slug-parte>`, com as Regras da parte, até `pendente`, sem o portão de aprovação dele. Encerre indicando `/reuso-granular --aprovar <slug-raiz>` no raiz.
+   - `pendente`: se **Aprovação das partes** do raiz já a aprova, escreva `na-fila` e a linha `aprovação:` e siga; senão, indique o portão no raiz e encerre.
+   - `na-fila`: a vez dela ainda não chegou. Diga qual onda falta integrar ou qual parte do repositório vem antes, e encerre.
+   - `aprovado` (implementação): siga o texto instalado do `/implementar` (`~/.kiro/steering/implementar.md`) como `/implementar <slug-parte>`, com as Regras da parte. O validador roda só a estrutura nesta parte; não tente build nem testes aqui.
+   - `concluido`: finding de integração ainda não aplicado nesta parte vira a primeira unidade; senão, mostre o bastão.
+
+## Regras da parte
+1. A parte não acrescenta arquivo existente à lista. Arquivo existente fora dela, contrato diferente do **Contrato entre partes** ou critério que não cabe nela é escopo: `decisão: aberta` na parte, volte a `elaboracao` e pare.
+2. No planejamento, arquivo **novo** (ausente no HEAD) entra na lista dela sem voltar ao raiz se ficar numa pasta onde a parte já tem arquivo, nenhuma outra parte o listar e registrá-lo não exigir editar ponto único de outra parte. O `checar` mostra o acréscimo ao raiz.
+3. Decisão que só afeta arquivos da parte é perguntada na sessão dela e fica nela. Decisão que afeta contrato, outra parte ou a partição sobe: `decisão: aberta` na parte, e pare; o raiz a pega no `--sincronizar`.
+4. **O arquivo da irmã pode não existir ainda.** Código que usa um elemento do **Contrato entre partes** implementa contra a forma escrita, não contra o que está no disco agora.
+5. A folha termina com o `/implementar` no checkout dela: `--fechamento` com saída `0` (estrutura e entrega), `veredito: concluido` e bastão (pronto | falta | assumido). Arquivo da parte alterado depois do fechamento invalida a entrega: rode o `--fechamento` de novo.
+6. Fechamento sem pipeline: a parte não roda `extrair.py` nem `arquitetura.py`; lacuna de fluxo vira nota na parte. O pipeline roda na integração.
+
+## Sincronização (`--sincronizar`)
+1. Leia cada parte (`status`; de outro repositório pelos `repositorios:`). Copie para o raiz as decisões que subiram, os estados e os acréscimos da regra 2 na tabela da **Partição**; atualize **Estado atual** e mova o que já foi aplicado para o histórico.
+2. Rode `python .harness/arvore_trabalhos.py checar <slug-raiz>`. Problema, ou parte que voltou a `elaboracao` por escopo, devolve o raiz a `elaboracao`.
+3. Decisão que subiu é pergunta ao humano no raiz (protocolo 4.2); a resposta volta à parte por `--responder`.
+
+## Responder (`--responder <slug-parte> <decisão>`)
+Com a resposta registrada no raiz, escreva na parte, na decisão aberta correspondente: `respondida: <resposta literal> | <quem> | <data> | origem: <slug-raiz> → <título da decisão no raiz>`. A parte confere a origem lendo o raiz. Avise o humano para retomar a sessão da parte.
+
+## Pausar e retomar
+- `--pausar <slug-raiz>`: escreva `pausado: <quem> | <data> | <motivo>` no raiz e avise o humano das sessões abertas. Parte não segue com o raiz pausado.
+- `--retomar <slug-raiz>`: preflight e `status` em todos os repositórios (versão do harness igual, mapa em dia), releia a fotografia técnica do raiz contra o código atual e mostre o que mudou; sem divergência, retire `pausado:`. Divergência que muda contrato, arquivos ou escopo volta o raiz a `elaboracao`.
+
+## Integração (`--integrar <slug-raiz>`, no repositório do raiz)
+1. Toda parte da onda `concluido`, em cada repositório (`status`). Faltando alguma, diga qual e encerre.
+2. **Repositório do raiz.** Onda intermediária: `python .harness/validar_entrega.py --trabalho <slug-raiz> --unidade onda-<n>-r<k>`; os arquivos das ondas seguintes ainda não existem e saem como nota. Última onda: `--unidade integracao-r<k> --fechamento`, até a saída `0`. `--nova-unidade` só na primeira validação de cada `k`. Verde: pipeline (`extrair.py` → `planejar_mapeamento.py` → `arquitetura.py`).
+3. **Outros repositórios.** O raiz roda lá `python <repositório>/.harness/validar_entrega.py --raiz <repositório> --trabalho <uma parte de lá> --integracao` (com `--fechamento` na última onda): integra as partes daquele repositório com a cascata completa.
+4. **Contrato entre repositórios.** Com os pipelines em dia, toda linha do contrato que cruza repositórios aparece ligada no mapa (HTTP: rota e verbo nos dois lados; mensageria: `publica-em` + `consome-de`). Sem ligação, leia os dois lados no `arquivo:linha` e registre a prova.
+5. Cada erro vai para a parte dona do arquivo. Registre em **Integração** `parte | rodada | saída e trecho | destino` (`na-fila` para correção na lista, `elaboracao` para escopo, e o raiz volta junto) e gere o brief só das partes atingidas.
+6. No máximo três rodadas de descida por parte; na quarta, replaneje a parte ou a partição e pergunte ao humano.
+7. Onda verde: registre `onda <n> integrada | data | comando | saída` e mostre ao humano o que commitar (o agente não commita). Abra a onda seguinte com `--abrir`. Última onda verde: `veredito: concluido` no raiz.
+
 ## Encerrar
-Bastão no raiz: o que ficou pronto por parte | o que falta | o que foi assumido sem confirmar. Em `telemetria.md`, com as colunas do cabeçalho: as linhas que o `/reuso` e o `/implementar` de cada parte já escrevem levam no campo `task` o texto `<slug-parte> (parte, <planejamento|implementação>, modelo <m>, checkout <principal|worktree>, rodadas de descida: <n>)`; o raiz escreve a dele com `<slug-raiz> (raiz, gerações: <n>, partes: <n>, worktrees: <n>, modelos)` e o total de perguntas a pessoas da árvore inteira. Esses números calibram depois as regras de forma.
+Bastão no raiz: pronto por parte | o que falta | o que foi assumido sem confirmar. Telemetria, uma linha por sessão, com `python .harness/telemetria.py`: as partes usam `task="<slug-parte>" papel=parte sessao=planejamento|implementacao modelo=<m> rodadas_descida=<n>` além dos campos do `/reuso` e do `/implementar`; o raiz, `task="<slug-raiz>" papel=raiz geracoes=<n> partes=<n> ondas=<n> modelos=<lista> perguntas=<total da árvore>`. Esses números calibram as regras de forma.

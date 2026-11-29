@@ -244,7 +244,7 @@ def entrega(pasta: Path, slug: str) -> dict | None:
 
 # ---------------------------------------------------------------- status e checagens (linha de comando)
 def _secao(texto: str, titulo: str) -> str:
-    achado = re.search(rf"^#+\s*{titulo}\b.*?$(.*?)(?=^#+\s|\Z)", texto, flags=re.MULTILINE | re.DOTALL | re.IGNORECASE)
+    achado = re.search(rf"^#+\s*{titulo}.*?$(.*?)(?=^#+\s|\Z)", texto, flags=re.MULTILINE | re.DOTALL | re.IGNORECASE)
     return achado.group(1) if achado else ""
 
 

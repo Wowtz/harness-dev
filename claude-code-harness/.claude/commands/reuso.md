@@ -18,13 +18,13 @@ Saída: dossiê fechado e decisão de aprovação conduzida no chat, sem tocar e
 
 Pergunte sempre, mesmo quando a tarefa parecer óbvia; pode mostrar sua leitura como recomendação, mas ela não vale como resposta. `Pular` não é resposta: sem tipo, o trabalho não sai de `elaboracao`.
 
-Na mensagem seguinte, crie o trabalho (passo 1 abaixo) já com `tipo: bugfix|feature`, a resposta literal, autor e data, e siga.
+Com a resposta em mãos, crie o trabalho (passo 1 abaixo) já com `tipo: bugfix|feature`, a resposta literal, autor e data, e siga.
 
 ## Estado e retomada
 1. Ao iniciar, derive slug estável e crie `trabalhos/<slug>.md` com `veredito: elaboracao`, `tipo`, tarefa original, critérios pedidos, ponto de retomada e seção `Decisões`.
 2. Ao continuar, leia o trabalho primeiro. Preserve tarefa, evidências, fotografia e respostas. Complemento que mude comportamento, contrato, arquivos, risco, validação ou escopo retorna qualquer estado anterior a `elaboracao` e registra por quê.
 3. Trabalho `cancelado` só pode ser reaberto por resposta humana explícita a uma pergunta de reabertura; se aceito, volta a `elaboracao`.
-4. Para cada decisão humana, registre `decisão: aberta` antes de perguntar. Faça uma pergunta e encerre. Na mensagem seguinte, registre resposta literal, autor/data, marque `respondida` e retome.
+4. Para cada decisão humana, registre `decisão: aberta` antes de perguntar. Faça uma pergunta; nada entre ela e a resposta. Com a resposta em mãos, o primeiro passo é registrá-la (literal, autor/data, `respondida`); depois retome.
 5. Dúvida mecânica/técnica não vira pergunta: resolva pelo exemplar, leitura limitada, parser, build ou teste e documente evidência.
 6. `pendente` exige zero decisões/lacunas abertas, lista fechada de arquivos, fotografia técnica atual e cobertura integral dos critérios. É proibido manter `pendente` com "perguntas ao humano", alternativas, "confirmar depois", escolha delegada ao `/implementar` ou requisito obrigatório tratado como opcional.
 
@@ -124,7 +124,7 @@ Quando o levantamento parecer fechado:
    - **D. Cancelar** — registrar `cancelado`.
    - **Outro** — a ferramenta já oferece; **Pular** equivale a C.
 
-Na mensagem seguinte, aplique apenas a escolha humana:
+Com a resposta em mãos, aplique apenas a escolha humana:
 - **A:** escreva `veredito: aprovado` e `aprovação: <quem> | <data> | portão guiado`; não implemente; informe o comando `/implementar`.
 - **B:** escreva `veredito: elaboracao`, registre o ajuste e retome. Se veio apenas `B`, pergunte qual ajuste e pare.
 - **C/Pular:** mantenha `pendente` e encerre sem promover.

@@ -28,6 +28,8 @@ O fluxo normal de uma tarefa:
 
 Os passos 4 e 5 são o caminho obrigatório para escrever código: o portão de escrita recusa alteração sem `trabalhos/<slug>.md` em `veredito: aprovado` que liste o arquivo.
 
+Feature grande, emergencial ou que exige paralelismo (às vezes em mais de um repositório): `/reuso-granular <tarefa>`. Um raiz planeja e divide o trabalho em partes por arquivo; as sessões das partes rodam em paralelo, cada uma só nos arquivos dela, e a validação completa roda no fim, na integração. `/reuso-granular --status <raiz>` mostra onde cada parte está.
+
 ## Quando precisar
 
 - `/mapear` — aprofunda o mapa semântico quando o que você precisa ainda não foi lido. Pare no marco de suficiência; varredura completa é opcional.

@@ -928,6 +928,11 @@ def arvore_de_trabalhos() -> None:
         checar("checagem da partição: parte de outro repositório lida por `repositorios:`, critérios com parte e acréscimo "
                "da regra 2", "acréscimo da regra 2" in r.stdout and "src/Pedidos/Novo.cs" in r.stdout
                and "não encontrada" not in r.stdout and "critério" not in r.stdout.split("\n")[0], r.stdout + r.stderr)
+        _parte(pasta, "cl--a", "concluido", a, extra="\n## Alterações alheias\n- `docs/x.md`\n")
+        problemas, notas = arvore.checar(pasta, "cl")
+        checar("checagem da partição: critério do raiz sem parte é problema (C1 saiu de cl--a)",
+               "critério C1 sem parte" in problemas and not any("nenhum critério" in n for n in notas), str(problemas + notas))
+        _parte(pasta, "cl--a", "concluido", a, extra="\n## Alterações alheias\n- `docs/x.md`\n\nC1\n")
         _parte(pasta, "cl--b", "aprovado", b, novo, solto)
         problemas, _ = arvore.checar(pasta, "cl")
         checar("checagem da partição: arquivo existente fora da Partição é problema",

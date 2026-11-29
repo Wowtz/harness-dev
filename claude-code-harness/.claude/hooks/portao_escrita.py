@@ -17,6 +17,7 @@ marcado `[confirmar]` na linha da lista — o humano escolhe, na aprovacao, os a
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -92,6 +93,16 @@ DO_INSTALADOR = {
 # confere que as pontas existem e grava o hash de cada uma. Editar à mão produziria
 # ligação sem hash, que nunca viraria suspeita quando o código mudasse.
 SO_POR_SCRIPT = {"arestas-curadas.jsonl", "padroes-fluxo.json"}
+
+# Árvore do /reuso-granular: o registro diz em que worktree cada parte escreve, e a entrega
+# é o hash do que a parte entregou no --fechamento. Escritos à mão, liberariam escrita
+# de outra parte ou esconderiam arquivo de irmã alterado depois da entrega.
+POR_SCRIPT_DA_ARVORE = (
+    (re.compile(r"^worktrees\.json$"), "`python .harness/worktree.py criar|remover|integrar`"),
+    (re.compile(r"^trabalhos/[^/]+\.entrega\.json$"), "`python .harness/validar_entrega.py --fechamento` verde"),
+)
+RE_VEREDITO_APROVADO = re.compile(r"^\s*veredito:\s*aprovado\s*$", flags=re.MULTILINE)
+RE_PAPEL_DA_ARVORE = re.compile(r"^\s*papel:\s*(raiz|parte)\b", flags=re.MULTILINE)
 
 # Conhecimento humano e overlay: escrita livre dentro de .harness/.
 #
@@ -264,16 +275,73 @@ def relativo_ao_harness(alvo: Path, raiz: Path) -> str | None:
     return relativo.as_posix()
 
 
+_ARVORES: dict[str, object] = {}
+
+
+def carregar_arvore(raiz: Path):
+    """O `arvore_trabalhos.py` do núcleo instalado neste repositório (a leitura única da árvore), ou None sem ele."""
+    caminho = raiz / ".harness" / "arvore_trabalhos.py"
+    chave = str(caminho)
+    if chave not in _ARVORES:
+        modulo = None
+        if caminho.is_file():
+            nome = f"arvore_trabalhos_portao_{len(_ARVORES)}"
+            spec = importlib.util.spec_from_file_location(nome, caminho)
+            modulo = importlib.util.module_from_spec(spec)
+            sys.modules[nome] = modulo
+            spec.loader.exec_module(modulo)
+        _ARVORES[chave] = modulo
+    return _ARVORES[chave]
+
+
 def trabalhos_aprovados(raiz: Path) -> list[Path]:
+    """Trabalhos `aprovado` que autorizam escrita NESTE checkout.
+
+    Árvore do /reuso-granular: o raiz nunca autoriza; a parte autoriza com o raiz `particionado`, só no checkout
+    ligado a ela e sem irmã `aprovado` no mesmo checkout; no worktree de uma parte, só ela. Sem o módulo da árvore no
+    núcleo instalado, trabalho com `papel:` não autoriza nada (falha fechada)."""
     pasta = raiz / ".harness" / "trabalhos"
     if not pasta.is_dir():
         return []
+    arvore = carregar_arvore(raiz)
+    todos = arvore.trabalhos(raiz / ".harness") if arvore else {}
     aprovados = []
     for arquivo in pasta.glob("*.md"):
         texto = arquivo.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"^\s*veredito:\s*aprovado\s*$", texto, flags=re.MULTILINE):
-            aprovados.append(arquivo)
+        if not RE_VEREDITO_APROVADO.search(texto):
+            continue
+        if arvore is None:
+            if RE_PAPEL_DA_ARVORE.search(texto):
+                continue
+        elif arquivo.stem in todos and arvore.motivo_sem_autoridade(todos[arquivo.stem], raiz / ".harness", raiz, todos):
+            continue
+        aprovados.append(arquivo)
     return aprovados
+
+
+def motivo_da_arvore(alvo: Path, raiz: Path) -> str | None:
+    """Por que o trabalho da árvore que lista este arquivo não o libera aqui (estado da parte, raiz, checkout)."""
+    arvore = carregar_arvore(raiz)
+    if arvore is None:
+        return None
+    caminho, nome = _caminho_e_nome(alvo, raiz)
+    pasta = raiz / ".harness"
+    todos = arvore.trabalhos(pasta)
+    motivos = []
+    for trabalho in todos.values():
+        texto = trabalho.texto.replace("\\", "/")
+        if not cita(lista_fechada(texto) or texto, caminho, nome):
+            continue
+        if trabalho.papel == "parte" and trabalho.veredito != "aprovado":
+            motivos.append(f"a parte {trabalho.slug} está em `{trabalho.veredito or '?'}` e só escreve em `aprovado`, "
+                           "na vez dela")
+            continue
+        if trabalho.papel not in ("raiz", "parte") and not RE_VEREDITO_APROVADO.search(texto):
+            continue
+        motivo = arvore.motivo_sem_autoridade(trabalho, pasta, raiz, todos)
+        if motivo:
+            motivos.append(motivo)
+    return "; ".join(motivos) or None
 
 
 RE_TITULO_ARQUIVOS = re.compile(r"^(?P<recuo>[ \t]*)(?P<marca>#*)[\s>*-]*\**\s*Arquivos\s+autorizados\b", re.IGNORECASE)
@@ -381,7 +449,10 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
     """(decisao, motivo) da escrita liberada: `allow`, ou `ask` para arquivo `[confirmar]`. Recusa levanta Bloqueio."""
     if temporarias and dentro_de(alvo, temporarias):
         return "allow", "portao do harness: pasta temporaria da sessao (fora do repositorio, nao o altera)"
-    outra = outro_repositorio(alvo, raiz)
+    # `.harness/` antes de "outro repositorio": no worktree de uma parte, `.harness` e uma juncao para o
+    # do checkout principal, e o alvo resolvido cairia la, como se fosse outro repositorio.
+    dentro = relativo_ao_harness(alvo, raiz)
+    outra = outro_repositorio(alvo, raiz) if dentro is None else None
     if outra is not None:
         if outra in raizes_adicionais():
             return julgar_escrita(alvo, outra, temporarias)
@@ -390,8 +461,11 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             f"Abra uma sessao do Claude Code em {outra} e faca la o /reuso ou a escrita (o portao dela le a lista dela), "
             "ou o humano declara essa pasta em HARNESS_RAIZES_ADICIONAIS (variavel de ambiente de quem abriu a sessao)."
         )
-    dentro = relativo_ao_harness(alvo, raiz)
     if dentro is not None:
+        for padrao, script in POR_SCRIPT_DA_ARVORE:
+            if padrao.search(dentro):
+                raise Bloqueio(f".harness/{dentro} so muda por {script}: e a arvore do /reuso-granular, e escrito a "
+                               "mao liberaria escrita de outra parte.")
         nome = Path(dentro).name
         if nome in GERADOS:
             raise Bloqueio(
@@ -428,10 +502,12 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             # alteraria o repo sem passar por este portao.
             onde = (f"{alvo} (fora do repositorio: o portao nao libera escrita fora dele, "
                     "nem em pasta temporaria)")
+        da_arvore = motivo_da_arvore(alvo, raiz)
         raise Bloqueio(
             f"escrita em {onde} sem trabalho aprovado que autorize este arquivo. "
             f"Raiz do repositorio: {raiz}. "
-            "Rode /reuso ate `veredito: aprovado` com a lista fechada de arquivos e depois /implementar."
+            + (f"Arvore do /reuso-granular: {da_arvore}. " if da_arvore else "")
+            + "Rode /reuso ate `veredito: aprovado` com a lista fechada de arquivos e depois /implementar."
         )
     if pede_confirmacao(alvo, raiz, trabalho):
         return "ask", (f"portao do harness: {alvo.name} esta marcado [confirmar] em trabalhos/{trabalho.name}; "

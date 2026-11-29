@@ -178,6 +178,10 @@ def main() -> int:
     ap.add_argument("--trata-argumento", type=int, default=1)
     ap.add_argument("--aprovado-por")
     args = ap.parse_args()
+    if not (args.listar or args.listar_suspeitas or args.listar_padroes or args.sugerir_padroes):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from arvore_trabalhos import recusar_em_worktree
+        recusar_em_worktree(__file__, "curar_fluxo.py (grava curadoria de fluxo)")
     raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
     pasta = raiz / ".harness"
     try:

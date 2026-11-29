@@ -25,6 +25,9 @@ for _fluxo in (sys.stdout, sys.stderr):
         pass
 
 AQUI = Path(__file__).resolve().parent
+sys.path.insert(0, str(AQUI))
+import arvore_trabalhos  # noqa: E402
+
 RE_VIVO = re.compile(r"^\s*veredito:\s*(aprovado|concluido)\s*$", re.MULTILINE)
 RE_CAMINHO = re.compile(r"[`\"']([^`\"'\n]+\.[A-Za-z0-9]{1,8})[`\"']")
 
@@ -37,15 +40,20 @@ def secao_arquivos(texto: str) -> str:
         return texto
 
 
-def trabalhos(pasta: Path, slug: str | None) -> list[Path]:
+def trabalhos(pasta: Path, slug: str | None, raiz: Path) -> list[Path]:
+    """Trabalhos vivos que valem neste checkout: o raiz do /reuso-granular nunca, a parte só no checkout dela."""
     alvos = [pasta / "trabalhos" / f"{slug}.md"] if slug else sorted((pasta / "trabalhos").glob("*.md"))
-    return [t for t in alvos if t.is_file() and RE_VIVO.search(t.read_text(encoding="utf-8", errors="replace"))]
+    vivos = [t for t in alvos if t.is_file() and RE_VIVO.search(t.read_text(encoding="utf-8", errors="replace"))]
+    todos = arvore_trabalhos.trabalhos(pasta)
+    return [t for t in vivos if t.stem not in todos
+            or arvore_trabalhos.motivo_sem_autoridade(todos[t.stem], pasta, raiz, todos,
+                                                      arvore_trabalhos.ESTADOS_DO_PAI_PARA_VALIDAR) is None]
 
 
-def listado(rel: str, pasta: Path, slug: str | None) -> tuple[bool, bool]:
+def listado(rel: str, pasta: Path, slug: str | None, raiz: Path) -> tuple[bool, bool]:
     """(algum trabalho vivo lista o arquivo, a linha dele pede [confirmar])."""
     achou = confirmar = False
-    for trabalho in trabalhos(pasta, slug):
+    for trabalho in trabalhos(pasta, slug, raiz):
         texto = trabalho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
         corpo = secao_arquivos(texto).strip() or texto
         for linha in corpo.splitlines():
@@ -73,7 +81,7 @@ def remover(raiz: Path, arquivo: str, slug: str | None, simular: bool) -> tuple[
     if rastreado(raiz, rel):
         return False, (f"{rel}: já é rastreado pelo git — não foi criado nesta unidade. Desfazer o que já existe é decisão "
                        "do humano (git checkout/restore), não do agente")
-    achou, confirmar = listado(rel, pasta, slug)
+    achou, confirmar = listado(rel, pasta, slug, raiz)
     if not achou:
         return False, f"{rel}: nenhum trabalho aprovado ou concluído sem commit lista este arquivo"
     if confirmar:
@@ -93,7 +101,7 @@ def main() -> int:
     ap.add_argument("--trabalho", default=None, help="slug do trabalho que criou o arquivo (padrão: qualquer vivo)")
     ap.add_argument("--simular", action="store_true")
     a = ap.parse_args()
-    raiz = AQUI.parent
+    raiz = arvore_trabalhos.raiz_do_script(__file__)
     codigo = 0
     for arquivo in a.arquivos:
         ok, msg = remover(raiz, arquivo, a.trabalho, a.simular)

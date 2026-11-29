@@ -90,6 +90,15 @@ removido) precisa estar na lista de algum trabalho aprovado, ou declarado pelo h
 "Alterações alheias" do trabalho (mudança dele, de antes, que não faz parte do plano). É o freio
 mecânico de quem escreve sem perguntar a cada arquivo — no Kiro a permissão de escrita não sabe
 ler a lista; no Claude o portão já recusa, e isto pega o que passou por outro canal.
+
+Árvore do /reuso-granular (arvore_trabalhos.py): `papel: raiz` valida a união das listas das partes
+locais (`filhos:`), com as exceções, alterações alheias, vermelho alheio e infraestrutura declarados
+nelas, e só no checkout principal. `papel: parte` só valida com o raiz `particionado` ou `concluido`,
+no checkout ligado a ela (o worktree registrado em .harness/worktrees.json ou o principal) e sem
+outra parte irmã em `aprovado` no mesmo checkout. Arquivo listado por duas partes para tudo (saída 5).
+No escopo de uma parte, irmã `aprovado` e o raiz não somam, e irmã `concluido` soma só o conteúdo
+que entregou: o `--fechamento` verde de uma parte grava trabalhos/<slug>.entrega.json. Num worktree
+de parte, só a lista dela vale.
 """
 from __future__ import annotations
 
@@ -125,6 +134,15 @@ class TempoEsgotado(Exception):
 
 class Ambiente(Exception):
     """Não dá para validar: ferramenta ausente, configuração ambígua, formato desconhecido."""
+
+
+def _arvore():
+    try:
+        import arvore_trabalhos
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import arvore_trabalhos
+    return arvore_trabalhos
 
 
 # ---------------------------------------------------------------- trabalho e configuração
@@ -169,11 +187,22 @@ RE_REGRA_ADIADA = re.compile(r"regra-adiada:([a-z0-9][a-z0-9-]*)", re.IGNORECASE
 
 
 def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
-    """Lista fechada do dossiê, a mesma seção que o portão de escrita usa."""
+    """Lista fechada do dossiê, a mesma seção que o portão de escrita usa.
+
+    Raiz do /reuso-granular: a união das listas das partes que moram neste repositório, na ordem de `filhos:`. O raiz
+    não guarda cópia, então acréscimo de arquivo novo numa parte vale na validação integrada sem sincronizar nada."""
     caminho = pasta / "trabalhos" / f"{slug}.md"
     if not caminho.exists():
         raise Ambiente(f"trabalho não encontrado: {caminho}")
-    texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+    arvore = _arvore()
+    trabalho = arvore.ler(caminho)
+    if trabalho.papel == "raiz":
+        partes = arvore.partes_locais(trabalho, arvore.trabalhos(pasta))
+        if not partes:
+            raise Ambiente(f"o raiz {slug} não tem parte neste repositório (`filhos:` vazio ou só com partes de outro "
+                           "repositório): a lista do raiz é a união das listas das partes locais")
+        return list(dict.fromkeys(c for parte in partes for c in arquivos_autorizados(pasta, parte.slug)))
+    texto = trabalho.texto.replace("\\", "/")
     corpo = secao_arquivos(texto)
     if corpo is None:
         raise Ambiente(f"{caminho.name} não tem a seção 'Arquivos autorizados'")
@@ -305,24 +334,146 @@ def alterados_no_repositorio(raiz: Path) -> list[str]:
         caminhos.append(entrada[3:])
         if "R" in entrada[:2] or "C" in entrada[:2]:
             i += 1  # origem da renomeação: o destino é o que importa
-    return sorted(c for c in caminhos if not c.startswith(".harness/"))
+    return sorted(c for c in caminhos if c != ".harness" and not c.startswith(".harness/"))
+
+
+def slugs_da_validacao(pasta: Path, slug: str | None) -> list[str]:
+    """O trabalho e, quando ele é raiz, as partes locais.
+
+    As declarações humanas das partes (exceções estruturais, alterações alheias, vermelho alheio, infraestrutura)
+    valem na validação integrada do raiz sem cópia nele."""
+    if not slug:
+        return []
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    if not caminho.exists():
+        return [slug]
+    arvore = _arvore()
+    trabalho = arvore.ler(caminho)
+    if trabalho.papel != "raiz":
+        return [slug]
+    return [slug] + [parte.slug for parte in arvore.partes_locais(trabalho, arvore.trabalhos(pasta))]
+
+
+def _caminhos_da_lista(raiz: Path, pasta: Path, slug: str) -> list[str]:
+    try:
+        return [i["caminho"] for i in classificar_autorizados(raiz, arquivos_autorizados(pasta, slug))]
+    except Ambiente:
+        return []
+
+
+def _alheias_declaradas(pasta: Path, slug: str | None) -> set[str]:
+    declaradas: set[str] = set()
+    for atual in slugs_da_validacao(pasta, slug):
+        caminho = pasta / "trabalhos" / f"{atual}.md"
+        texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/") if caminho.exists() else ""
+        alheias = SECAO_ALHEIAS.search(texto)
+        if alheias:
+            declaradas |= {(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(alheias.group(1))}
+    return declaradas
 
 
 def fora_do_escopo(raiz: Path, pasta: Path, slug: str, autorizados: list[str]) -> list[str]:
-    """Arquivos alterados que nenhum trabalho aprovado ou concluído sem commit autoriza, nem o humano declarou alheios."""
-    permitidos = set(autorizados)
-    for trabalho in sorted((pasta / "trabalhos").glob("*.md")):
-        texto = trabalho.read_text(encoding="utf-8", errors="replace")
-        if trabalho.stem == slug:
-            alheias = SECAO_ALHEIAS.search(texto.replace("\\", "/"))
-            if alheias:
-                permitidos |= {(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(alheias.group(1))}
-        elif RE_VEREDITO_VIVO.search(texto):
-            try:
-                permitidos |= {i["caminho"] for i in classificar_autorizados(raiz, arquivos_autorizados(pasta, trabalho.stem))}
-            except Ambiente:
+    """Arquivos alterados que nenhum trabalho aprovado ou concluído sem commit autoriza, nem o humano declarou alheios.
+
+    Árvore do /reuso-granular: no worktree de uma parte só a lista dela vale. No checkout principal, irmã em
+    `aprovado` não soma, o raiz não soma (a lista dele é a das irmãs), e irmã `concluido` soma só os arquivos com o
+    conteúdo que ela entregou no `--fechamento` (trabalhos/<irmã>.entrega.json): escrever em arquivo de irmã já
+    entregue é escopo, mesmo com a lista dela viva."""
+    arvore = _arvore()
+    todos = arvore.trabalhos(pasta)
+    atual = todos.get(slug)
+    parte = atual is not None and atual.papel == "parte"
+    permitidos = set(autorizados) | _alheias_declaradas(pasta, slug)
+    entregues: dict[str, str | None] = {}
+    donos: dict[str, str] = {}
+    for trabalho in ([] if arvore.em_worktree(raiz) else todos.values()):
+        if trabalho.slug == slug or not RE_VEREDITO_VIVO.search(trabalho.texto):
+            continue
+        if parte and trabalho.slug == atual.pai:
+            continue
+        if parte and trabalho.papel == "parte" and trabalho.pai == atual.pai:
+            if trabalho.veredito != "concluido":
                 continue
-    return [c for c in alterados_no_repositorio(raiz) if c not in permitidos]
+            marca = (arvore.entrega(pasta, trabalho.slug) or {}).get("arquivos") or {}
+            for rel in _caminhos_da_lista(raiz, pasta, trabalho.slug):
+                donos[rel] = trabalho.slug
+                if rel in marca:
+                    entregues[rel] = marca[rel]
+            continue
+        permitidos |= set(_caminhos_da_lista(raiz, pasta, trabalho.slug))
+    fora = []
+    for c in alterados_no_repositorio(raiz):
+        if c in permitidos or (c in entregues and arvore.hash_conteudo(raiz / c) == entregues[c]):
+            continue
+        if c in entregues:
+            c += f" (da parte {donos[c]}, já concluída: o conteúdo mudou depois do fechamento dela)"
+        elif c in donos:
+            c += f" (da parte {donos[c]}, concluída sem registro de entrega: o --fechamento dela não passou)"
+        fora.append(c)
+    return fora
+
+
+def particao_cruzada(raiz: Path, pasta: Path, partes: list) -> list[tuple[str, list[str]]]:
+    """[(arquivo, partes que o listam)] para todo arquivo com mais de uma dona."""
+    donas: dict[str, list[str]] = {}
+    for parte in partes:
+        for rel in _caminhos_da_lista(raiz, pasta, parte.slug):
+            donas.setdefault(rel, [])
+            if parte.slug not in donas[rel]:
+                donas[rel].append(parte.slug)
+    return sorted((rel, slugs) for rel, slugs in donas.items() if len(slugs) > 1)
+
+
+def checar_arvore(raiz: Path, pasta: Path, slug: str) -> list[str]:
+    """Notas da árvore do /reuso-granular. Ambiente quando o trabalho não vale neste checkout ou a partição se cruza."""
+    arvore = _arvore()
+    todos = arvore.trabalhos(pasta)
+    trabalho = todos.get(slug)
+    if trabalho is None:
+        return []
+    if trabalho.papel not in ("raiz", "parte"):
+        motivo = arvore.motivo_sem_autoridade(trabalho, pasta, raiz, todos)
+        if motivo:
+            raise Ambiente(motivo)
+        return []
+    notas = []
+    if trabalho.papel == "raiz":
+        if arvore.em_worktree(raiz):
+            raise Ambiente(f"o raiz {slug} valida no checkout principal ({arvore.checkout_principal(raiz)}), não no "
+                           "worktree de uma parte")
+        grupo = arvore.partes_locais(trabalho, todos)
+        estranhas = [p.slug for p in grupo if p.pai != slug]
+        if estranhas:
+            raise Ambiente(f"{', '.join(estranhas)} está(ão) em `filhos:` de {slug} com outro `pai:`: corrija o raiz "
+                           "ou a parte")
+        fora = [s for s in trabalho.filhos if s not in todos]
+        if fora:
+            notas.append(f"árvore: {len(fora)} parte(s) fora deste repositório, validada(s) na sessão de cada uma: "
+                         + ", ".join(fora))
+        notas.append(f"árvore: lista do raiz = união das listas de {len(grupo)} parte(s) locais ("
+                     + ", ".join(p.slug for p in grupo) + ")")
+    else:
+        motivo = arvore.motivo_sem_autoridade(trabalho, pasta, raiz, todos, arvore.ESTADOS_DO_PAI_PARA_VALIDAR)
+        if motivo:
+            raise Ambiente(motivo)
+        grupo = [trabalho] + arvore.irmas(trabalho, todos)
+    cruzados = particao_cruzada(raiz, pasta, grupo)
+    if cruzados:
+        raise Ambiente("partição com arquivo em mais de uma parte; cada arquivo tem uma dona só (junte as partes ou "
+                       "mova o arquivo no raiz por /reuso-granular --continuar): "
+                       + "; ".join(f"{rel} em {', '.join(slugs)}" for rel, slugs in cruzados[:10]))
+    return notas
+
+
+def registrar_entrega(raiz: Path, pasta: Path, slug: str) -> str | None:
+    """Depois do --fechamento verde de uma parte: o hash de cada arquivo da lista, que as irmãs conferem."""
+    arvore = _arvore()
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    if not caminho.exists() or arvore.ler(caminho).papel != "parte":
+        return None
+    destino = arvore.gravar_entrega(pasta, slug, raiz, _caminhos_da_lista(raiz, pasta, slug))
+    return (f"entrega registrada: trabalhos/{destino.name} — arquivo desta lista que mudar depois disto aparece como "
+            "escopo na validação das irmãs")
 
 
 SECAO_CRITERIOS = re.compile(r"^[#\s>*-]*\**\s*Crit[eé]rios\s+de\s+aceita[cç][aã]o\b.*?$(.*?)(?=^\s*#|\Z)|"
@@ -409,11 +560,14 @@ def excecoes_estruturais(pasta: Path, slug: str | None) -> tuple[dict[str, set[s
     achadas: dict[str, set[str]] = {e: set() for e in EXCECOES}
     if not slug:
         return achadas, []
-    caminho = pasta / "trabalhos" / f"{slug}.md"
-    texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/") if caminho.exists() else ""
-    secao = SECAO_EXCECOES.search(texto)
+    linhas = []
+    for atual in slugs_da_validacao(pasta, slug):
+        caminho = pasta / "trabalhos" / f"{atual}.md"
+        texto = caminho.read_text(encoding="utf-8", errors="replace").replace("\\", "/") if caminho.exists() else ""
+        secao = SECAO_EXCECOES.search(texto)
+        linhas += secao.group(1).splitlines() if secao else []
     avisos = []
-    for linha in (secao.group(1).splitlines() if secao else []):
+    for linha in linhas:
         tipos = [e for e in EXCECOES if e in linha.lower()]
         tipos += [f"regra-adiada:{m.group(1).lower()}" for m in RE_REGRA_ADIADA.finditer(linha)]
         caminhos = [(m.group(1) or m.group(2)).strip() for m in RE_CAMINHO.finditer(linha)]
@@ -564,10 +718,13 @@ SINAIS_INFRA = (r"SqlException", r"Npgsql\.|NpgsqlException", r"MySqlException|M
 
 
 def _linhas_da_secao(pasta: Path, slug: str | None, padrao: re.Pattern) -> list[str]:
-    caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
-    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
-    secao = padrao.search(texto)
-    return [l for l in (secao.group(1).splitlines() if secao else []) if l.strip()]
+    linhas = []
+    for atual in slugs_da_validacao(pasta, slug):
+        caminho = pasta / "trabalhos" / f"{atual}.md"
+        texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho.exists() else ""
+        secao = padrao.search(texto)
+        linhas += [l for l in (secao.group(1).splitlines() if secao else []) if l.strip()]
+    return linhas
 
 
 def vermelho_alheio_declarado(pasta: Path, slug: str | None) -> tuple[list[tuple[str, str]], list[str]]:
@@ -1373,9 +1530,24 @@ def relatorio_cobertura(producao: list[str], mapa: dict, raiz: Path, meta: float
 
 
 # ---------------------------------------------------------------- principal
+def raiz_da_validacao(args) -> Path:
+    """O checkout validado: `--raiz`, ou o de onde o script foi chamado — num worktree de parte, o worktree."""
+    return Path(args.raiz).resolve() if args.raiz else _arvore().raiz_do_script(__file__)
+
+
 def executar(args) -> int:
+    codigo = _cascata(args)
+    if codigo == SAIDA_OK and args.trabalho and args.fechamento:
+        raiz = raiz_da_validacao(args)
+        nota = registrar_entrega(raiz, raiz / ".harness", args.trabalho)
+        if nota:
+            print(nota)
+    return codigo
+
+
+def _cascata(args) -> int:
     global TIMEOUT
-    raiz = Path(args.raiz).resolve() if args.raiz else Path(__file__).resolve().parent.parent
+    raiz = raiz_da_validacao(args)
     pasta = raiz / ".harness"
     config = carregar_config(pasta)
     limite = args.timeout if getattr(args, "timeout", None) else config.get("timeout_segundos")
@@ -1383,6 +1555,7 @@ def executar(args) -> int:
         TIMEOUT = int(limite)
     meta = float(args.meta if args.meta is not None else config.get("meta_cobertura", 90))
     teto = int(config.get("teto_rodadas", 3))
+    notas_arvore = checar_arvore(raiz, pasta, args.trabalho) if args.trabalho else []
     itens = classificar_autorizados(raiz, arquivos_autorizados(pasta, args.trabalho)) if args.trabalho else []
     erro_lista = erro_da_lista(itens, args.fechamento)
     if erro_lista:
@@ -1417,7 +1590,7 @@ def executar(args) -> int:
     else:
         L.append("# validação (sem trabalho: sem contador de rodadas e sem filtro de arquivos autorizados)")
 
-    L += notas_da_lista(itens)
+    L += notas_arvore + notas_da_lista(itens)
     if args.trabalho and args.fechamento:
         testes_presentes = [i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])]
         sem_teste, notas_rastreio = rastreio_criterios(raiz, pasta, args.trabalho, testes_presentes)

@@ -12,7 +12,8 @@ mensagem. O detalhe mora aqui, com a mesma numeração. Ninguém lê este arquiv
 - `anotacoes.md`, `regras.md`, `vocabulario.md`, `jira.md` — conhecimento humano. Edite só quando instruído. `vocabulario.md` é o único que quebra sem barulho.
 - `topologia-repos.json` / `.md` — par federado GERADO e indivisível (ambos ou nenhum). Ausência não autoriza inferir dono externo.
 - `saude.json` / `.md` — saúde GERADA; JSON é a fonte.
-- `trabalhos/<slug>.md` — um por task: plano, decisões, veredito, fotografia técnica, bastão. `trabalhos/<slug>.rodadas.json` é o contador do `validar_entrega.py`.
+- `trabalhos/<slug>.md` — um por task: plano, decisões, veredito, fotografia técnica, bastão. `trabalhos/<slug>.rodadas.json` é o contador do `validar_entrega.py`. No `/reuso-granular`, `trabalhos/<slug>.entrega.json` é o hash dos arquivos que a parte entregou no `--fechamento` verde (só o validador grava).
+- `worktrees.json` — `/reuso-granular`: o worktree de cada parte (caminho, base, o que já foi integrado). Só `worktree.py` grava. No worktree, `.harness` é uma junção para o do checkout principal.
 - `fluxos-e2e.md` — fluxos curados (processo → sequência de nós).
 - `arestas-curadas.jsonl` / `padroes-fluxo.json` — lacunas de fluxo fechadas no uso. Escrita só por `curar_fluxo.py` / `harness_curar_aresta` / `harness_aprovar_padrao`.
 - `exemplos-padrao.md` — forma de referência por papel (few-shot: código curto e correto + "Não faça"), da família inteira (command, query, handlers, entidade, objeto de valor, eventos, producer, consumer, worker, job, repositório, cliente HTTP, options, testes…). Vem do instalador; consulte uma seção por `harness_exemplo <papel>`, nunca o arquivo inteiro.
@@ -69,6 +70,8 @@ Lacuna de fluxo — passo `fora do mapa` ou `despacha … (handler fora do mapa)
 - `elaboracao`: levantamento em curso ou decisão/lacuna aberta.
 - `pendente`: zero decisões abertas, todo critério ligado a validação, contrato, fotografia técnica e lista fechada de arquivos.
 - `aprovado`: resposta explícita do humano no portão. `concluido`: `/implementar` validou. `cancelado`: `/implementar` recusa.
+
+Árvore do `/reuso-granular` (`papel:` no trabalho): raiz `elaboracao → pendente → particionado → concluido`; parte `elaboracao → pendente → na-fila → aprovado → concluido`. O raiz nunca autoriza escrita, e a lista dele no validador é a união das partes locais (`filhos:`). A parte autoriza e valida com o raiz `particionado`, no checkout dela (o worktree de `worktrees.json`, ou o principal) e sem outra parte `aprovado` no mesmo checkout. Arquivo em duas partes para a validação (saída `5`). No worktree, pipeline e curadoria recusam: rodam no principal.
 
 Antes de oferecer aprovação, releia a tarefa e monte `critério pedido → evidência/alteração → validação`; critério opcional, sem validação, contraditório ou "a confirmar" impede. No portão: resumo de comportamento, decisões, impacto, fotografia, arquivos, cobertura e validações; opções **Aprovar**, **Solicitar ajustes**, **Manter pendente**, **Cancelar**; uma pergunta, encerre. Na mensagem seguinte, aplique só a escolha: Aprovar → `aprovado` + `aprovação: <quem> | <data> | portão guiado`; Ajustes → `elaboracao` + pedido; Manter → nada; Cancelar → `cancelado` + autor/data. Nunca autoaprovação. Descoberta que muda comportamento, contrato, risco, arquivos, fotografia ou escopo de um `aprovado` invalida a aprovação: volte a `elaboracao` e `/reuso --continuar <slug>`.
 

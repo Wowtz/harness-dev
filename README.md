@@ -23,11 +23,11 @@ python claude-code-harness/.claude/hooks/testar_portao.py
 python harness-kiro/testar_portao.py            # precisa de PyYAML
 ```
 
-Alterou o harness direto num repositório onde ele está instalado? Traga de volta antes de editar aqui, ou a próxima instalação apaga o que foi feito lá:
+Alterou o harness direto no pacote descompactado (`C:\meusAgents`)? Traga de volta antes de editar aqui, ou a próxima instalação a partir do git apaga o que foi feito lá. O script compara pacote, repositório e o commit de onde o pacote saiu; conflito vai para `pacote-conflitos/`:
 
 ```
-python ferramentas/trazer_instalado.py --repo C:\Repo\<repo>            # mostra
-python ferramentas/trazer_instalado.py --repo C:\Repo\<repo> --aplicar  # copia
+python ferramentas/trazer_instalado.py --pacote C:\meusAgents            # mostra
+python ferramentas/trazer_instalado.py --pacote C:\meusAgents --aplicar  # copia
 ```
 
 ## Levar para outra máquina sem git

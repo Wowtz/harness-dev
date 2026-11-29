@@ -219,8 +219,16 @@ def papeis(cat, regs):
             if k == "servico": R["angular-service"].append(n)
             elif k == "component": R["angular-component"].append(n)
             continue
+        declaracao = n.get("tipo_declaracao_cs")
         if k == "endpoint": R["endpoint"].append(n)
         elif k == "controller": R["controller"].append(n)
+        # Papéis sem porta, que a folha do /reuso-granular cria e não tinham receita (CL-617): enumeração, mapeador
+        # e função pura (classe estática). Classificados antes do `servico`, que lhes dava a forma errada.
+        elif declaracao == "enum_declaration": R["enum"].append(n)
+        elif declaracao in ("class_declaration", "record_declaration") and re.search(
+                r"(Mapper|Mapeador|Mapping|Profile|Converter|Conversor|Assembler)$", nome): R["mapper"].append(n)
+        elif declaracao == "class_declaration" and "static" in (n.get("modifiers") or []) and not re.search(
+                r"DependencyInjection|ServiceCollection|Registro|Module|Startup|Program", nome): R["funcao-pura"].append(n)
         elif sym in trata and (sym in trata_por_base or any(
                 b.startswith("IRequestHandler") or b.startswith("IStreamRequestHandler") for b in bases_de(sym))):
             req = trata[sym][0]
@@ -1432,7 +1440,7 @@ def render(
     # 5 receitas
     viola = violador_de_regras(raiz)
     L += ["## 5. Receitas por papel — \"para criar um novo X aqui\"", ""]
-    ordem = ["endpoint", "handler-comando", "handler-query", "handler-evento", "consumer", "job", "repositorio", "cliente-http", "servico", "angular-service", "angular-component"]
+    ordem = ["endpoint", "handler-comando", "handler-query", "handler-evento", "consumer", "job", "repositorio", "cliente-http", "servico", "mapper", "enum", "funcao-pura", "angular-service", "angular-component"]
     for papel in ordem:
         membros = R.get(papel, [])
         if not membros: continue

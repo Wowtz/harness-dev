@@ -993,7 +993,7 @@ def _esqueleto_com_nome(bloco: str, nome: str, h: Path) -> list:
 @guard
 def harness_receita(papel_ou_intencao: str, raiz: Optional[str] = None, tecnologia: str = "", nome: str = "") -> str:
     """'Como se cria um X aqui?': devolve a receita de arquitetura.md para um papel (endpoint, handler-comando, handler-query, consumer, job,
-    repositorio, cliente-http, servico, angular-service, angular-component) ou uma intenção (criar, consultar, mensagem, background, persistir, externo, tela).
+    repositorio, cliente-http, servico, mapper, enum, funcao-pura, angular-service, angular-component) ou uma intenção (criar, consultar, mensagem, background, persistir, externo, tela).
     Inclui exemplar real (arquivo:linha), esqueleto de assinaturas, pasta/sufixo/registro, checklist, variantes por tecnologia e a decisão humana (canônico/preferida) se houver.
     `nome` (ex.: CancelarPedido ou CancelarPedidoCommandHandler): acrescenta o esqueleto do NOVO tipo a partir do exemplar — arquivo e namespace
     com o radical trocado, assinaturas com o nome novo, contrato ratificado do papel e aviso se o tipo já existe."""

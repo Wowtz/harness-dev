@@ -559,7 +559,12 @@ def extrair_cs(caminho: Path, rel: str, src: bytes, nos: list, arestas: list, tr
         return next((a[0] for n, a in attrs if n == "Route" and a), None)
 
     def http(attrs):
-        return next(((ATRIB_HTTP[n], a[0] if a else "") for n, a in attrs if n in ATRIB_HTTP), None)
+        """(verbo, template). `[HttpPost]` sem template com `[Route("x")]` no mesmo método é a rota `x`: lido só do
+        verbo, os três endpoints do WebhookController do CL-617 saíam todos como a rota da classe."""
+        verbo = next(((ATRIB_HTTP[n], a[0] if a else "") for n, a in attrs if n in ATRIB_HTTP), None)
+        if verbo and not verbo[1]:
+            return verbo[0], rota(attrs) or ""
+        return verbo
 
     def declaracao(no, h: str, parcial: bool, tem_corpo: bool | None = None):
         d = {"arquivo": rel, "linha": no.start_point[0] + 1, "hash": h, "partial": parcial}
@@ -2791,9 +2796,15 @@ class BloqueioExclusivoExtracao:
         try:
             descritor = os.open(self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError as exc:
-            raise RuntimeError(
-                f"extração abortada sem escrever: lock transacional ativo em {self.caminho}"
-            ) from exc
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from lock_transacional import liberar_se_orfao
+            removido, motivo = liberar_se_orfao(self.caminho)
+            if not removido:
+                raise RuntimeError(
+                    f"extração abortada sem escrever: lock transacional ativo em {self.caminho}: {motivo}"
+                ) from exc
+            print(f"aviso: {motivo}", file=sys.stderr)
+            return self.__enter__()
         except OSError as exc:
             raise RuntimeError(
                 f"não foi possível criar lock exclusivo {self.caminho}: {exc}"

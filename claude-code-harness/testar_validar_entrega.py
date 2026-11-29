@@ -702,6 +702,13 @@ def etapa_com_git() -> None:
         relatorio = "\n".join(e.diagnosticar(raiz, [rel]))
         checar("diagnóstico de reforma mede o arquivo existente pela régua inteira",
                "1 ponto(s) para sair no padrão" in relatorio and "3 métodos públicos" in relatorio, relatorio)
+        teste = "tests/Loja.Tests/CalculadoraTests.cs"
+        (raiz / teste).parent.mkdir(parents=True, exist_ok=True)
+        (raiz / teste).write_text("// comentário\npublic class CalculadoraTests { " + " ".join(
+            f"public void T{i}() {{}}" for i in range(17)) + " }\n", encoding="utf-8")
+        relatorio = "\n".join(e.diagnosticar(raiz, [teste]))
+        checar("diagnóstico de reforma deixa teste fora da régua, como o validador (CL-617)",
+               "fora da régua de estrutura" in relatorio and "ponto(s)" not in relatorio, relatorio)
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 

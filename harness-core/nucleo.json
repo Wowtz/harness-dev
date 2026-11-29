@@ -16,6 +16,7 @@
     "regras_codigo.py",
     "remover_criado.py",
     "arvore_trabalhos.py",
+    "lock_transacional.py",
     "referencia-harness.md",
     "exemplos-padrao.md",
     "coletar_cloudwatch.py",

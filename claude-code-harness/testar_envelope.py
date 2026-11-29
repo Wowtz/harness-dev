@@ -184,6 +184,10 @@ APROVACAO = '''namespace Loja.Aprovacao
 
         [Microsoft.AspNetCore.Mvc.HttpGet("externo")]
         public object Externo(System.Net.Http.HttpRequestMessage request) => _httpClient.SendAsync(request);
+
+        [Microsoft.AspNetCore.Mvc.HttpPost]
+        [Microsoft.AspNetCore.Mvc.Route("rejeicoes/{provedorId}")]
+        public object Rejeitar(int provedorId) => provedorId;
     }
 }
 '''
@@ -529,6 +533,19 @@ def executar(raiz: Path) -> int:
     checar("com conteúdo, volta a travar", r.returncode == 2, r.stderr[-300:])
     vazio.unlink()
 
+    print("\n=== lock transacional órfão (CL-617, 26/11)")
+    trava = pasta / "mapa-semantico.jsonl.lock"
+    morto = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    trava.write_text(f"pid={morto.stdout.strip()} quando=2026-11-26T10:00:00Z\n", encoding="utf-8")
+    r = py("extrair.py")
+    checar("lock de processo que já terminou é removido e a extração segue",
+           r.returncode == 0 and "lock órfão removido" in r.stderr and not trava.exists(), r.stderr[-300:])
+    trava.write_text(f"pid={os.getpid()} quando=2026-11-26T10:00:00Z\n", encoding="utf-8")
+    r = py("planejar_mapeamento.py")
+    checar("lock de processo vivo continua travando, e diz como liberar",
+           r.returncode != 0 and "ainda está vivo" in (r.stdout + r.stderr) and trava.exists(), (r.stdout + r.stderr)[-300:])
+    trava.unlink()
+
     print("\n=== fluxo pelo MediatR: base genérica, padrão aprovado e ligação curada")
     r = py("extrair.py", "--fluxo", "POST /api/pedidos")
     checar("handler por base genérica é ligado", "trata-casada (base-generica)" in r.stdout, r.stdout[-600:])
@@ -550,6 +567,12 @@ def executar(raiz: Path) -> int:
 
     catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
     ids = {n["id"] for n in catalogo["nos"]}
+    rejeitar = [n for n in catalogo["nos"] if n["id"].startswith("Loja.Aprovacao.AprovacoesController.Rejeitar")]
+    checar("[HttpPost] sem template com [Route] no método: a rota é a do método (webhook do CL-617)",
+           rejeitar and rejeitar[0].get("kind") == "endpoint" and rejeitar[0].get("rota") == "rejeicoes/{provedorId}",
+           str(rejeitar[:1]))
+    r = py("extrair.py", "--fluxo", "POST /api/aprovacoes/rejeicoes/{provedorId}")
+    checar("e o fluxo acha a rota completa", "Rejeitar" in r.stdout and "não encontr" not in r.stdout.lower(), r.stdout[-400:])
     arestas = catalogo["arestas"]
     checar("MediatR: comando passado por variável local liga ao handler",
            any(a["tipo"] == "trata-casada" and a["de"].startswith("Loja.Aprovacao.AprovacoesController.Aprovar")
@@ -696,6 +719,25 @@ def executar(raiz: Path) -> int:
            saida[:500])
     violador.unlink()
     (raiz / "src" / "Loja" / "ZetaCriarCommandHandler.cs").unlink()
+
+    print("\n=== receitas para os papéis sem porta (CL-617): enumeração, mapeador e função pura")
+    papeis = raiz / "src" / "Loja" / "Papeis.cs"
+    papeis.write_text(
+        "namespace Loja.Papeis\n{\n    public enum SituacaoPedido { Aberto, Pago }\n\n"
+        "    public class PedidoMapper\n    {\n        public string Mapear(int id) => id.ToString();\n    }\n\n"
+        "    public static class Arredondamento\n    {\n        public static decimal DuasCasas(decimal v) => decimal.Round(v, 2);\n    }\n\n"
+        "    public static class DependencyInjection\n    {\n        public static int AddLoja(this int s) => s;\n    }\n}\n",
+        encoding="utf-8")
+    py("extrair.py")
+    py("planejar_mapeamento.py")
+    py("arquitetura.py")
+    receitas = {papel: m.harness_receita(papel, raiz=str(raiz)) for papel in ("enum", "mapper", "funcao-pura")}
+    checar("harness_receita tem receita para enum, mapper e funcao-pura",
+           "SituacaoPedido" in receitas["enum"] and "PedidoMapper" in receitas["mapper"]
+           and "Arredondamento" in receitas["funcao-pura"], str({k: v[:120] for k, v in receitas.items()}))
+    checar("classe estática de registro não vira função pura", "DependencyInjection" not in receitas["funcao-pura"],
+           receitas["funcao-pura"][:300])
+    papeis.unlink()
     py("extrair.py")
     py("planejar_mapeamento.py")
     py("arquitetura.py")

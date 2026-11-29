@@ -809,9 +809,14 @@ def diagnosticar(raiz: Path, arquivos: list[str]) -> list[str]:
     if "papeis" in config and "papeis" not in limites:
         limites["papeis"] = config["papeis"]
     entregas, por_arquivo, linhas = [], {}, []
+    from validar_entrega import RE_TESTE
     for rel in arquivos:
         alvo = raiz / rel
         linguagem = linguagem_de(rel)
+        if RE_TESTE.search(rel):
+            linhas.append(f"- {rel}: teste — fora da régua de estrutura, como no validar_entrega.py (a régua vale para "
+                          "arquivo de produção, CLAUDE.md §12)")
+            continue
         if not linguagem or not alvo.is_file():
             linhas.append(f"- {rel}: ignorado ({'não existe' if linguagem else 'linguagem sem régua'})")
             continue

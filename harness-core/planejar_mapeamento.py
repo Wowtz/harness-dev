@@ -197,10 +197,16 @@ class BloqueioExclusivoPlanejamento:
                 self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600,
             )
         except FileExistsError as exc:
-            raise ErroPlanejamento(
-                "planejamento abortado sem escrever: lock transacional ativo em "
-                f"{self.caminho}"
-            ) from exc
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from lock_transacional import liberar_se_orfao
+            removido, motivo = liberar_se_orfao(self.caminho)
+            if not removido:
+                raise ErroPlanejamento(
+                    "planejamento abortado sem escrever: lock transacional ativo em "
+                    f"{self.caminho}: {motivo}"
+                ) from exc
+            print(f"aviso: {motivo}", file=sys.stderr)
+            return self.__enter__()
         except OSError as exc:
             raise ErroPlanejamento(
                 f"não foi possível criar lock exclusivo {self.caminho}: {exc}"

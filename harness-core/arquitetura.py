@@ -293,7 +293,7 @@ def violador_de_regras(raiz: Path):
         config = json.loads((AQUI / "validacao.json").read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         config = {}
-    cfg, tipos, cache = regras_codigo.config_regras(config), regras_codigo.tipos_do_catalogo(AQUI), {}
+    cfg, tipos, cache = regras_codigo.config_regras(config, raiz), regras_codigo.tipos_do_catalogo(AQUI), {}
 
     def viola(membro) -> list[str]:
         rel = membro.get("arquivo") or ""

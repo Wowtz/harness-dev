@@ -765,7 +765,7 @@ def violacoes_de_regras(pasta: Path, config: dict, rel: str, texto: str, ativas:
     return [{"arquivo_rel": rel, "linha": linha, "regra": id_regra,
              "titulo": f"regra {id_regra} ({por_id[id_regra]['titulo']}): {trecho} — conserto: "
                        f"{por_id[id_regra]['conserto']}"}
-            for id_regra, achados in rc.violacoes(texto, rel, ativas, rc.config_regras(config), tipos).items()
+            for id_regra, achados in rc.violacoes(texto, rel, ativas, rc.config_regras(config, pasta.parent), tipos).items()
             for linha, trecho in achados]
 
 
@@ -788,7 +788,7 @@ def inventario_de_regras(raiz: Path) -> list[str]:
                            cwd=raiz, capture_output=True).stdout.decode("utf-8", errors="replace")
     arquivos = sorted(c for c in saida.split("\0") if c and not c.startswith(".harness/") and not RE_TESTE.search(c)
                       and not e_gerado(raiz, c, config))
-    achado = rc.inventario(raiz, arquivos, ativas, rc.config_regras(config), rc.tipos_do_catalogo(pasta))
+    achado = rc.inventario(raiz, arquivos, ativas, rc.config_regras(config, raiz), rc.tipos_do_catalogo(pasta))
     linhas = [f"# inventário das regras de arquitetura · {len(arquivos)} arquivo(s) de produção .cs"]
     for regra in ativas:
         violadores = achado[regra["id"]]

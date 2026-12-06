@@ -1275,6 +1275,41 @@ def extrair_armadilhas(rel: str, src: bytes, armadilhas: list):
                                "trecho": txt.splitlines()[linha - 1].strip()[:140]})
 
 
+def _consultas_codigo():
+    """consultas_codigo.py da MESMA pasta (mesma geração do núcleo); None em instalação antiga, sem o módulo."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import consultas_codigo
+    except ImportError:
+        return None
+    return consultas_codigo
+
+
+def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[dict, dict]:
+    """(índices por entidade, DbSets) lidos do snapshot do EF, da configuração, de atributos, de migrações e dos .sql."""
+    modulo = _consultas_codigo()
+    if modulo is None:
+        return {}, {}
+    entradas, dbsets = [], {}
+    for _p, lang, src, rel, _arvore in mapeaveis:
+        if lang != "cs":
+            continue
+        texto = src.decode("utf-8", errors="replace")
+        if "DbSet" in texto:
+            dbsets.update(modulo.dbsets_do_fonte(texto))
+        if re.search(r"HasKey|HasIndex|HasAlternateKey|ToTable|HasOne|\[\s*Index\s*\(|\[\s*Key\s*\]|migrationBuilder|BuildModel",
+                     texto):
+            entradas += modulo.indices_do_fonte(rel, texto)
+    for item in inventario:
+        if item["caminho"].lower().endswith(".sql"):
+            try:
+                texto = (raiz / item["caminho"]).read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            entradas += modulo.indices_do_fonte(item["caminho"], texto)
+    return modulo.consolidar_indices(entradas, dbsets), dbsets
+
+
 def armadilhas_no_fluxo(cat: dict, origem: str, passos: list) -> list[dict]:
     """Armadilhas que tocam este fluxo: as globais de HTTP numa porta HTTP; a de entidade, DbContext ou
     cliente HTTP quando algum passo (ou a classe dele) usa ou injeta o alvo."""
@@ -5777,6 +5812,7 @@ def _main_impl():
                if item["estado"] in {"mapeado", "suspeito"}
            ]),
            "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts, "armadilhas": armadilhas}
+    cat["indices"], cat["dbsets"] = catalogo_de_indices(raiz, mapeaveis, inventario)
     _registrar_progresso("casando chamadas HTTP com endpoints", forcar=True)
     cat["http_casadas"] = juntar_http(nos, arestas)
 

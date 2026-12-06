@@ -63,6 +63,12 @@ DETECTORES = {
     "contrato-papel": "tipo do papel (pelo sufixo) sem a base, o sealed ou o record do contrato ratificado",
     "erro-sem-campo": "erro de entrada sem identificar o campo: AddError(\"texto\") de um argumento só, Validate() que "
                       "devolve string, ou BadRequest/UnprocessableEntity/Conflict fora do envelope de erro do projeto",
+    "token-de-cancelamento": "método assíncrono com I/O sem CancellationToken, token descartado (CancellationToken.None/"
+                             "default), token não repassado ao I/O que o aceita, ou token guardado em campo",
+    "escrita-dupla": "commit (SaveChanges) e publicação no broker no mesmo método sem outbox no repositório: cair entre "
+                     "os dois deixa o banco e a mensagem divergentes",
+    "transacao-com-retry": "BeginTransaction manual com EnableRetryOnFailure, fora de CreateExecutionStrategy().Execute: "
+                           "o EF lança InvalidOperationException",
 }
 # Sufixos de papel que a inferência agrupa; o mais longo que casar decide (CommandHandler antes de Handler).
 SUFIXOS_PAPEL = ["CommandHandler", "QueryHandler", "DomainEventHandler", "IntegrationEventHandler", "EventHandler",
@@ -85,7 +91,65 @@ CONFIG_PADRAO = {
     "erro_metodos_resposta": ["BadRequest", "UnprocessableEntity", "Conflict"],
     "erro_envelope": ["ValidationProblem", "ProblemDetails", "ValidationProblemDetails"],
     "erro_metodos_validacao": ["Validate", "Validar", "Valida", "ValidateInput"],
+    "broker_receptores": ["bus", "publishendpoint", "sendendpoint", "producer", "produtor", "topic", "topico", "queue",
+                          "fila", "sns", "sqs", "servicebus", "kafka", "rabbit", "channel", "canal", "cappublisher",
+                          "eventbus", "mensageria", "broker"],
 }
+BROKER_METODOS = {"Publish", "PublishAsync", "Send", "SendAsync", "Produce", "ProduceAsync", "BasicPublish",
+                  "BasicPublishAsync", "SendMessageAsync", "SendMessagesAsync", "PublishBatch", "PublishBatchAsync",
+                  "Publicar", "PublicarAsync", "Enviar", "EnviarAsync"}
+TIPOS_ASSINCRONOS = re.compile(r"^(?:System\.Threading\.Tasks\.)?(?:Task|ValueTask)(?:<.*>)?$|"
+                               r"^(?:System\.Collections\.Generic\.)?IAsyncEnumerable<")
+# Parâmetro que carrega o token: HttpContext (RequestAborted), ConsumeContext<T>, IJobExecutionContext e afins. Lista
+# fechada: `CatalogContext` é DbContext do EF, não carrega token nenhum.
+RE_CONTEXTO_COM_TOKEN = re.compile(r"^I?(?:Http|Consume|ServerCall|MessageHandler|JobExecution|Perform|EndpointFilterInvocation|"
+                                   r"Action|ActionExecuting|ResourceExecuting|ResultExecuting|Exception|AuthorizationFilter|"
+                                   r"HubCaller|HubInvocation|PageHandlerExecuting|Saga|BehaviorContext)Context$|"
+                                   r"^IJobCancellationToken$|^PerformContext$")
+ACEITAM_TOKEN = {
+    "ToListAsync", "ToArrayAsync", "FirstAsync", "FirstOrDefaultAsync", "SingleAsync", "SingleOrDefaultAsync",
+    "LastAsync", "LastOrDefaultAsync", "AnyAsync", "AllAsync", "CountAsync", "LongCountAsync", "SumAsync", "MinAsync",
+    "MaxAsync", "AverageAsync", "ToDictionaryAsync", "ToHashSetAsync", "ContainsAsync", "ForEachAsync", "LoadAsync",
+    "FindAsync", "SaveChangesAsync", "ExecuteUpdateAsync", "ExecuteDeleteAsync", "ExecuteSqlAsync", "ExecuteSqlRawAsync",
+    "ExecuteSqlInterpolatedAsync", "BeginTransactionAsync", "CommitAsync", "RollbackAsync", "GetAsync", "PostAsync",
+    "PutAsync", "DeleteAsync", "PatchAsync", "GetStringAsync", "GetStreamAsync", "GetByteArrayAsync",
+    "GetFromJsonAsync", "PostAsJsonAsync", "PutAsJsonAsync", "PatchAsJsonAsync", "DeleteFromJsonAsync",
+    "ReadAsStringAsync", "ReadFromJsonAsync", "ReadAsStreamAsync", "ReadAsByteArrayAsync", "ValidateAsync",
+    "ValidateAndThrowAsync"}
+RE_MENSAGEIRO = re.compile(r"(?i)mediat|sender|publisher|bus|endpoint")
+RE_TOKEN_NO_ARGUMENTO = re.compile(r"CancellationToken|RequestAborted|stoppingToken|ConnectionAborted")
+_FATOS: dict[str, dict] = {}
+
+
+def fatos_do_repositorio(raiz: Path | None) -> dict:
+    """O que só o repositório inteiro responde: há outbox? o EF repete comandos (EnableRetryOnFailure)?
+
+    `git grep` nos .cs, uma vez por raiz e por processo. Sem git, nada é afirmado (dicionário vazio)."""
+    if raiz is None:
+        return {}
+    chave = str(Path(raiz).resolve())
+    if chave in _FATOS:
+        return _FATOS[chave]
+    import subprocess
+    def tem(padrao: str) -> bool:
+        try:
+            r = subprocess.run(["git", "grep", "-l", "-E", padrao, "--", "*.cs"], cwd=raiz, capture_output=True)
+        except OSError:
+            return False
+        return r.returncode == 0 and bool(r.stdout.strip())
+    try:
+        hubs = subprocess.run(["git", "grep", "-h", "-o", "-E", r"Hub(Context)?\s*<\s*(\w+\s*,\s*)?\w+\s*>", "--", "*.cs"],
+                              cwd=raiz, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    except OSError:
+        hubs = ""
+    _FATOS[chave] = {
+        "outbox": tem(r"AddEntityFrameworkOutbox|UseBusOutbox|AddInMemoryOutbox|UseInMemoryOutbox|EnableOutbox\(|"
+                      r"AddMongoDbOutbox|UseOutbox|IntegrationEventLog|AddCap\(|ICapPublisher|AddOutbox"),
+        "retry_sql": tem(r"EnableRetryOnFailure"),
+        "clientes_signalr": sorted({m.group(1) for m in re.finditer(r"<\s*(?:\w+\s*,\s*)?(\w+)\s*>", hubs)
+                                    if m.group(1).startswith("I")}),
+    }
+    return _FATOS[chave]
 RE_RETORNO_TEXTO = re.compile(r"^(?:Task<|ValueTask<)?(?:string\??|(?:IEnumerable|IList|IReadOnlyList|IReadOnlyCollection|"
                               r"ICollection|List)<string\??>|string\[\])>?$")
 ESCOPO_PADRAO = "**/*.cs"
@@ -182,9 +246,13 @@ def regras_do_plano(pasta: Path, so_ativas: bool = True) -> list[dict]:
     return [r for r in todas if r.get("cobranca") == "plano" and (r.get("ativa", True) or not so_ativas)]
 
 
-def config_regras(config: dict | None) -> dict:
+def config_regras(config: dict | None, raiz: Path | None = None) -> dict:
+    """Listas dos detectores (validacao.json → "regras" sobre o padrão) e, com a raiz, os fatos do repositório."""
     proprio = (config or {}).get("regras") or {}
-    return {chave: list(proprio.get(chave, padrao)) for chave, padrao in CONFIG_PADRAO.items()}
+    cfg = {chave: list(proprio.get(chave, padrao)) for chave, padrao in CONFIG_PADRAO.items()}
+    if raiz is not None:
+        cfg["_fatos"] = fatos_do_repositorio(raiz)
+    return cfg
 
 
 # ---------------------------------------------------------------- escopo
@@ -381,6 +449,60 @@ def _e_tarefa(no, src: bytes, locais: set[str]) -> bool:
     return False
 
 
+def _parametros(metodo, src: bytes) -> list[tuple[str, str]]:
+    lista = metodo.child_by_field_name("parameters")
+    return [(_texto(p.child_by_field_name("type"), src), _texto(p.child_by_field_name("name"), src))
+            for p in (lista.children if lista is not None else []) if p.type == "parameter"]
+
+
+def _fontes_de_token(metodo, src: bytes) -> list[str]:
+    """Nomes pelos quais o método alcança um token: parâmetro CancellationToken ou contexto que o carrega."""
+    return [nome for tipo, nome in _parametros(metodo, src)
+            if _nome_simples(tipo) == "CancellationToken" or RE_CONTEXTO_COM_TOKEN.search(_nome_simples(tipo))]
+
+
+def _sem_token(metodo, src: bytes) -> str | None:
+    nome = _texto(metodo.child_by_field_name("name"), src)
+    modificadores = {_texto(c, src) for c in metodo.children if c.type == "modifier"}
+    if "override" in modificadores or nome in ("Main", "DisposeAsync", "Dispose"):
+        return None
+    retorno = _texto(metodo.child_by_field_name("returns") or metodo.child_by_field_name("type"), src).replace(" ", "")
+    if not TIPOS_ASSINCRONOS.match(retorno) or _fontes_de_token(metodo, src):
+        return None
+    corpo = metodo.child_by_field_name("body")
+    if corpo is not None:
+        faz_io = any(n.type == "await_expression" or (
+            n.type == "invocation_expression" and re.search(r"Async$", re.sub(r"<.*$", "", _texto(
+                n.child_by_field_name("function"), src))) is not None) for n in _nos(corpo))
+        if not faz_io:
+            return None
+    return (f"{nome} é assíncrono e faz I/O sem CancellationToken: receba o token como último parâmetro e repasse "
+            "até o I/O (o token nasce na porta: action, consumer, job, worker)")
+
+
+def _token_nao_repassado(no, src: bytes) -> str | None:
+    funcao = no.child_by_field_name("function")
+    if funcao is None or funcao.type != "member_access_expression":
+        return None
+    nome = re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src))
+    receptor = _texto(funcao.child_by_field_name("expression"), src).split(".")[-1]
+    if nome not in ACEITAM_TOKEN and not (nome in ("Send", "Publish", "SendAsync", "PublishAsync")
+                                          and RE_MENSAGEIRO.search(receptor)):
+        return None
+    metodo = _metodo_que_contem(no)
+    if metodo is None or metodo.type != "method_declaration":
+        return None
+    fontes = _fontes_de_token(metodo, src)
+    if not fontes:
+        return None
+    argumentos = _texto(no.child_by_field_name("arguments"), src)
+    if re.search(r"(?i)\b(?:cancel\w*|ct|token)\s*:\s*default\b", argumentos):
+        return None  # o argumento já é acusado como token descartado
+    if RE_TOKEN_NO_ARGUMENTO.search(argumentos) or any(re.search(rf"\b{re.escape(f)}\b", argumentos) for f in fontes):
+        return None
+    return f"token não repassado para {nome}: {_texto(no, src)[:70]} — passe {fontes[0]}"
+
+
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
              tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
@@ -393,6 +515,11 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
 
     def achar(no, trecho: str | None = None):
         achados.setdefault(no.start_point, (trecho or _texto(no, src)).replace("\n", " ")[:120])
+
+    teste = bool(RE_TESTE_ARQUIVO.search(caminho.replace("\\", "/")))
+    fatos = cfg.get("_fatos") or {}
+    if detector == "token-de-cancelamento" and (teste or composicao):
+        return []
 
     for no in _nos(raiz):
         t = no.type
@@ -478,6 +605,73 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
                 if RE_RETORNO_TEXTO.match(retorno) or saida_texto:
                     achar(no.child_by_field_name("name") or no, f"{_texto(no.child_by_field_name('name'), src)} devolve só texto "
                                                                 "de erro, sem o campo")
+        elif detector == "token-de-cancelamento":
+            if t == "method_declaration":
+                dono = no.parent.parent if no.parent is not None else None
+                if dono is not None and dono.type == "interface_declaration" and \
+                        _texto(dono.child_by_field_name("name"), src) in (fatos.get("clientes_signalr") or []):
+                    continue  # cliente tipado do SignalR: o protocolo não leva CancellationToken
+                problema = _sem_token(no, src)
+                if problema:
+                    achar(no.child_by_field_name("name") or no, problema)
+            elif t == "argument":
+                rotulo = next((c for c in no.children if c.type == "identifier"), None) \
+                    if any(c.type == ":" for c in no.children) else None
+                valor = _texto(no.named_children[-1], src).replace(" ", "") if no.named_children else ""
+                nomeado = rotulo is not None and re.search(r"(?i)cancel|^ct$|token", _texto(rotulo, src))
+                if valor in ("CancellationToken.None", "System.Threading.CancellationToken.None",
+                             "default(CancellationToken)") or (nomeado and valor == "default"):
+                    metodo = _metodo_que_contem(no)
+                    if metodo is None or _texto(metodo.child_by_field_name("name"), src) != "Main":
+                        achar(no, f"token descartado ({_texto(no, src)}): o cancelamento de quem chamou não chega aqui — "
+                                  "repasse o token recebido")
+            elif t in ("field_declaration", "property_declaration"):
+                tipo = no.child_by_field_name("type") if t == "property_declaration" else next(
+                    (c.child_by_field_name("type") for c in no.children if c.type == "variable_declaration"), None)
+                if _nome_simples(_texto(tipo, src)) == "CancellationToken":
+                    achar(no, f"token guardado em campo ({_texto(no, src).strip()[:60]}): token é do chamador e da "
+                              "chamada — receba por parâmetro, nunca guarde")
+            elif t == "invocation_expression":
+                faltou = _token_nao_repassado(no, src)
+                if faltou:
+                    achar(no, faltou)
+        elif detector == "escrita-dupla" and t == "method_declaration" and not fatos.get("outbox"):
+            commit = publicacao = None
+            corpo = no.child_by_field_name("body")
+            for interno in (_nos(corpo) if corpo is not None else []):
+                if interno.type != "invocation_expression":
+                    continue
+                funcao = interno.child_by_field_name("function")
+                if funcao is None or funcao.type != "member_access_expression":
+                    continue
+                nome = re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src))
+                receptor = _texto(funcao.child_by_field_name("expression"), src).split(".")[-1].lower()
+                if nome in ("SaveChanges", "SaveChangesAsync") or (
+                        nome in ("Commit", "CommitAsync") and re.search(r"uow|unitofwork|unidade|context|contexto", receptor)):
+                    commit = commit or interno
+                elif nome in BROKER_METODOS and any(r in receptor for r in cfg.get("broker_receptores", [])):
+                    publicacao = publicacao or interno
+            if commit is not None and publicacao is not None:
+                achar(no.child_by_field_name("name") or no,
+                      f"{_texto(no.child_by_field_name('name'), src)}: commit ({_texto(commit, src)[:40]}) e publicação "
+                      f"({_texto(publicacao, src)[:40]}) no mesmo método, sem outbox no repositório")
+        elif detector == "transacao-com-retry" and t == "invocation_expression":
+            funcao = no.child_by_field_name("function")
+            nome = _texto(funcao.child_by_field_name("name"), src) if funcao is not None and \
+                funcao.type == "member_access_expression" else ""
+            metodo = _metodo_que_contem(no)
+            auxiliar = metodo is not None and _texto(metodo.child_by_field_name("name"), src).startswith("BeginTransaction")
+            if nome in ("BeginTransaction", "BeginTransactionAsync") and not auxiliar and (
+                    fatos.get("retry_sql") or "EnableRetryOnFailure" in texto):
+                dentro_da_estrategia = any(
+                    a.type == "invocation_expression" and re.search(
+                        r"(?i)(strateg|estrateg).*\.(Execute|ExecuteAsync|ExecuteInTransaction|ExecuteInTransactionAsync)$|"
+                        r"CreateExecutionStrategy\(\)\.(Execute|ExecuteAsync)",
+                        _texto(a.child_by_field_name("function"), src) or "")
+                    for a in _ancestrais(no))
+                if not dentro_da_estrategia:
+                    achar(no, f"{_texto(no, src)[:60]} com EnableRetryOnFailure fora de "
+                              "CreateExecutionStrategy().ExecuteAsync(...)")
         elif detector == "region" and t == "preproc_region":
             achar(no, _texto(no, src).strip())
         elif detector == "contrato-papel" and t in ("class_declaration", "record_declaration", "struct_declaration"):

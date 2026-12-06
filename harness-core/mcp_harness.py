@@ -1040,7 +1040,14 @@ APELIDOS_EXEMPLO = {
     "unit-of-work": "unidade-de-trabalho", "unitofwork": "unidade-de-trabalho", "iunitofwork": "unidade-de-trabalho", "uow": "unidade-de-trabalho",
     "configuration": "configuracao-ef", "entitytypeconfiguration": "configuracao-ef", "ef": "configuracao-ef", "dbcontext": "configuracao-ef",
     "leitura": "consultas", "read-model": "consultas", "integration-event": "evento-de-integracao", "integrationevent": "evento-de-integracao",
-    "iproducer": "producer", "publisher": "producer", "publicador": "producer", "ipublisher": "producer", "outbox": "producer",
+    "iproducer": "producer", "publisher": "producer", "publicador": "producer", "ipublisher": "producer",
+    "outbox": "outbox-e-inbox", "inbox": "outbox-e-inbox", "idempotente": "outbox-e-inbox", "idempotencia": "outbox-e-inbox",
+    "escrita-dupla": "outbox-e-inbox", "cancellationtoken": "cancelamento", "token": "cancelamento",
+    "cancelamento-e-commit": "cancelamento", "sql": "consulta-sql-bruta", "sql-bruto": "consulta-sql-bruta",
+    "fromsql": "consulta-sql-bruta", "sqlquery": "consulta-sql-bruta", "dapper": "consulta-sql-bruta",
+    "n+1": "teste-contagem-consultas", "n-mais-um": "teste-contagem-consultas", "contagem": "teste-contagem-consultas",
+    "interceptor": "teste-contagem-consultas", "erro": "resultado", "problemdetails": "resultado",
+    "contrato-de-erro": "resultado",
     "iconsumer": "consumer", "listener": "consumer", "subscriber": "consumer", "integrationeventhandler": "consumer",
     "iworker": "worker", "backgroundservice": "worker", "hostedservice": "worker", "ihostedservice": "worker", "background": "worker",
     "ijob": "job", "quartz": "job", "hangfire": "job", "agendado": "job", "scheduled": "job",
@@ -1147,6 +1154,96 @@ def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7,8,9
         m = re.search(r"^## Decisões humanas.*?(?=^## |\Z)", arq, flags=re.M | re.S)
         if m: out.append(m.group(0).strip())
     return cortar("\n\n".join(out) or "seções não encontradas")
+
+SQL_LISTAR_INDICES = (
+    "SQL Server — índices: SELECT t.name tabela, i.name indice, i.is_unique, i.is_primary_key, c.name coluna, "
+    "ic.key_ordinal FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id "
+    "JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id JOIN sys.tables t ON t.object_id = "
+    "i.object_id WHERE t.name = '<Tabela>' ORDER BY i.name, ic.key_ordinal;\n"
+    "SQL Server — FKs: SELECT fk.name, c.name coluna, OBJECT_NAME(fk.referenced_object_id) para FROM sys.foreign_keys fk "
+    "JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id JOIN sys.columns c ON c.object_id = "
+    "fkc.parent_object_id AND c.column_id = fkc.parent_column_id WHERE OBJECT_NAME(fk.parent_object_id) = '<Tabela>';\n"
+    "PostgreSQL: SELECT indexname, indexdef FROM pg_indexes WHERE tablename = '<tabela>'; e SELECT conname, "
+    "pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '<tabela>'::regclass;")
+
+
+def _modulo_da_harness(pasta: Path, nome: str):
+    """Módulo do núcleo que vive NESTA `.harness/`, carregado por caminho (mesma geração; mesma razão do _planner)."""
+    import importlib.util
+    alvo = pasta / f"{nome}.py"
+    if not alvo.exists():
+        alvo = Path(__file__).resolve().parent / f"{nome}.py"
+    if not alvo.exists():
+        raise ValueError(f"{nome}.py ausente — reinstale o harness (núcleo 2.12+)")
+    chave = f"{nome}:{alvo}"
+    guardado = _PLANNERS.get(chave)
+    if guardado and guardado[0] == alvo.stat().st_mtime_ns:
+        return guardado[1]
+    if str(alvo.parent) not in sys.path:
+        sys.path.insert(0, str(alvo.parent))
+    spec = importlib.util.spec_from_file_location(f"_{nome}_{abs(hash(chave))}", alvo)
+    modulo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(modulo)
+    _PLANNERS[chave] = (alvo.stat().st_mtime_ns, modulo)
+    return modulo
+
+
+def _descrever_indices(entidade: str, info: dict, cc) -> list[str]:
+    L = [f"## {entidade}" + (f" (tabela {info['tabela']})" if info.get("tabela") else "") + f" — fontes: {', '.join(info.get('fontes') or ['?'])}"]
+    if info.get("chave"):
+        L.append(f"- chave: {', '.join(info['chave'])}")
+    if info.get("indices"):
+        L.append("- índices: " + " · ".join(", ".join(i["colunas"]) + (" (único)" if i.get("unico") else "") for i in info["indices"]))
+    if info.get("uks"):
+        L.append("- UK: " + " · ".join(", ".join(u["colunas"]) for u in info["uks"]))
+    if info.get("fks"):
+        L.append("- FK: " + " · ".join(f"{', '.join(f['colunas'])} → {f.get('para') or '?'} "
+                                       f"({'com índice' if f.get('indexado') else 'FK sozinha não é índice'})" for f in info["fks"]))
+    L.append(f"- colunas que abrem índice (o banco busca pela primeira coluna): {', '.join(cc.lideres(entidade, info))}")
+    if not cc.confiavel(info):
+        L.append("- só o MODELO descreve estes índices (configuração/atributo), não o banco: confirme com o humano antes de "
+                 "afirmar que falta índice")
+    return L
+
+
+@ferramenta()
+@guard
+def harness_indices(entidade: str = "", raiz: Optional[str] = None) -> str:
+    """Índices conhecidos de uma entidade — chave, índices, UK e FK — e de onde vêm: snapshot do EF, migração, .sql do
+    repositório, configuração/atributo (descreve o modelo, não prova o banco) ou o que o humano informou em
+    `.harness/indices-informados.json`. Sem `entidade`: o resumo e as entidades com DbSet sem nenhuma informação.
+    Entidade desconhecida numa consulta a tunar: PERGUNTE ao humano (FK, UK, índices) — a resposta traz o SQL que os lista
+    no banco — e grave o que ele informar em indices-informados.json; nunca presuma."""
+    h = H(raiz)
+    cc = _modulo_da_harness(h, "consultas_codigo")
+    catalogo = js(h / "catalogo.json") or {}
+    if "indices" not in catalogo:
+        return "catalogo.json sem o catálogo de índices: rode `python .harness/extrair.py` (núcleo 2.12+)"
+    conhecidos = cc.indices_conhecidos(catalogo, h)
+    dbsets = catalogo.get("dbsets") or {}
+    if entidade.strip():
+        alvo = entidade.strip()
+        chave = next((e for e in conhecidos if e.lower() == alvo.lower()), None) or \
+            next((dbsets[d] for d in dbsets if d.lower() == alvo.lower() and dbsets[d] in conhecidos), None)
+        if chave is None:
+            return cortar(f"{alvo}: índices DESCONHECIDOS (nem snapshot, nem migração, nem .sql, nem informado). Antes de "
+                          "tunar: pergunte ao humano FK, UK e índices dessa tabela — uma pergunta, e encerre o turno — e grave "
+                          f"a resposta em .harness/{cc.ARQUIVO_INFORMADOS} no formato "
+                          '{"Entidade": {"tabela": "...", "chave": ["Id"], "indices": [{"colunas": ["A", "B"], "unico": false}], '
+                          '"uks": [{"colunas": ["X"]}], "fks": [{"colunas": ["ClienteId"], "para": "Cliente", "indexado": true}], '
+                          '"fonte": "quem e quando"}}.\nPara o humano obter os índices no banco:\n' + SQL_LISTAR_INDICES)
+        return cortar("\n".join(_descrever_indices(chave, conhecidos[chave], cc)))
+    L = [f"{len(conhecidos)} entidade(s) com índice conhecido"]
+    for nome in sorted(conhecidos):
+        info = conhecidos[nome]
+        L.append(f"- {nome}" + (f" ({info['tabela']})" if info.get("tabela") else "") +
+                 f": {len(info.get('indices') or [])} índice(s), chave {', '.join(info.get('chave') or ['?'])} · "
+                 f"{', '.join(info.get('fontes') or [])}" + ("" if cc.confiavel(info) else " · só o modelo"))
+    sem = sorted({e for e in dbsets.values() if e not in conhecidos})
+    if sem:
+        L.append(f"sem nenhuma informação de índice ({len(sem)}): {', '.join(sem[:30])} — pergunte antes de tunar consulta nelas")
+    return cortar("\n".join(L))
+
 
 @ferramenta()
 @guard

@@ -182,7 +182,7 @@ def secao_arquivos(texto: str) -> str | None:
 RE_CAMINHO = re.compile(r"`([^`\s]+\.[A-Za-z0-9]{1,8})`|(?:^|\s)((?:[\w.\-]+[\\/])+[\w.\-]+\.[A-Za-z0-9]{1,8})")
 SECAO_EXCECOES = re.compile(r"^[#\s>*-]*\**\s*Exce[cç][õo]es\s+estruturais\b.*?$(.*?)(?=^\s*#|\Z)",
                             re.MULTILINE | re.DOTALL | re.IGNORECASE)
-EXCECOES = ("reforma-adiada", "dry-coincidente")
+EXCECOES = ("reforma-adiada", "dry-coincidente", "consulta-aceita")
 # regra de arquitetura adiada para um arquivo: `regra-adiada:<id>` → nesse arquivo, a regra só não piora
 RE_REGRA_ADIADA = re.compile(r"regra-adiada:([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
 
@@ -1221,6 +1221,16 @@ def _estrutura():
         import estrutura_codigo
     return estrutura_codigo
 
+def _consultas():
+    _estrutura()
+    try:
+        import consultas_codigo
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import consultas_codigo
+    return consultas_codigo
+
+
 def _regras():
     _estrutura()  # põe a pasta do núcleo no sys.path quando precisa
     try:
@@ -1298,7 +1308,7 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
         regras_ativas = regras_codigo.regras(raiz / ".harness")
     except ImportError:  # instalação incompleta: a régua segue, as regras ficam de fora e o relatório diz
         regras_codigo, regras_ativas = None, []
-    cfg_regras = regras_codigo.config_regras(config) if regras_codigo else {}
+    cfg_regras = regras_codigo.config_regras(config, raiz) if regras_codigo else {}
     tipos_solucao = regras_codigo.tipos_do_catalogo(raiz / ".harness") if regras_ativas else None
     adiadas_regra = {tipo.split(":", 1)[1]: {normalizar(c) for c in caminhos}
                      for tipo, caminhos in excecoes.items() if tipo.startswith("regra-adiada:")}
@@ -1375,6 +1385,164 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     if catalogo is None:
         notas.append("DRY: sem catalogo.json, só entre os arquivos entregues")
     return violacoes, notas
+
+
+# ---------------------------------------------------------------- consultas (N+1, sargabilidade, índice, verificadas)
+SECAO_CONSULTAS = re.compile(r"^\s{0,3}#{1,2}\s*Consultas\b.*?$(.*?)(?=^\s{0,3}#{1,2}\s|\Z)",
+                             re.MULTILINE | re.DOTALL | re.IGNORECASE)
+ITENS_CONSULTA = (("índices usados (ou informados pelo humano)", r"[ií]ndice|index|\bPK\b|\bFK\b|\bUK\b|chave"),
+                  ("prova de N+1 (teste de contagem 1×10)", r"N\+1|1\s*[x×]\s*10|contagem"),
+                  ("SQL gerado (ToQueryString)", r"ToQueryString|SQL gerado|\bSELECT\b"),
+                  ("LINQ × SQL bruto (medido)", r"LINQ.{0,80}(SQL|bruto|raw)|(SQL|bruto|raw).{0,80}LINQ|FromSql|SqlQuery|Dapper"))
+
+
+def _catalogo_de_consultas(pasta: Path) -> tuple[dict, dict, bool]:
+    """(dbsets, índices conhecidos = catálogo + informados, catálogo tem índices)."""
+    consultas_codigo = _consultas()
+    try:
+        catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        catalogo = {}
+    return (catalogo.get("dbsets") or {}, consultas_codigo.indices_conhecidos(catalogo, pasta),
+            "indices" in catalogo)
+
+
+def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str]] | None = None
+                    ) -> tuple[list[dict], list[dict], list[dict], list[str]]:
+    """(violações, pendentes de tunagem, registros para o fechamento, notas) das consultas criadas ou alteradas.
+
+    Reprova (saída 6) o que é forma do código e se conserta nele: acesso a dado repetido por item (N+1) num método
+    criado ou alterado, e filtro não-sargável numa consulta criada ou alterada. Fica pendente — e precisa do registro
+    na seção `## Consultas` do trabalho — o que depende de índice: filtro sem índice que o abra, ou índice desconhecido
+    (aí o agente pergunta ao humano FK, UK e índices). Consulta já verificada com os mesmos índices não volta."""
+    try:
+        consultas_codigo = _consultas()
+    except ImportError:
+        return [], [], [], ["consultas: não avaliadas (consultas_codigo.py ausente em .harness/ — reinstale o harness)"]
+    pasta = raiz / ".harness"
+    dbsets, conhecidos, com_indices = _catalogo_de_consultas(pasta)
+    registro = consultas_codigo.verificadas(pasta)
+    aceitas = {c.replace("\\", "/") for c in (excecoes or {}).get("consulta-aceita", set())}
+    violacoes, pendentes, registros = [], [], []
+    criadas = ja_verificadas = 0
+    for rel in producao:
+        if not rel.endswith(".cs"):
+            continue
+        alvo = resolver(rel, raiz)
+        if not alvo.exists():
+            continue
+        atual = alvo.read_text(encoding="utf-8-sig", errors="replace")
+        anterior = versao_no_head(raiz, rel)
+        if anterior is not None and anterior == atual:
+            continue
+        aceita = rel.replace("\\", "/") in aceitas
+        agora = consultas_codigo.consultas(atual, dbsets)
+        alteradas = consultas_codigo.consultas_alteradas(agora, consultas_codigo.consultas(anterior, dbsets)
+                                                         if anterior is not None else [])
+        if not aceita:
+            for linha, mensagem in consultas_codigo.n_mais_um(atual, consultas_codigo.metodos_alterados(atual, anterior),
+                                                               dbsets):
+                violacoes.append({"arquivo": alvo, "linha": linha, "titulo": mensagem})
+        hashes_alteradas = {c["hash"] for c in alteradas}
+        for consulta in agora:
+            info = conhecidos.get(consulta["entidade"]) if consulta["entidade"] else None
+            hash_indices = consultas_codigo.hash_indices(info)
+            anterior_registro = registro.get((rel, consulta["hash"]))
+            nova = consulta["hash"] in hashes_alteradas
+            mudou_indice = (not nova and anterior_registro is not None and bool(hash_indices)
+                            and anterior_registro.get("indices_hash") != hash_indices)
+            if not nova and not mudou_indice:
+                continue
+            if nova and anterior_registro is not None and anterior_registro.get("indices_hash") == hash_indices:
+                ja_verificadas += 1
+                continue
+            criadas += nova
+            onde = f"{consulta['dono']}.{consulta['metodo']}".strip(".")
+            if not aceita:
+                for linha, trecho in consulta["nao_sargavel"]:
+                    violacoes.append({"arquivo": alvo, "linha": linha,
+                                      "titulo": f"filtro não-sargável em {onde}: {trecho} — o banco não usa o índice; "
+                                                "compare com a coluna pura (normalize o valor, não a coluna; StartsWith "
+                                                "no lugar de Contains; intervalo de datas no lugar de .Year)"})
+            achado = consultas_codigo.avaliar_indices(consulta, conhecidos)
+            if achado:
+                pendentes.append({"arquivo": rel, "onde": onde, "metodo": consulta["metodo"], "linha": consulta["linha"],
+                                  "tipo": achado["tipo"],
+                                  "mensagem": ("índices mudaram desde a verificação: " if mudou_indice else "")
+                                  + achado["mensagem"]})
+            registros.append({"arquivo": rel, "dono": consulta["dono"], "metodo": consulta["metodo"],
+                              "hash": consulta["hash"], "entidade": consulta["entidade"], "indices_hash": hash_indices,
+                              "pendencia": achado["tipo"] if achado else None})
+    notas = []
+    if criadas or ja_verificadas or pendentes:
+        notas.append(f"consultas: {criadas} criada(s) ou alterada(s), {ja_verificadas} já verificada(s) com os mesmos "
+                     f"índices, {len(pendentes)} pendente(s) de tunagem")
+    if (criadas or pendentes) and not com_indices:
+        notas.append("consultas: catalogo.json sem o catálogo de índices — rode `python .harness/extrair.py` (núcleo 2.12+)")
+    return violacoes, pendentes, registros, notas
+
+
+def consultas_sem_registro(pasta: Path, slug: str | None, pendentes: list[dict]) -> list[tuple[dict, list[str]]]:
+    """[(pendente, itens que faltam)] de cada consulta não tunada sem registro completo em `## Consultas`."""
+    caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
+    secao = SECAO_CONSULTAS.search(texto)
+    linhas = (secao.group(1) if secao else "").splitlines()
+    faltas = []
+    for pendente in pendentes:
+        nomes = [pendente["onde"], pendente["metodo"]]
+        inicio = next((i for i, linha in enumerate(linhas) if any(re.search(rf"\b{re.escape(n)}\b", linha)
+                                                                for n in nomes if n)), None)
+        if inicio is None:
+            faltas.append((pendente, [nome for nome, _ in ITENS_CONSULTA]))
+            continue
+        fim = next((j for j in range(inicio + 1, len(linhas)) if re.match(r"^(###|- `|\* `)", linhas[j].lstrip()[:5])
+                    and not any(n and n in linhas[j] for n in nomes)), len(linhas))
+        trecho = "\n".join(linhas[inicio:fim])
+        sem = [nome for nome, padrao in ITENS_CONSULTA if not re.search(padrao, trecho, re.IGNORECASE)]
+        if sem:
+            faltas.append((pendente, sem))
+    return faltas
+
+
+SECAO_CONSISTENCIA = re.compile(r"^\s{0,3}#{1,2}\s*Consist[eê]ncia\s+e\s+cancelamento\b.*?$(.*?)(?=^\s{0,3}#{1,2}\s|\Z)",
+                                re.MULTILINE | re.DOTALL | re.IGNORECASE)
+ITENS_CONSISTENCIA = (("fronteira da transação", r"transa|commit|unidade de trabalho|unit of work"),
+                      ("cancelamento (o token vale até o commit)", r"CancellationToken|cancel"),
+                      ("outbox e idempotência", r"outbox|idempot|inbox|duplicad"),
+                      ("saga (checklist respondido)", r"saga|compensa|orquestra|coreograf"))
+RE_UNIDADE_DE_TRABALHO = re.compile(r"\bSaveChanges(?:Async)?\s*\(|\.Commit(?:Async)?\s*\(")
+RE_MENSAGERIA = re.compile(r"\bIConsumer\s*<|\bConsumeContext\b|\bIHandleMessages\s*<|IIntegrationEventHandler|"
+                           r"\b(?:_?(?:bus|publishEndpoint|sendEndpoint|producer|eventBus|capPublisher))\s*\.\s*"
+                           r"(?:Publish|Send|Produce)\w*\s*\(", re.IGNORECASE)
+
+
+def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: list[str]) -> tuple[list[str], list[str]]:
+    """(arquivos que juntam unidade de trabalho e mensageria no plano, itens que `## Consistência e cancelamento` não
+    cobre). O plano que commita e publica (ou consome) precisa dizer onde a transação fecha, até onde o token vale,
+    como a mensagem não se perde nem duplica, e se precisa de saga."""
+    commit, mensagem = [], []
+    for rel in producao:
+        if not rel.endswith(".cs"):
+            continue
+        try:
+            texto = resolver(rel, raiz).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if RE_UNIDADE_DE_TRABALHO.search(texto):
+            commit.append(rel)
+        if RE_MENSAGERIA.search(texto):
+            mensagem.append(rel)
+    if not commit or not mensagem:
+        return [], []
+    caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
+    secao = SECAO_CONSISTENCIA.search(texto)
+    corpo = secao.group(1) if secao else ""
+    envolvidos = list(dict.fromkeys(commit + mensagem))
+    if not corpo.strip():
+        return envolvidos, [nome for nome, _ in ITENS_CONSISTENCIA]
+    return envolvidos, [nome for nome, padrao in ITENS_CONSISTENCIA if not re.search(padrao, corpo, re.IGNORECASE)]
 
 
 # ---------------------------------------------------------------- estilo (régua do time: .editorconfig, eslint, prettier)
@@ -1615,6 +1783,16 @@ def _cascata(args) -> int:
 
     L: list[str] = []
     rodada = 0
+    registros_c: list[dict] = []
+
+    def concluir_ok() -> int:
+        """Saída 0. No fechamento, as consultas criadas ou alteradas entram no registro das verificadas."""
+        if args.trabalho and args.fechamento and registros_c:
+            gravadas = _consultas().registrar_verificadas(pasta, [{**r, "trabalho": args.trabalho} for r in registros_c])
+            L.append(f"consultas verificadas registradas: {gravadas} (só voltam a ser checadas se mudarem ou se os "
+                     "índices delas mudarem)")
+        print("\n".join(L))
+        return SAIDA_OK
     if args.trabalho:
         rodada = registrar_rodada(pasta, args.trabalho, args.unidade or "unidade", args.nova_unidade, teto)
         if rodada > teto:
@@ -1713,6 +1891,42 @@ def _cascata(args) -> int:
             return SAIDA_ESTRUTURA
         if not any(n.startswith("estrutura:") for n in notas):
             L.append("estrutura ok")
+        # 2a. consultas: N+1 e não-sargável reprovam; o que depende de índice vira registro no dossiê
+        violacoes_c, pendentes_c, registros_c, notas_c = etapa_consultas(raiz, producao, excecoes)
+        L += notas_c
+        if violacoes_c:
+            L += relatorio_erros("consultas com N+1 ou filtro que não usa o índice", violacoes_c, raiz)
+            L.append("\nConserto no código: uma consulta para a lista inteira em vez de uma por item, e a coluna pura no "
+                     "filtro. Laço intencional (lote, paginação) é decisão humana: `consulta-aceita` em Exceções "
+                     "estruturais, com quem e quando.")
+            print("\n".join(L))
+            return SAIDA_ESTRUTURA
+        if pendentes_c:
+            faltas_c = consultas_sem_registro(pasta, args.trabalho, pendentes_c) if args.trabalho else \
+                [(p, []) for p in pendentes_c]
+            if faltas_c:
+                L.append(f"CONSULTAS NÃO TUNADAS ({len(faltas_c)}): registre cada uma em `## Consultas` do trabalho — "
+                         "índices usados, prova de N+1 (teste de contagem 1×10), SQL gerado e a comparação LINQ × SQL "
+                         "bruto medida. Índice desconhecido: pergunte ao humano (FK, UK, índices) antes de tunar.")
+                L += [f"- {p['arquivo']}:{p['linha']} {p['onde']}: {p['mensagem']}"
+                      + (f" — falta no registro: {', '.join(itens)}" if itens else "") for p, itens in faltas_c]
+                if args.fechamento:
+                    print("\n".join(L))
+                    return SAIDA_RASTREIO
+                L.append("(no --fechamento isto reprova com a saída 8.)")
+            else:
+                L.append(f"consultas: {len(pendentes_c)} não tunada(s) registrada(s) em `## Consultas`")
+        if args.trabalho:
+            envolvidos, faltas_consistencia = consistencia_sem_secao(raiz, pasta, args.trabalho, producao)
+            if envolvidos and faltas_consistencia:
+                aviso_consistencia = (
+                    f"CONSISTÊNCIA E CANCELAMENTO: o plano commita e publica/consome mensagem ({', '.join(envolvidos[:5])}) "
+                    f"e a seção `## Consistência e cancelamento` do trabalho não cobre: {', '.join(faltas_consistencia)}.")
+                if args.fechamento:
+                    L.append(aviso_consistencia)
+                    print("\n".join(L))
+                    return SAIDA_RASTREIO
+                L.append(aviso_consistencia + " (no --fechamento isto reprova com a saída 8.)")
         # 2b. estilo: a régua do time (.editorconfig / eslint / prettier) no que a unidade criou ou tocou
         tocados = [rel for rel in producao + testes if not intocado_no_head(raiz, rel)]
         estilo, notas_estilo = etapa_estilo(raiz, pilha, tocados, config, autorizados)
@@ -1761,8 +1975,7 @@ def _cascata(args) -> int:
         L.append(f"{total} teste(s), todos passando")
         # 4. cobertura
         if not cobertura:
-            print("\n".join(L))
-            return SAIDA_OK
+            return concluir_ok()
         if not xmls:
             L.append("cobertura: nenhum relatório gerado — o projeto de teste tem coverlet.collector (ou o Jest tem "
                      "cobertura)? Ferramenta ausente é tecnologia nova: decisão humana.")
@@ -1772,8 +1985,7 @@ def _cascata(args) -> int:
         if not producao:
             L.append("cobertura: sem arquivos de produção autorizados para medir"
                      + (" (rode com --trabalho para filtrar pelo dossiê)" if not args.trabalho else ""))
-            print("\n".join(L))
-            return SAIDA_OK
+            return concluir_ok()
         linhas_cobertura, abaixo = relatorio_cobertura(producao, mapa, raiz, meta)
         L += linhas_cobertura
         if abaixo:
@@ -1784,8 +1996,7 @@ def _cascata(args) -> int:
         L.append("\ntudo verde: build, testes e cobertura"
                  + (f" — exceto {len(nao_executados)} teste(s) não executado(s) por exigir infraestrutura" if nao_executados else "")
                  + ".")
-        print("\n".join(L))
-        return SAIDA_OK
+        return concluir_ok()
     except TempoEsgotado as exc:
         if args.trabalho and rodada:
             devolver_rodada(pasta, args.trabalho, args.unidade or "unidade", rodada)

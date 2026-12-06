@@ -94,6 +94,9 @@ DO_INSTALADOR = {
 # confere que as pontas existem e grava o hash de cada uma. Editar à mão produziria
 # ligação sem hash, que nunca viraria suspeita quando o código mudasse.
 SO_POR_SCRIPT = {"arestas-curadas.jsonl", "padroes-fluxo.json"}
+# Registro das consultas verificadas: só o validar_entrega --fechamento grava, depois da cascata verde e do registro
+# completo no dossiê. Escrito à mão, valeria como "consulta tunada" sem prova nenhuma.
+SO_PELO_VALIDADOR = {"consultas-verificadas.jsonl"}
 
 # Árvore do /reuso-granular: o registro diz qual sessão é qual parte, e a entrega é o hash do
 # que a parte entregou no --fechamento. Escritos à mão, liberariam escrita de outra parte ou
@@ -125,6 +128,8 @@ PADROES_LIVRES = (
     re.compile(r"^gabarito-mapeamento\.jsonl$"),
     # validar_entrega.py: comandos fixados pelo humano quando a detecção não basta.
     re.compile(r"^validacao\.json$"),
+    # Índices que o humano informou (FK, UK, índices de uma tabela que o catálogo não conhece): o agente pergunta e grava.
+    re.compile(r"^indices-informados\.json$"),
     re.compile(r"^avaliacao-[\w.-]+\.jsonl$"),
 )
 
@@ -624,6 +629,12 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             raise Bloqueio(
                 f"{dentro} e GERADO pelo pipeline. Rode o script que o produz; "
                 "evento de overlay entra pelo planner, nunca por escrita direta."
+            )
+        if nome in SO_PELO_VALIDADOR:
+            raise Bloqueio(
+                f"{dentro} só é gravado pelo `python .harness/validar_entrega.py --trabalho <slug> --fechamento` verde, "
+                "com cada consulta não tunada registrada em `## Consultas` do trabalho. Escrever aqui à mão seria "
+                "declarar consulta verificada sem prova."
             )
         if nome in SO_POR_SCRIPT:
             raise Bloqueio(

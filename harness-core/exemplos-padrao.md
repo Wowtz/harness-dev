@@ -6,9 +6,9 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 2. os **contratos ratificados** (`harness_arquitetura`, seção 8) dizem o que é obrigatório;
 3. este arquivo é o norte quando o repositório não tem o papel, ou quando o exemplar está fora do §12.
 
-Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial: por isso os marcadores `ICommand`/`IQuery` ficam no seu código, e a biblioteca de despacho vira detalhe.
+Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · configuracao-ef · consultas · evento-de-integracao · producer · consumer · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · configuracao-ef · consultas · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -90,7 +90,7 @@ public sealed class AprovarPedidoCommandHandler(IPedidoRepository pedidos, IUnit
         var pedido = await pedidos.ObterAsync(comando.PedidoId, cancellationToken);
         if (pedido is null)
         {
-            return Resultado.Falha($"Pedido {comando.PedidoId} não encontrado.");
+            return Resultado.Falha("pedido.nao-encontrado", $"Pedido {comando.PedidoId} não encontrado.");
         }
 
         pedido.Aprovar(comando.AprovadorId, relogio.GetUtcNow());
@@ -121,20 +121,43 @@ Não faça: carregar o agregado pelo repositório só para ler; `Include` e mape
 
 ## resultado
 
-Falha esperada de negócio volta como valor, não como exceção; exceção fica para o que é excepcional.
+Falha esperada de negócio volta como valor, não como exceção; exceção fica para o que é excepcional. O erro tem código estável (o front e o teste usam o código, nunca o texto) e, quando a falha é de um dado de entrada, o campo — é o contrato de erro do `/reuso`.
 
 ```csharp
 namespace Loja.Application.Abstracoes;
 
-public sealed record Resultado(bool Sucesso, string? Erro)
+public sealed record Erro(string Codigo, string Mensagem, string? Campo = null);
+```
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public sealed record Resultado(bool Sucesso, Erro? Erro)
 {
     public static Resultado Ok() => new(true, null);
 
-    public static Resultado Falha(string erro) => new(false, erro);
+    public static Resultado Falha(string codigo, string mensagem, string? campo = null) =>
+        new(false, new Erro(codigo, mensagem, campo));
 }
 ```
 
-Não faça: `throw` para falha de negócio esperada (não encontrado, estado inválido); `null` como sinal de falha; `Resultado<object>` ou `dynamic`.
+Na fronteira HTTP, um tradutor só, para controller e endpoint responderem o mesmo envelope:
+
+```csharp
+namespace Loja.Api.Erros;
+
+public static class ErroHttp
+{
+    public static ProblemDetails ParaProblemDetails(this Erro erro, int status) => new()
+    {
+        Status = status,
+        Detail = erro.Mensagem,
+        Extensions = { ["codigo"] = erro.Codigo, ["campo"] = erro.Campo },
+    };
+}
+```
+
+Não faça: `throw` para falha de negócio esperada (não encontrado, estado inválido); `null` como sinal de falha; erro só em texto (o front não sabe qual campo falhou nem tem código para traduzir); `Resultado<object>` ou `dynamic`.
 
 ## validator
 
@@ -396,6 +419,39 @@ public sealed class LojaDbContext(DbContextOptions<LojaDbContext> options) : DbC
 
 Não faça: `SaveChanges` dentro do repositório ou em laço; dois commits no mesmo comando; transação manual quando um `SaveChanges` basta.
 
+## cancelamento
+
+O token nasce na porta (parâmetro `CancellationToken` da action ou do endpoint, `context.CancellationToken` no consumer e no job, `stoppingToken` no worker) e desce até o I/O em todo método assíncrono. Ele vale **até o commit**: antes dele, cancelar desfaz tudo; o commit leva junto a mensagem (outbox) e os eventos de domínio, para que o cancelamento não corte entre os dois; depois dele, nada obrigatório roda no token da requisição.
+
+Variante da unidade de trabalho quando há eventos de domínio: os handlers deles rodam dentro da transação, e o que publicam vai para a outbox do mesmo commit.
+
+```csharp
+namespace Loja.Infrastructure;
+
+public sealed class UnidadeDeTrabalhoComEventos(LojaDbContext contexto, IPublisher publicador) : IUnitOfWork
+{
+    public async Task SalvarAsync(CancellationToken cancellationToken)
+    {
+        var entidades = contexto.ChangeTracker.Entries<Entidade>().Select(e => e.Entity).ToList();
+        var eventos = entidades.SelectMany(e => e.Eventos).ToList();
+        entidades.ForEach(e => e.LimparEventos());
+
+        await using var transacao = await contexto.Database.BeginTransactionAsync(cancellationToken);
+        foreach (var evento in eventos)
+        {
+            await publicador.Publish(evento, cancellationToken);
+        }
+
+        await contexto.SaveChangesAsync(cancellationToken);
+        await transacao.CommitAsync(cancellationToken);
+    }
+}
+```
+
+Com `EnableRetryOnFailure` no `UseSqlServer`, a transação manual vai dentro de `contexto.Database.CreateExecutionStrategy().ExecuteAsync(...)` — fora dela o EF lança `InvalidOperationException`.
+
+Não faça: `CancellationToken.None` ou `default` no meio do caminho (corta o cancelamento de quem chamou); método assíncrono com I/O sem token; token guardado em campo; publicar no broker depois do `SaveChanges` sem outbox (escrita dupla: cai entre os dois e banco e mensagem divergem); usar o token da requisição em trabalho que sobrevive a ela (fire-and-forget, fila em memória); confundir cancelamento de negócio ("cancelar pedido" é comando e evento) com `CancellationToken`.
+
 ## configuracao-ef
 
 Uma por entidade, fora da entidade (o domínio não conhece EF).
@@ -459,6 +515,44 @@ public sealed class PedidoConsultas(LojaDbContext contexto) : IPedidoConsultas
 
 Não faça: `ToListAsync()` antes do `Where`; `Include` em leitura (projete); consulta dentro de laço (N+1); método C# próprio dentro do `Where` (não traduz para SQL); `Count() > 0` (use `AnyAsync`). Tabela grande: pagine por chave, não por `Skip` profundo. Otimize só com o SQL gerado (`ToQueryString()`) e o plano medidos.
 
+## consulta-sql-bruta
+
+Só quando a medição mostra que supera o LINQ: os dois com os mesmos dados, comparando plano de execução, leituras lógicas e tempo — e o ganho paga a manutenção (SQL bruto não acompanha renomeação nem é checado pelo compilador). A decisão é humana e vai para `## Consultas` do trabalho. Interpolação vira parâmetro; concatenação é injeção.
+
+```csharp
+namespace Loja.Application.Relatorios;
+
+public interface IRelatorioDeVendasConsultas
+{
+    Task<IReadOnlyList<VendaPorDia>> PorDiaAsync(DateTime inicio, DateTime fim, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Application.Relatorios;
+
+public sealed record VendaPorDia(DateTime Dia, decimal Total);
+```
+
+```csharp
+namespace Loja.Infrastructure.Relatorios;
+
+public sealed class RelatorioDeVendasConsultas(LojaDbContext contexto) : IRelatorioDeVendasConsultas
+{
+    public async Task<IReadOnlyList<VendaPorDia>> PorDiaAsync(DateTime inicio, DateTime fim, CancellationToken cancellationToken) =>
+        await contexto.Database
+            .SqlQuery<VendaPorDia>($"""
+                SELECT CAST(p.CriadoEm AS date) AS Dia, SUM(i.Preco * i.Quantidade) AS Total
+                FROM Pedidos p JOIN ItensPedido i ON i.PedidoId = p.Id
+                WHERE p.CriadoEm >= {inicio} AND p.CriadoEm < {fim}
+                GROUP BY CAST(p.CriadoEm AS date)
+                """)
+            .ToListAsync(cancellationToken);
+}
+```
+
+Antes de trocar: o SQL que o LINQ gera sai de `consulta.ToQueryString()`; muitas vezes o ganho vem de índice ou de projeção, não de SQL à mão. Não faça: `FromSqlRaw`/`SqlQueryRaw` com texto concatenado; SQL bruto sem medir os dois lados; SQL bruto para escrever o que o agregado deveria fazer (escrita passa pela entidade).
+
 ## evento-de-integracao
 
 Contrato público entre serviços: `record` imutável, só dados primitivos/serializáveis, versionado por nome (`PedidoAprovadoV2`), publicado por outbox para não perder mensagem quando o commit passa e o broker falha.
@@ -513,6 +607,40 @@ public sealed class PagamentoConfirmadoConsumer(ISender sender) : IConsumer<Paga
 ```
 
 Idempotência: o handler ignora mensagem já processada (id da mensagem guardado, ou estado do agregado que já reflete o efeito). Não faça: lógica de negócio no consumer; `catch` que engole e confirma a mensagem.
+
+## outbox-e-inbox
+
+Commit e mensagem são uma coisa só: a publicação grava na tabela de outbox **na mesma transação** do `SaveChanges`, e um processo de fundo entrega ao broker depois; o inbox descarta a mensagem que chega de novo. Com isso a mensagem não se perde (banco gravou, broker não) nem duplica o efeito (redelivery). No MassTransit é o EF outbox; no NServiceBus, o `Outbox`; o CAP já funciona assim.
+
+```csharp
+namespace Loja.Infrastructure;
+
+public static class MensageriaModule
+{
+    public static IServiceCollection AddMensageria(this IServiceCollection services, IConfiguration configuracao)
+    {
+        services.AddMassTransit(x =>
+        {
+            x.AddEntityFrameworkOutbox<LojaDbContext>(o =>
+            {
+                o.UseSqlServer();
+                o.UseBusOutbox();
+            });
+            x.AddConsumer<PagamentoConfirmadoConsumer>();
+            x.UsingRabbitMq((contexto, rabbit) =>
+            {
+                rabbit.Host(configuracao.GetConnectionString("Broker"));
+                rabbit.ConfigureEndpoints(contexto);
+            });
+        });
+        return services;
+    }
+}
+```
+
+As tabelas vêm do modelo do próprio DbContext, no `OnModelCreating`: `modelBuilder.AddInboxStateEntity(); modelBuilder.AddOutboxMessageEntity(); modelBuilder.AddOutboxStateEntity();` — e entram por migração, como qualquer tabela.
+
+Não faça: `SaveChanges` e `Publish` direto no broker sem outbox (escrita dupla); consumidor que aplica o efeito duas vezes quando a mensagem repete; outbox em transação separada do commit do negócio.
 
 ## worker
 
@@ -585,7 +713,9 @@ public sealed class PedidosController(ISender sender) : ControllerBase
     public async Task<IActionResult> Aprovar(Guid id, AprovarPedidoRequest corpo, CancellationToken cancellationToken)
     {
         var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
-        return resultado.Sucesso ? NoContent() : Problem(resultado.Erro, statusCode: StatusCodes.Status422UnprocessableEntity);
+        return resultado.Sucesso
+            ? NoContent()
+            : UnprocessableEntity(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
     }
 }
 ```
@@ -614,7 +744,7 @@ public static class PedidosEndpoints
         var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
         return resultado.Sucesso
             ? TypedResults.NoContent()
-            : TypedResults.Problem(resultado.Erro, statusCode: StatusCodes.Status422UnprocessableEntity);
+            : TypedResults.Problem(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
     }
 }
 ```
@@ -938,7 +1068,7 @@ public sealed class AprovarPedidoCommandHandlerTests
         var repositorio = new PedidoRepositoryEmMemoria(pedido);
         var handler = new AprovarPedidoCommandHandler(repositorio, repositorio, relogio);
 
-        var resultado = await handler.Handle(new AprovarPedidoCommand(pedido.Id, Guid.NewGuid()), CancellationToken.None);
+        var resultado = await handler.Handle(new AprovarPedidoCommand(pedido.Id, Guid.NewGuid()), TestContext.Current.CancellationToken);
 
         Assert.True(resultado.Sucesso);
         Assert.Equal(StatusPedido.Aprovado, pedido.Status);
@@ -964,7 +1094,8 @@ public sealed class PedidosApiTests(WebApplicationFactory<Program> fabrica) : IC
     {
         var cliente = fabrica.CreateClient();
 
-        var resposta = await cliente.PostAsJsonAsync($"/api/pedidos/{Guid.NewGuid()}/aprovacao", new { AprovadorId = Guid.NewGuid() });
+        var resposta = await cliente.PostAsJsonAsync(
+            $"/api/pedidos/{Guid.NewGuid()}/aprovacao", new { AprovadorId = Guid.NewGuid() }, TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.UnprocessableEntity, resposta.StatusCode);
     }
@@ -973,7 +1104,70 @@ public sealed class PedidosApiTests(WebApplicationFactory<Program> fabrica) : IC
 
 Com top-level statements, a API expõe `public partial class Program` para a fábrica; marque-a com `[ExcludeFromCodeCoverage]` (o validador entende).
 
-Não faça: provedor em memória do EF para testar consulta (traduz diferente do banco real); teste que depende da ordem de outro; chamar o handler direto (isso é teste unitário).
+Não faça: provedor em memória do EF para testar consulta (traduz diferente do banco real); teste que depende da ordem de outro; chamar o handler direto (isso é teste unitário); chamada que aceita token sem `TestContext.Current.CancellationToken` (xUnit v3: xUnit1051).
+
+## teste-contagem-consultas
+
+A prova de "livre de N+1" que não depende de ler o código: o mesmo caso com 1 e com 10 itens tem de mandar o mesmo número de comandos ao banco. Cresceu com N, é N+1. Um interceptador do EF conta; o banco é o que o repositório já usa nos testes de integração (`BancoDeTeste` é esse fixture). SQLite em memória serve para contar só se a consulta traduz nele (agregação de `decimal` não traduz); plano e tempo, só no banco real.
+
+```csharp
+namespace Loja.Infrastructure.Tests;
+
+public sealed class ContadorDeComandos : DbCommandInterceptor
+{
+    public int Total { get; private set; }
+
+    public void Zerar() => Total = 0;
+
+    public override InterceptionResult<DbDataReader> ReaderExecuting(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+    {
+        Total++;
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+        DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+        CancellationToken cancellationToken = default)
+    {
+        Total++;
+        return ValueTask.FromResult(result);
+    }
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Tests;
+
+public sealed class PedidoConsultasContagemTests(BancoDeTeste banco) : IClassFixture<BancoDeTeste>
+{
+    [Fact]
+    [Trait("Criterio", "C3")]
+    public async Task ListarPorCliente_MesmaQuantidadeDeComandosCom1E10Pedidos()
+    {
+        var comUm = await ContarComandosAsync(1);
+        var comDez = await ContarComandosAsync(10);
+
+        Assert.Equal(comUm, comDez);
+    }
+
+    private async Task<int> ContarComandosAsync(int quantidade)
+    {
+        var contador = new ContadorDeComandos();
+        await using var contexto = banco.NovoContexto(contador);
+        var clienteId = Guid.NewGuid();
+        contexto.Pedidos.AddRange(Enumerable.Range(0, quantidade).Select(_ => Pedido.Abrir(clienteId, DateTimeOffset.UtcNow)));
+        await contexto.SaveChangesAsync(TestContext.Current.CancellationToken);
+        contador.Zerar();
+
+        await new PedidoConsultas(contexto).ListarPorClienteAsync(clienteId, 1, 50, TestContext.Current.CancellationToken);
+
+        return contador.Total;
+    }
+}
+```
+
+Não faça: provar N+1 olhando o código ("não tem laço"); contar com o provedor `InMemory` do EF (não gera comando nenhum); comparar com número fixo de comandos em vez de 1 × 10 (o número muda com `AsSplitQuery`, `Include` e versão do EF — o que não pode é crescer com N).
 
 ## angular-service
 

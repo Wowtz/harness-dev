@@ -40,7 +40,7 @@ Toda pergunta é uma só, em texto com as letras (`A`, `B`…, `Outro`, `Pular`)
 Confira pela saída dele; não repita à mão.
 - No Kiro, a permissão de escrita não lê a árvore: quem freia é o `validar_entrega.py` (escopo, dona única, entrega). Escrever em arquivo de outra parte aparece na integração como escopo.
 - Validador: a parte valida **só a estrutura** dos arquivos dela, porque as irmãs estão escrevendo no mesmo checkout e dois builds ao mesmo tempo disputam `obj/` e `bin/`. O `--fechamento` verde da parte grava `trabalhos/<slug-parte>.entrega.json`.
-- Validador: o raiz valida a união das partes locais com build, estrutura, estilo, testes, cobertura, critérios e escopo. Arquivo de parte que mudou depois da entrega é escopo. O `--fechamento` do raiz exige toda parte local `concluido`. Arquivo listado por duas partes para tudo (saída `5`).
+- Validador: o raiz valida a união das partes locais com build, estrutura, consultas, estilo, testes, cobertura, critérios e escopo. Arquivo de parte que mudou depois da entrega é escopo. O `--fechamento` do raiz exige toda parte local `concluido`. Arquivo listado por duas partes para tudo (saída `5`).
 - `python .harness/arvore_trabalhos.py checar <slug-raiz>`: dona única, tabela da **Partição** contra as listas das partes, todo critério com parte, acréscimos da regra 2 a copiar. `status <slug-raiz>`: a árvore inteira, com as partes de outro repositório lidas pelos `repositorios:` do raiz.
 - `harness_trabalhos` sem slug mostra a árvore (veredito, onda, ordem, sessão, decisões abertas, partes de outro repositório); com `secao=` lê só uma seção.
 - Telemetria por `python .harness/telemetria.py`; falha nunca para o trabalho.

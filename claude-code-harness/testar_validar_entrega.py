@@ -1378,6 +1378,18 @@ def regras_arquitetura() -> None:
          'class A { void F(Notificacao n) { n.AddError("cpf", "CPF inválido"); n.AddWarning("x"); } '
          'ValidationResult Validar(Cliente c) => null; IActionResult G() => BadRequest(new ValidationProblemDetails()); '
          'IActionResult H() => NotFound("x"); }'),
+        ("token-de-cancelamento", "public class A(LojaDbContext db) { public async Task<int> Contar() => await db.Pedidos.CountAsync(); }",
+         "public class A(LojaDbContext db) { public async Task<int> Contar(CancellationToken ct) => await db.Pedidos.CountAsync(ct); "
+         "public Task<int> Fixo() => Task.FromResult(1); }"),
+        ("escrita-dupla", "public class H(LojaDbContext db, IPublishEndpoint publishEndpoint) { public async Task Handle(CancellationToken ct) "
+                          "{ await db.SaveChangesAsync(ct); await publishEndpoint.Publish(new PedidoCriado(), ct); } }",
+         "public class H(LojaDbContext db, IPublisher publisher) { public async Task Handle(CancellationToken ct) "
+         "{ await db.SaveChangesAsync(ct); await publisher.Publish(new PedidoCriado(), ct); } }"),
+        ("transacao-com-retry", "public class R(LojaDbContext db) { void C(DbContextOptionsBuilder o) => o.UseSqlServer(\"x\", s => s.EnableRetryOnFailure()); "
+                                "async Task F(CancellationToken ct) { await using var tx = await db.Database.BeginTransactionAsync(ct); } }",
+         "public class R(LojaDbContext db) { void C(DbContextOptionsBuilder o) => o.UseSqlServer(\"x\", s => s.EnableRetryOnFailure()); "
+         "async Task F(CancellationToken ct) { await db.Database.CreateExecutionStrategy().ExecuteAsync(async () => "
+         "{ await using var tx = await db.Database.BeginTransactionAsync(ct); }); } }"),
     ]
     checar("um caso por detector do catálogo (contrato-papel tem casos próprios)",
            {c[0] for c in casos} == set(rc.DETECTORES) - {"contrato-papel"})
@@ -1385,7 +1397,7 @@ def regras_arquitetura() -> None:
         checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, "src/App/A.cs", detector)))
         checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, "src/App/A.cs", detector) == [],
                str(rc.detectar(negativo, "src/App/A.cs", detector)))
-    achados_erro = rc.detectar(casos[-1][1], "src/Api/A.cs", "erro-sem-campo")
+    achados_erro = rc.detectar(casos[[c[0] for c in casos].index("erro-sem-campo")][1], "src/Api/A.cs", "erro-sem-campo")
     checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
            len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)
            and any("devolve só texto" in x[1] for x in achados_erro) and any("fora do envelope" in x[1] for x in achados_erro),
@@ -1402,6 +1414,37 @@ def regras_arquitetura() -> None:
            rc.detectar('class A { void F(N n) { n.Reportar("x"); } }', "a.cs", "erro-sem-campo") == []
            and len(rc.detectar('class A { void F(N n) { n.Reportar("x"); } }', "a.cs", "erro-sem-campo",
                                rc.config_regras({"regras": {"erro_metodos_sem_campo": ["Reportar"]}}))) == 1)
+    token = ("public class A(LojaDbContext db, IMediator mediator) {\n  private readonly CancellationToken _ct;\n"
+             "  public async Task Salvar(CancellationToken ct) { await db.SaveChangesAsync(); "
+             "await mediator.Send(new X(), CancellationToken.None); }\n"
+             "  public Task<int> Listar(CancellationToken ct) => db.Pedidos.CountAsync(cancellationToken: default);\n}\n"
+             "public interface IRepo { Task<Pedido> ObterAsync(Guid id); }\n")
+    achados_token = [m for _, m in rc.detectar(token, "src/App/A.cs", "token-de-cancelamento")]
+    checar("token-de-cancelamento: campo, não repassado, descartado (None e default nomeado) e contrato sem token",
+           any("guardado em campo" in m for m in achados_token) and any("não repassado para SaveChangesAsync" in m for m in achados_token)
+           and sum("token descartado" in m for m in achados_token) == 2 and any("ObterAsync é assíncrono" in m for m in achados_token)
+           and not any("não repassado para CountAsync" in m for m in achados_token), str(achados_token))
+    contexto = ("public class C(LojaDbContext db) : IConsumer<X> { public async Task Consume(ConsumeContext<X> context) "
+                "{ await db.SaveChangesAsync(context.CancellationToken); } "
+                "public override async Task<int> SaveChangesAsync(CancellationToken ct = default) => await base.SaveChangesAsync(ct); }")
+    checar("token-de-cancelamento: contexto que carrega o token (ConsumeContext) e override não são acusados",
+           rc.detectar(contexto, "src/App/C.cs", "token-de-cancelamento") == [])
+    cliente_hub = "public interface IPedidosCliente { Task PedidoAtualizado(Guid pedidoId, string status); }"
+    checar("token-de-cancelamento: cliente tipado do SignalR (Hub<T> no repositório) não leva token",
+           rc.detectar(cliente_hub, "src/Api/IPedidosCliente.cs", "token-de-cancelamento") != []
+           and rc.detectar(cliente_hub, "src/Api/IPedidosCliente.cs", "token-de-cancelamento",
+                           {**rc.config_regras(None), "_fatos": {"clientes_signalr": ["IPedidosCliente"]}}) == [])
+    checar("token-de-cancelamento: teste e composition root ficam de fora",
+           rc.detectar(token, "tests/App.Tests/ATests.cs", "token-de-cancelamento") == []
+           and rc.detectar(token, "src/Api/Program.cs", "token-de-cancelamento") == [])
+    dupla = casos[[c[0] for c in casos].index("escrita-dupla")][1]
+    checar("escrita-dupla: outbox no repositório (fato) silencia",
+           rc.detectar(dupla, "a.cs", "escrita-dupla", {**rc.config_regras(None), "_fatos": {"outbox": True}}) == [])
+    retry = ("public class R(LojaDbContext db) { async Task F(CancellationToken ct) "
+             "{ await using var tx = await db.Database.BeginTransactionAsync(ct); } }")
+    checar("transacao-com-retry: só acusa quando o repositório tem EnableRetryOnFailure (fato)",
+           rc.detectar(retry, "a.cs", "transacao-com-retry", {**rc.config_regras(None), "_fatos": {"retry_sql": False}}) == []
+           and rc.detectar(retry, "a.cs", "transacao-com-retry", {**rc.config_regras(None), "_fatos": {"retry_sql": True}}) != [])
     positivo_sl, positivo_ci = casos[0][1], casos[1][1]
     for detector, codigo in (("service-locator", positivo_sl), ("concreto-instanciado", positivo_ci)):
         checar(f"detector {detector}: composition root (Program.cs) isento",
@@ -1622,6 +1665,246 @@ def regras_arquitetura() -> None:
            any("limite 300" in t for t in titulos("PedidoHelper", cfg_repo)))
 
 
+def consultas_do_banco() -> None:
+    print("\n=== consultas: índices, N+1, sargabilidade, pendência de tunagem e registro das verificadas")
+    sys.path.insert(0, str(NUCLEO))
+    import consultas_codigo as cc
+    dbsets = {"Pedidos": "Pedido", "Itens": "ItemPedido"}
+    snapshot = ('''partial class LojaDbContextModelSnapshot : ModelSnapshot { protected override void BuildModel(ModelBuilder modelBuilder) {
+        modelBuilder.Entity("Loja.Domain.Pedido", b => { b.HasKey("Id"); b.HasIndex("ClienteId"); b.HasIndex("Numero").IsUnique();
+            b.HasIndex("Status", "CriadoEm"); b.ToTable("Pedidos", (string)null);
+            b.OwnsOne("Loja.Domain.Endereco", "Entrega", b1 => { b1.HasKey("PedidoId"); b1.HasIndex("Cep"); }); });
+        modelBuilder.Entity("Loja.Domain.ItemPedido", b => { b.HasKey("Id"); b.HasIndex("PedidoId"); b.ToTable("ItensPedido"); });
+        modelBuilder.Entity("Loja.Domain.Pedido", b => { b.HasOne("Loja.Domain.Cliente", null).WithMany().HasForeignKey("ClienteId"); });
+    } }''')
+    configuracao = ("public class ClienteConfiguration : IEntityTypeConfiguration<Cliente> { public void Configure(EntityTypeBuilder<Cliente> b) "
+                    "{ b.ToTable(\"Clientes\"); b.HasKey(c => c.Id); b.HasIndex(c => new { c.Documento, c.Tipo }).IsUnique(); "
+                    "b.HasOne(c => c.Empresa).WithMany().HasForeignKey(c => c.EmpresaId); } }\n"
+                    "[Index(nameof(Email), IsUnique = true)]\npublic class Usuario { [Key] public int Codigo { get; set; } }")
+    migracao = ("migrationBuilder.CreateTable(name: \"Faturas\", columns: t => new {}, constraints: table => { table.PrimaryKey(\"PK_Faturas\", x => x.Id); });\n"
+                "migrationBuilder.CreateIndex(name: \"IX_Faturas_PedidoId\", table: \"Faturas\", column: \"PedidoId\");\n"
+                "migrationBuilder.CreateIndex(name: \"IX_Faturas_A_B\", table: \"Faturas\", columns: new[] { \"A\", \"B\" }, unique: true);\n"
+                "migrationBuilder.DropIndex(name: \"IX_Faturas_A_B\", table: \"Faturas\");")
+    sql = ("CREATE TABLE [dbo].[Notas] (\n  [Id] INT NOT NULL PRIMARY KEY,\n  CONSTRAINT [FK_N] FOREIGN KEY ([PedidoId]) REFERENCES [dbo].[Pedidos]([Id]),\n"
+           "  CONSTRAINT [UQ_N] UNIQUE ([Numero])\n);\nCREATE NONCLUSTERED INDEX [IX_Notas_Serie] ON [dbo].[Notas] ([Serie] ASC, [Numero] DESC);")
+    dbsets_contexto = cc.dbsets_do_fonte("public DbSet<Pedido> Pedidos { get; set; } public DbSet<Loja.Cliente> Clientes => Set<Cliente>(); "
+                                         "DbSet<Nota> Notas { get; set; } DbSet<Fatura> Faturas { get; set; }")
+    checar("DbSets do contexto: propriedade → entidade", dbsets_contexto == {"Pedidos": "Pedido", "Clientes": "Cliente",
+                                                                             "Notas": "Nota", "Faturas": "Fatura"}, str(dbsets_contexto))
+    catalogo = cc.consolidar_indices(cc.indices_do_fonte("Migrations/LojaDbContextModelSnapshot.cs", snapshot)
+                                     + cc.indices_do_fonte("Infra/ClienteConfiguration.cs", configuracao)
+                                     + cc.indices_do_fonte("db/notas.sql", sql), dbsets_contexto)
+    pedido = catalogo.get("Pedido", {})
+    checar("snapshot: chave, índices (único e composto), tabela e FK; tipo próprio (OwnsOne) fica de fora",
+           pedido.get("chave") == ["Id"] and [i["colunas"] for i in pedido.get("indices", [])] == [["ClienteId"], ["Numero"], ["Status", "CriadoEm"]]
+           and pedido["indices"][1]["unico"] and pedido.get("tabela") == "Pedidos" and pedido.get("fks", [{}])[0].get("para") == "Cliente"
+           and not any(i["colunas"] == ["Cep"] for i in pedido.get("indices", [])), str(pedido))
+    cliente = catalogo.get("Cliente", {})
+    checar("configuração fluente: chave, índice composto único, UK por HasAlternateKey e FK indexada por convenção",
+           cliente.get("chave") == ["Id"] and cliente.get("indices", [{}])[0].get("colunas") == ["Documento", "Tipo"]
+           and cliente.get("fks", [{}])[0].get("indexado") is True and cliente.get("fontes") == ["configuracao"], str(cliente))
+    checar("atributo [Index] e [Key] na entidade", catalogo.get("Usuario", {}).get("chave") == ["Codigo"]
+           and catalogo.get("Usuario", {}).get("indices", [{}])[0].get("colunas") == ["Email"], str(catalogo.get("Usuario")))
+    nota = catalogo.get("Nota", {})
+    checar("SQL: PK, FK (sem índice), UNIQUE e CREATE INDEX, ligados à entidade pelo nome da tabela",
+           nota.get("chave") == ["Id"] and nota.get("fks", [{}])[0].get("indexado") is False and nota.get("uks", [{}])[0].get("colunas") == ["Numero"]
+           and nota.get("indices", [{}])[0].get("colunas") == ["Serie", "Numero"], str(nota))
+    fatura = cc.consolidar_indices(cc.indices_do_fonte("Migrations/2024_Inicial.cs", migracao), dbsets_contexto).get("Fatura", {})
+    checar("migração sem snapshot: CreateIndex vale e DropIndex remove", fatura.get("chave") == ["Id"]
+           and [i["colunas"] for i in fatura.get("indices", [])] == [["PedidoId"]], str(fatura))
+    com_snapshot = cc.consolidar_indices(cc.indices_do_fonte("Migrations/2024_Inicial.cs", migracao)
+                                         + cc.indices_do_fonte("Migrations/LojaDbContextModelSnapshot.cs", snapshot), dbsets_contexto)
+    checar("com snapshot, a migração não conta (o snapshot é o estado final)", "Fatura" not in com_snapshot)
+
+    codigo = '''namespace Loja;
+public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IMediator _mediator)
+{
+    public async Task<List<Resumo>> Listar(Guid clienteId, CancellationToken ct)
+    {
+        var pedidos = await _context.Pedidos.AsNoTracking().Where(p => p.ClienteId == clienteId && p.Nome.ToLower() == "x")
+            .OrderBy(p => p.CriadoEm).ToListAsync(ct);
+        foreach (var p in pedidos)
+        {
+            var itens = await _context.Itens.Where(i => i.PedidoId == p.Id).ToListAsync(ct);
+            var outro = await _repo.ObterPorIdAsync(p.Id, ct);
+            await _context.SaveChangesAsync(ct);
+            var cliente = await _mediator.Send(new ObterClienteQuery(p.ClienteId), ct);
+        }
+        var emMemoria = pedidos.Where(p => p.Total > 10).ToList();
+        await Task.WhenAll(pedidos.Select(async p => await _repo.ObterPorIdAsync(p.Id, ct)));
+        var projetado = await _context.Pedidos.Select(p => new { p.Id, Qtd = _context.Itens.Count(i => i.PedidoId == p.Id) }).ToListAsync(ct);
+        var ano = await _context.Pedidos.Where(p => p.CriadoEm.Year == 2024 && p.Valor * 2 > 10).CountAsync(ct);
+        var porStatus = await _context.Pedidos.Where(p => p.Status == 1).ToListAsync(ct);
+        var paginado = await _context.Pedidos.OrderBy(p => p.Numero).Skip(10).Take(10).ToListAsync(ct);
+        while (await leitor.ReadAsync(ct)) { var pagina = await _repo.ListarPaginaAsync(n++, ct); }
+        return null;
+    }
+}
+'''
+    lista = cc.consultas(codigo, dbsets)
+    por_linha = {c["linha"]: c for c in lista}
+    checar("consultas: cadeias que vão ao banco, e a lista em memória não entra",
+           sorted(por_linha) == [6, 10, 17, 18, 19, 20] and all(c["entidade"] in ("Pedido", "ItemPedido") for c in lista), str(sorted(por_linha)))
+    checar("consultas: colunas filtradas, ordenação e paginação", por_linha[6]["filtros"] == ["ClienteId", "Nome"]
+           and por_linha[6]["ordem"] == ["CriadoEm"] and por_linha[20]["paginada"] and por_linha[20]["ordem"] == ["Numero"])
+    checar("não-sargável: função e cálculo sobre a coluna (ToLower, .Year, Valor * 2)",
+           [x[1].split(" — ")[0] for x in por_linha[6]["nao_sargavel"]] == ["p.Nome.ToLower()"]
+           and len(por_linha[18]["nao_sargavel"]) == 2, str(por_linha[18]["nao_sargavel"]))
+    n1 = cc.n_mais_um(codigo, None, dbsets)
+    checar("N+1: consulta, repositório, SaveChanges e query do mediator no laço; WhenAll em paralelo",
+           [l for l, _ in n1] == [10, 11, 12, 13, 16] and "SaveChanges" in n1[2][1] and "paralelo" in n1[4][1], str(n1))
+    checar("N+1: subconsulta dentro da projeção do EF e laço while (paginação) não são N+1", 17 not in [l for l, _ in n1]
+           and 21 not in [l for l, _ in n1])
+    checar("N+1: só nos métodos criados ou alterados", cc.n_mais_um(codigo, {("PedidoConsultas", "Outro")}, dbsets) == [])
+    checar("métodos alterados: só o que mudou", cc.metodos_alterados(codigo, codigo) == set()
+           and cc.metodos_alterados(codigo, codigo.replace("var porStatus", "var porStatusAntigo")) == {("PedidoConsultas", "Listar")})
+    alteradas = cc.consultas_alteradas(lista, cc.consultas(codigo.replace("p.Status == 1", "p.Status == 2"), dbsets))
+    checar("consulta alterada é a que mudou de texto", [c["linha"] for c in alteradas] == [19], str([c["linha"] for c in alteradas]))
+
+    conhecidos = {"Pedido": {"chave": ["Id"], "indices": [{"colunas": ["ClienteId"]}, {"colunas": ["Status", "CriadoEm"]}],
+                             "uks": [], "fks": [], "fontes": ["snapshot"]},
+                  "Cliente": {"chave": ["Id"], "indices": [{"colunas": ["Documento"]}], "uks": [], "fks": [], "fontes": ["configuracao"]}}
+    q = lambda entidade, filtros=(), ordem=(), paginada=False: {"entidade": entidade, "filtros": list(filtros), "ordem": list(ordem),
+                                                               "paginada": paginada, "sql_bruto": False}
+    tipo = lambda c: (cc.avaliar_indices(c, conhecidos) or {}).get("tipo")
+    checar("índice: filtro coberto pela coluna líder passa; PK por convenção passa", tipo(q("Pedido", ["ClienteId"])) is None
+           and tipo(q("Pedido", ["Id"])) is None and tipo(q("Pedido", ["Status"])) is None)
+    checar("índice: filtro sem índice que o abra (fonte confiável) é pendência sem-indice; ordenação paginada também",
+           tipo(q("Pedido", ["Valor"])) == "sem-indice" and tipo(q("Pedido", ordem=["Numero"], paginada=True)) == "sem-indice")
+    checar("índice: entidade sem informação → índices desconhecidos (pergunta ao humano)", tipo(q("Fatura", ["Numero"])) == "indices-desconhecidos")
+    checar("índice: só configuração fluente não prova o banco → pergunta em vez de afirmar falta",
+           tipo(q("Cliente", ["Nome"])) == "indices-desconhecidos" and tipo(q("Cliente", ["Documento"])) is None)
+    checar("índice: sem filtro nem ordenação paginada não há o que perguntar", tipo(q("Pedido")) is None)
+
+    raiz = Path(tempfile.mkdtemp(prefix="validar-consultas-"))
+    try:
+        pasta = raiz / ".harness"
+        (pasta / "trabalhos").mkdir(parents=True)
+        (pasta / cc.ARQUIVO_INFORMADOS).write_text(json.dumps({"Fatura": {"tabela": "Faturas", "chave": ["Id"],
+                                                                           "indices": [{"colunas": ["Numero"]}], "fonte": "Walter 2026-12-06"}}),
+                                                  encoding="utf-8")
+        conhecidos2 = cc.indices_conhecidos({"indices": conhecidos}, pasta)
+        checar("índices informados pelo humano somam ao catálogo e respondem a pergunta",
+               tipo(q("Fatura", ["Numero"])) == "indices-desconhecidos" and cc.avaliar_indices(q("Fatura", ["Numero"]), conhecidos2) is None
+               and any(str(f).startswith("informado") for f in conhecidos2["Fatura"]["fontes"]))
+        cc.registrar_verificadas(pasta, [{"arquivo": "a.cs", "hash": "h1", "indices_hash": "x"}])
+        cc.registrar_verificadas(pasta, [{"arquivo": "a.cs", "hash": "h1", "indices_hash": "y"}])
+        checar("registro das verificadas: o mais recente vale", cc.verificadas(pasta)[("a.cs", "h1")]["indices_hash"] == "y")
+        checar("hash dos índices muda quando um índice some", cc.hash_indices(conhecidos["Pedido"]) !=
+               cc.hash_indices({**conhecidos["Pedido"], "indices": conhecidos["Pedido"]["indices"][:1]}))
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+    print("\n=== consultas no fluxo do validador: reprova N+1, pede registro da não tunada, grava a verificada no fechamento")
+    import argparse
+    import io
+    from contextlib import redirect_stdout
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-consultas-fluxo-"))
+    try:
+        pasta = raiz / ".harness"
+        (pasta / "trabalhos").mkdir(parents=True)
+        (pasta / "catalogo.json").write_text(json.dumps({"dbsets": {"Pedidos": "Pedido"}, "indices": {
+            "Pedido": {"tabela": "Pedidos", "chave": ["Id"], "indices": [{"colunas": ["ClienteId"]}], "uks": [], "fks": [],
+                       "fontes": ["snapshot"]}}}), encoding="utf-8")
+        rel = "src/Loja.Infra/PedidoConsultas.cs"
+        (raiz / rel).parent.mkdir(parents=True)
+        base = ("namespace Loja.Infra;\npublic class PedidoConsultas(LojaDbContext _context)\n{\n"
+                "    public Task<List<Pedido>> DoCliente(Guid id, CancellationToken ct) =>\n"
+                "        _context.Pedidos.Where(p => p.ClienteId == id).ToListAsync(ct);\n}\n")
+        (raiz / rel).write_text(base, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "-A"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        v.detectar_pilha = lambda *a, **k: "dotnet"
+        v.checar_ambiente = lambda *a, **k: None
+        v.build_dotnet = lambda *a, **k: []
+        v.fora_do_escopo = lambda *a, **k: []
+        v.testes_dotnet = lambda *a, **k: ([], 1, None)
+        v.testes_direcionados = lambda *a, **k: None
+        v.etapa_estrutura = lambda *a, **k: ([], [])
+        v.etapa_estilo = lambda *a, **k: ([], [])
+        trabalho = pasta / "trabalhos" / "t.md"
+        lista = f"veredito: aprovado\n\n## Arquivos autorizados\n- `{rel}`\n"
+        trabalho.write_text(lista, encoding="utf-8")
+
+        def validar(fechamento: bool) -> tuple[int, str]:
+            (pasta / "trabalhos/t.rodadas.json").unlink(missing_ok=True)
+            args = argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None,
+                                      sem_cobertura=True, fechamento=fechamento)
+            saida = io.StringIO()
+            with redirect_stdout(saida):
+                codigo = v.executar(args)
+            return codigo, saida.getvalue()
+
+        laco = base.replace("    public Task<List<Pedido>> DoCliente",
+                            "    public async Task Todos(List<Guid> ids, CancellationToken ct)\n    {\n"
+                            "        foreach (var id in ids) { var p = await _context.Pedidos.FirstOrDefaultAsync(x => x.Id == id, ct); }\n"
+                            "    }\n    public Task<List<Pedido>> DoCliente")
+        (raiz / rel).write_text(laco, encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: consulta em laço num método novo reprova com a saída 6", codigo == 6 and "N+1" in saida, saida[-500:])
+        (raiz / rel).write_text(base, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: arquivo sem mudança nas consultas não pede nada", codigo == 0 and "CONSULTAS NÃO TUNADAS" not in saida, saida[-300:])
+        nova = base.replace("p => p.ClienteId == id", "p => p.Valor > 10")
+        (raiz / rel).write_text(nova, encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: consulta alterada sem índice no filtro vira pendência (rodada comum segue)",
+               codigo == 0 and "CONSULTAS NÃO TUNADAS (1)" in saida and "PedidoConsultas.DoCliente" in saida, saida[-500:])
+        codigo, saida = validar(True)
+        checar("fluxo: no fechamento, consulta não tunada sem registro em `## Consultas` sai 8", codigo == 8, saida[-400:])
+        trabalho.write_text(lista + "\n## Consultas\n### PedidoConsultas.DoCliente\n- índices: só PK e ClienteId; Valor sem índice, "
+                            "tabela pequena (decisão: Walter)\n- N+1: teste de contagem 1×10 `DoCliente_ContagemConstante`\n"
+                            "- SQL gerado (ToQueryString): SELECT ... WHERE Valor > 10\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: registro incompleto diz o que falta (LINQ × SQL)", codigo == 8 and "LINQ × SQL" in saida, saida[-400:])
+        trabalho.write_text(lista + "\n## Consultas\n### PedidoConsultas.DoCliente\n- índices: só PK e ClienteId; Valor sem índice, "
+                            "tabela pequena (decisão: Walter)\n- N+1: teste de contagem 1×10 `DoCliente_ContagemConstante`\n"
+                            "- SQL gerado (ToQueryString): SELECT ... WHERE Valor > 10\n"
+                            "- LINQ × SQL bruto: mesmo plano e 2 leituras lógicas nos dois; fica o LINQ\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        registro = (pasta / "consultas-verificadas.jsonl")
+        checar("fluxo: registro completo passa e o fechamento grava a consulta verificada",
+               codigo == 0 and registro.exists() and "consultas verificadas registradas: 1" in saida, saida[-400:])
+        trabalho.write_text(lista, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: consulta já verificada com os mesmos índices não volta a pedir registro",
+               codigo == 0 and "1 já verificada" in saida and "CONSULTAS NÃO TUNADAS" not in saida, saida[-400:])
+        (pasta / "catalogo.json").write_text(json.dumps({"dbsets": {"Pedidos": "Pedido"}, "indices": {
+            "Pedido": {"tabela": "Pedidos", "chave": ["Id"], "indices": [], "uks": [], "fks": [], "fontes": ["snapshot"]}}}), encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: índice removido desde a verificação faz a consulta voltar como pendência", codigo == 8
+               and "CONSULTAS NÃO TUNADAS" in saida, saida[-400:])
+        trabalho.write_text(lista + "\n## Exceções estruturais\n- `" + rel + "` — consulta-aceita — lote intencional — decisão: Walter 2026-12-06\n",
+                            encoding="utf-8")
+        (raiz / rel).write_text(laco, encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: consulta-aceita (decisão humana) libera o laço intencional", codigo == 0 and "N+1" not in saida, saida[-400:])
+
+        mensageria = ("namespace Loja.App;\npublic class AprovarHandler(LojaDbContext db, IPublishEndpoint publishEndpoint)\n{\n"
+                      "    public async Task Handle(Guid id, CancellationToken ct)\n    {\n        await db.SaveChangesAsync(ct);\n"
+                      "        await publishEndpoint.Publish(new PedidoAprovado(id), ct);\n    }\n}\n")
+        rel2 = "src/Loja.App/AprovarHandler.cs"
+        (raiz / rel2).parent.mkdir(parents=True)
+        (raiz / rel2).write_text(mensageria, encoding="utf-8")
+        (raiz / rel).write_text(base, encoding="utf-8")
+        lista2 = f"veredito: aprovado\n\n## Arquivos autorizados\n- `{rel}`\n- `{rel2}`\n"
+        trabalho.write_text(lista2, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: plano que commita e publica sem `## Consistência e cancelamento` sai 8 no fechamento",
+               codigo == 8 and "CONSISTÊNCIA E CANCELAMENTO" in saida, saida[-400:])
+        trabalho.write_text(lista2 + "\n## Consistência e cancelamento\n- transação: fecha no SaveChangesAsync do handler\n"
+                            "- cancelamento: o CancellationToken vale até o commit\n- outbox do MassTransit na mesma transação; "
+                            "consumidor idempotente\n- saga: não precisa (um agregado, sem compensação)\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: com a seção completa, segue", codigo == 0, saida[-400:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 def contrato_de_erro_do_plano() -> None:
     print("\n=== contrato de erro: plano com porta HTTP ou validação de entrada precisa da seção (A1)")
     import argparse
@@ -1707,6 +1990,7 @@ if __name__ == "__main__":
     codigo_executavel()
     executar_simulado()
     direcionados()
+    consultas_do_banco()
     contrato_de_erro_do_plano()
     regras_arquitetura()
     arvore_de_trabalhos()

@@ -16,6 +16,7 @@ Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, só leitura, s
 | `harness_receita` | "como se cria um X aqui" por papel ou intenção, com exemplar real, esqueleto, registro, variantes por tecnologia, decisão humana; com `nome=<Novo>`, o esqueleto do tipo novo (arquivo, namespace, assinaturas, contrato ratificado do papel) |
 | `harness_exemplo` | forma de referência de um papel (few-shot com "Não faça"): command, query, handlers, entidade, objeto de valor, eventos, producer, consumer, worker, job, repositório, cliente HTTP, options, testes… — aceita apelido (`IWorker`, `IProducer`) ou nome de tipo |
 | `harness_arquitetura` | seções escolhidas de `arquitetura.md` (identidade, idioma, DI, patterns, perguntas, regras do time e contratos por papel ratificados — seção 8 — e propostos — seção 9) |
+| `harness_indices` | chave, FK, UK e índices de uma tabela e de onde vêm (snapshot do EF, migração, SQL, modelo ou informado pelo humano); desconhecida → manda perguntar, com o SQL que lista os índices |
 | `harness_regras_arquitetura` | regras de arquitetura do time e, com `inventario=true`, quem as viola hoje |
 | `harness_saude` | tag de risco por porta/símbolo/host, ou top N |
 | `harness_pendentes` | cobertura e contagem por seção; lista de uma seção |

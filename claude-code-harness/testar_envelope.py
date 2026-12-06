@@ -252,6 +252,21 @@ def montar_repo(raiz: Path) -> None:
     (src / "Aprovacao.cs").write_text(APROVACAO, encoding="utf-8")
     (src / "Infra.cs").write_text(INFRA, encoding="utf-8")
     (src / "Program.cs").write_text(PROGRAMA, encoding="utf-8")
+    (src / "Dados").mkdir()
+    (src / "Dados" / "LojaDadosContext.cs").write_text(
+        "namespace Loja.Dados\n{\n    public class LojaDadosContext : DbContext\n    {\n"
+        "        public DbSet<Loja.Aprovacao.Pedido> Pedidos { get; set; }\n        public DbSet<Fatura> Faturas { get; set; }\n"
+        "        public DbSet<Cupom> Cupons { get; set; }\n    }\n}\n", encoding="utf-8")
+    (src / "Dados" / "LojaDadosContextModelSnapshot.cs").write_text(
+        "namespace Loja.Dados.Migrations\n{\n    partial class LojaDadosContextModelSnapshot : ModelSnapshot\n    {\n"
+        "        protected override void BuildModel(ModelBuilder modelBuilder)\n        {\n"
+        "            modelBuilder.Entity(\"Loja.Aprovacao.Pedido\", b =>\n                {\n                    b.HasKey(\"Id\");\n"
+        "                    b.HasIndex(\"ClienteId\");\n                    b.ToTable(\"Pedidos\");\n                });\n"
+        "        }\n    }\n}\n", encoding="utf-8")
+    (raiz / "db").mkdir()
+    (raiz / "db" / "faturas.sql").write_text("CREATE TABLE [dbo].[Faturas] ([Id] INT NOT NULL PRIMARY KEY, [Numero] INT);\n"
+                                            "CREATE UNIQUE INDEX [UX_Faturas_Numero] ON [dbo].[Faturas] ([Numero]);\n",
+                                            encoding="utf-8")
     (src / "Loja.csproj").write_text(
         '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
         "</PropertyGroup></Project>\n", encoding="utf-8")
@@ -741,6 +756,28 @@ def executar(raiz: Path) -> int:
     py("extrair.py")
     py("planejar_mapeamento.py")
     py("arquitetura.py")
+
+    print("\n=== catálogo de índices (snapshot, .sql, DbSets) e harness_indices")
+    catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+    indices = catalogo.get("indices") or {}
+    checar("extrator monta DbSets e índices: Pedido pelo snapshot, Fatura pelo .sql",
+           catalogo.get("dbsets", {}).get("Faturas") == "Fatura" and indices.get("Pedido", {}).get("fontes") == ["snapshot"]
+           and [i["colunas"] for i in indices.get("Fatura", {}).get("indices", [])] == [["Numero"]], str(indices)[:400])
+    saida = m.harness_indices("Pedido", raiz=str(raiz))
+    checar("harness_indices mostra chave, índices e colunas que abrem índice", "chave: Id" in saida and "ClienteId" in saida
+           and "fontes: snapshot" in saida, saida)
+    saida = m.harness_indices("Cupom", raiz=str(raiz))
+    checar("entidade sem informação: manda perguntar ao humano e traz o SQL que lista os índices",
+           "DESCONHECIDOS" in saida and "pergunte ao humano" in saida and "sys.indexes" in saida and "pg_indexes" in saida, saida[:300])
+    saida = m.harness_indices(raiz=str(raiz))
+    checar("resumo aponta as entidades com DbSet sem nenhuma informação", "sem nenhuma informação de índice" in saida
+           and "Cupom" in saida, saida)
+    (pasta / "indices-informados.json").write_text(json.dumps({"Cupom": {"tabela": "Cupons", "chave": ["Codigo"],
+                                                                        "indices": [{"colunas": ["Validade"]}],
+                                                                        "fonte": "Walter 2026-12-06"}}), encoding="utf-8")
+    saida = m.harness_indices("Cupom", raiz=str(raiz))
+    checar("o que o humano informou passa a ser conhecido", "chave: Codigo" in saida and "informado" in saida, saida)
+    (pasta / "indices-informados.json").unlink()
 
     print("\n=== power: servidor fora do repo descobre a raiz pela pasta aberta")
     resultados = asyncio.run(sessao_power(pasta / "mcp_harness.py", raiz))

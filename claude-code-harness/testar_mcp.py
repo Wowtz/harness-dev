@@ -191,7 +191,9 @@ def main() -> int:
         for pedido, papel in (("worker", "worker"), ("IWorker", "worker"), ("IProducer", "producer"),
                               ("BackgroundService", "worker"), ("Quartz", "job"), ("consumer", "consumer"),
                               ("CancelarPedidoCommandHandler", "handler-comando"), ("ObjetoDeValor", "objeto-de-valor"),
-                              ("IUnitOfWork", "unidade-de-trabalho"), ("AprovarPedidoCommand", "command")):
+                              ("IUnitOfWork", "unidade-de-trabalho"), ("AprovarPedidoCommand", "command"),
+                              ("outbox", "outbox-e-inbox"), ("CancellationToken", "cancelamento"), ("n+1", "teste-contagem-consultas"),
+                              ("FromSql", "consulta-sql-bruta"), ("ProblemDetails", "resultado")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
@@ -283,7 +285,7 @@ def main() -> int:
             escritoras = {"harness_gravar_eventos", "harness_curar_aresta", "harness_aprovar_padrao"}
             de_estado = {"harness_usar", "harness_preflight"}
             leitura = set(real) - escritoras - de_estado
-            checar("30 ferramentas publicadas", len(real) == 30)
+            checar("31 ferramentas publicadas", len(real) == 31)
             checar("leitura pura marcada read-only (paraleliza no cliente)",
                    all(real[n]["readOnlyHint"] is True for n in leitura))
             checar("escritoras e as que fixam a raiz ficam sequenciais",

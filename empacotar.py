@@ -55,12 +55,30 @@ Este pacote não precisa do repositório git: tudo o que os instaladores usam es
    `claude-code-harness` e `harness-kiro` precisam ficar juntas, ao lado de `instalar-harness.ps1`.
 2. Todos os repositórios git dentro de uma pasta (Kiro primeiro, Claude por último):
 
-       powershell -NoProfile -ExecutionPolicy Bypass -File C:\\meusAgents\\instalar-harness.ps1 -Raiz C:\\Repo
+       powershell -NoProfile -ExecutionPolicy Bypass -File C:\\meusAgents\\instalar-harness.ps1 -Raiz C:\\Repo -Quem "Seu Nome"
 
-   Sem Kiro: acrescente `-SemKiro`.
+   Sem Kiro: acrescente `-SemKiro`. `-Quem` registra as regras recomendadas em seu nome (abaixo);
+   sem ele, instala tudo e só não registra.
 3. Um repositório só, só Claude Code:
 
-       python C:\\meusAgents\\claude-code-harness\\instalar.py --repo C:\\Repo\\meu-repo --extrair
+       python C:\\meusAgents\\claude-code-harness\\instalar.py --repo C:\\Repo\\meu-repo --extrair --quem "Seu Nome"
+
+## Regras recomendadas
+
+Com `-Quem` (ou `--quem`), o instalador registra em seu nome as 8 regras de arquitetura de
+`harness-core/regras-recomendadas.json`: o token de cancelamento chega até o I/O, SQL nunca é
+montado com valor, transação manual fica dentro da estratégia de retry, e nada de `.Result`/`.Wait()`,
+de `catch` silencioso, de `Task.Run` solto, de `new HttpClient()` nem de commit + publicação sem
+outbox. Todas no regime **não piora**: arquivo novo cumpre inteiro; arquivo existente que a tarefa
+tocar não pode aumentar as ocorrências (o legado não trava ninguém). Regra já registrada, ativa ou
+desativada, nunca é sobrescrita; `-SemRegras` (ou `--sem-regras`) pula.
+
+- ver as regras: `python .harness/arquitetura.py --regras`
+- desligar uma: `python .harness/arquitetura.py --desativar-regra <id> --quem "Seu Nome"`
+- registrar depois, ou num repositório só com Kiro: `python .harness/arquitetura.py --regras-recomendadas --quem "Seu Nome"`
+
+O instalador também mostra o trecho de `.editorconfig` com os analisadores do .NET que cobrem o
+mesmo terreno no build (CA2016, CA1068, CA1849, CA2100, CA2254, xUnit1051); aplicar é decisão do time.
 
 ## Atualizar
 

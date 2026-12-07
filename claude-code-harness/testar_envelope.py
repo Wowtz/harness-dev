@@ -779,6 +779,46 @@ def executar(raiz: Path) -> int:
     checar("o que o humano informou passa a ser conhecido", "chave: Codigo" in saida and "informado" in saida, saida)
     (pasta / "indices-informados.json").unlink()
 
+    print("\n=== regras recomendadas: o instalador registra em nome de quem instala, regime não piora")
+    r = py("arquitetura.py", "--regras-recomendadas")
+    checar("regras recomendadas sem --quem são recusadas", r.returncode == 2 and "recusado" in r.stdout,
+           r.stdout[-300:] + r.stderr[-300:])
+    r = py("arquitetura.py", "--regras-recomendadas", "--quem", "agente:claude")
+    checar("regras recomendadas em nome de agente são recusadas", r.returncode == 2 and "recusado" in r.stdout,
+           r.stdout[-300:])
+    r = py("arquitetura.py", "--regras-recomendadas", "--quem", "Walter")
+    recomendadas = json.loads((NUCLEO / "regras-recomendadas.json").read_text(encoding="utf-8"))["regras"]
+    checar(f"as {len(recomendadas)} recomendadas registradas em regime não piora e arquitetura.md regenerado",
+           r.returncode == 0 and r.stdout.count("registrada (") == len(recomendadas)
+           and r.stdout.count("regime nao-piora") == len(recomendadas) and "arquitetura.md:" in r.stdout,
+           r.stdout[-700:] + r.stderr[-300:])
+    md = (pasta / "arquitetura.md").read_text(encoding="utf-8")
+    checar("arquitetura.md: seção 8 mostra o regime não piora", "`sem-sql-concatenado` — **SQL nunca montado com valor**" in md
+           and "regime **não piora**" in md, md[-900:])
+    r = py("arquitetura.py", "--desativar-regra", "sem-fire-and-forget", "--quem", "Walter")
+    r = py("arquitetura.py", "--regras-recomendadas", "--quem", "Ana")
+    checar("aplicar de novo não sobrescreve nada (a desativada continua desativada)",
+           r.returncode == 0 and not any("registrada (" in linha and "já registrada" not in linha
+                                         for linha in r.stdout.splitlines())
+           and r.stdout.count("mantida como está") == len(recomendadas)
+           and "sem-fire-and-forget: já registrada (desativada)" in r.stdout, r.stdout[-700:])
+    decisoes = json.loads((pasta / "decisoes-arquitetura.json").read_text(encoding="utf-8"))["regras"]
+    checar("quem fica sendo quem decidiu primeiro, com a origem recomendada",
+           decisoes["sem-sql-concatenado"]["quem"] == "Walter" and decisoes["sem-sql-concatenado"]["origem"] == "recomendada"
+           and decisoes["sem-fire-and-forget"]["ativa"] is False, str(decisoes.get("sem-sql-concatenado")))
+    r = py("arquitetura.py", "--regra", "sem-region", "--detector", "region", "--nao-piora", "--titulo", "Sem #region",
+           "--conserto", "divida a classe", "--quem", "Walter")
+    checar("--regra --nao-piora grava o regime", r.returncode == 0 and "regime nao-piora" in r.stdout, r.stdout[-300:])
+    r = py("arquitetura.py", "--regra", "x-plano", "--cobrada-no-plano", "--nao-piora", "--titulo", "t", "--conserto", "c",
+           "--quem", "Walter")
+    checar("--nao-piora em regra do plano é recusado", r.returncode == 2 and "--nao-piora" in r.stdout, r.stdout[-300:])
+    r = py("arquitetura.py", "--regras")
+    checar("--regras mostra o regime de cada regra", "sem-region: Sem #region · detector region · escopo **/*.cs · "
+           "regime nao-piora" in r.stdout and "utc: Hora em UTC · detector hora-local · escopo **/*.cs · regime reforma"
+           in r.stdout, r.stdout[:900])
+    for id_regra in [x["id"] for x in recomendadas] + ["sem-region"]:
+        py("arquitetura.py", "--desativar-regra", id_regra, "--quem", "Walter")
+
     print("\n=== power: servidor fora do repo descobre a raiz pela pasta aberta")
     resultados = asyncio.run(sessao_power(pasta / "mcp_harness.py", raiz))
     checar("sem raiz, a busca ensina o caminho em vez de mandar ler à mão",

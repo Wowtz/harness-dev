@@ -10,6 +10,7 @@ Uso: python testar_validar_entrega.py
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -1381,6 +1382,16 @@ def regras_arquitetura() -> None:
         ("token-de-cancelamento", "public class A(LojaDbContext db) { public async Task<int> Contar() => await db.Pedidos.CountAsync(); }",
          "public class A(LojaDbContext db) { public async Task<int> Contar(CancellationToken ct) => await db.Pedidos.CountAsync(ct); "
          "public Task<int> Fixo() => Task.FromResult(1); }"),
+        ("token-descartado", "public class A(LojaDbContext db) { public async Task<int> Contar(CancellationToken ct) "
+                             "=> await db.Pedidos.CountAsync(CancellationToken.None); }",
+         "public class A(LojaDbContext db, IPedidoRepository pedidoRepository) { public async Task<int> Contar() => "
+         "await db.Pedidos.CountAsync(); public async Task<Pedido> Obter(Guid id, CancellationToken ct) => "
+         "await pedidoRepository.GetAsync(id); }"),
+        ("sql-concatenado", 'public class R(LojaDbContext db) { public Task<List<Pedido>> Buscar(string nome) => '
+                            'db.Pedidos.FromSqlRaw($"SELECT * FROM Pedidos WHERE Nome = \'{nome}\'").ToListAsync(); }',
+         'public class R(LojaDbContext db) { public Task<List<Pedido>> Buscar(string nome) => '
+         'db.Pedidos.FromSql($"SELECT * FROM Pedidos WHERE Nome = {nome}").ToListAsync(); '
+         'public Task<int> Apagar(int id) => db.Database.ExecuteSqlRawAsync("DELETE FROM Pedidos WHERE Id = {0}", id); }'),
         ("escrita-dupla", "public class H(LojaDbContext db, IPublishEndpoint publishEndpoint) { public async Task Handle(CancellationToken ct) "
                           "{ await db.SaveChangesAsync(ct); await publishEndpoint.Publish(new PedidoCriado(), ct); } }",
          "public class H(LojaDbContext db, IPublisher publisher) { public async Task Handle(CancellationToken ct) "
@@ -1437,6 +1448,63 @@ def regras_arquitetura() -> None:
     checar("token-de-cancelamento: teste e composition root ficam de fora",
            rc.detectar(token, "tests/App.Tests/ATests.cs", "token-de-cancelamento") == []
            and rc.detectar(token, "src/Api/Program.cs", "token-de-cancelamento") == [])
+    achados_local = [m for _, m in rc.detectar(token, "src/App/A.cs", "token-descartado")]
+    checar("token-descartado: o local acusa campo, não repassado e descartado, mas não o contrato sem token",
+           any("guardado em campo" in m for m in achados_local) and any("não repassado para SaveChangesAsync" in m
+                                                                       for m in achados_local)
+           and sum("token descartado" in m for m in achados_local) == 2
+           and not any("é assíncrono" in m for m in achados_local), str(achados_local))
+    receptores = ("public class B(IPedidoRepository pedidoRepository, IEventBus eventBus, HttpClient http, IMediator mediator) {"
+                  " public async Task F(CancellationToken ct) { await pedidoRepository.GetAsync(1); "
+                  "await eventBus.PublishAsync(new X()); var r = await http.GetAsync(\"/x\"); "
+                  "await r.Content.ReadAsStringAsync(); await mediator.Send(new Q()); } "
+                  "public async Task G(HttpContext httpContext) { await db.SaveChangesAsync(); } }")
+    local = [m for _, m in rc.detectar(receptores, "src/App/B.cs", "token-descartado")]
+    estrito = [m for _, m in rc.detectar(receptores, "src/App/B.cs", "token-de-cancelamento")]
+    checar("token-descartado: só o receptor que certamente aceita o token (HttpClient, Content, mediator, EF); "
+           "repositório e barramento do projeto ficam para o estrito",
+           sorted(m.split(":")[0] for m in local) == sorted([
+               "token não repassado para GetAsync", "token não repassado para ReadAsStringAsync",
+               "token não repassado para Send", "token não repassado para SaveChangesAsync"])
+           and any("pedidoRepository.GetAsync" in m for m in estrito) and any("eventBus.PublishAsync" in m for m in estrito),
+           f"local={local} estrito={estrito}")
+    checar("token-descartado: o conserto diz a expressão do token (HttpContext → RequestAborted)",
+           any("passe httpContext.RequestAborted" in m for m in local), str(local))
+    checar("token-descartado: teste e composition root ficam de fora, como no estrito",
+           rc.detectar(token, "tests/App.Tests/ATests.cs", "token-descartado") == []
+           and rc.detectar(token, "src/Api/Program.cs", "token-descartado") == [])
+    sql_casos = [
+        ('db.Pedidos.FromSqlRaw("SELECT * FROM P WHERE Nome = \'" + nome + "\'")', True, "FromSqlRaw concatenado"),
+        ('db.Pedidos.FromSqlRaw($"SELECT * FROM {nameof(Pedido)} WHERE Id = {{0}}", id)', False, "nameof não é valor"),
+        ('db.Pedidos.FromSql("SELECT * FROM P WHERE Id = " + id)', True, "FromSql concatenado vira string"),
+        ('db.Database.SqlQuery<int>($"SELECT Id FROM P WHERE Nome = {nome}")', False, "SqlQuery do EF Core parametriza"),
+        ('var sql = $"SELECT * FROM P WHERE Id = {id}"; db.Pedidos.FromSqlRaw(sql)', True, "variável local montada"),
+        ('FormattableString sql = $"SELECT * FROM P WHERE Id = {id}"; db.Pedidos.FromSql(sql)', False,
+         "FormattableString declarado"),
+        ('var sql = "SELECT * FROM P WHERE 1=1"; sql += " AND Id = @id"; conexao.Query<P>(sql, new { id })', False,
+         "+= de literal com @parametro"),
+        ('var sql = "SELECT * FROM P WHERE 1=1"; sql += " AND Nome = \'" + nome + "\'"; conexao.Query<P>(sql)', True,
+         "+= com valor"),
+        ('conexao.QueryFirstOrDefaultAsync<P>(sql: $"SELECT * FROM P WHERE Id = {id}")', True, "Dapper com sql: nomeado"),
+        ('estrategia.ExecuteAsync(async () => await Faz())', False, "Execute sem texto de SQL"),
+        ('job.Execute($"processar {id}")', False, "Execute com texto que não parece SQL"),
+        ('using var cmd = new SqlCommand("SELECT * FROM P WHERE Nome = \'" + nome + "\'", conexao)', True, "new SqlCommand"),
+        ('cmd.CommandText = $"UPDATE P SET Nome = \'{nome}\'"', True, "CommandText interpolado"),
+        ('db.Database.ExecuteSqlRaw(string.Format("DELETE FROM P WHERE Id = {0}", id))', True, "string.Format"),
+        ('db.Database.ExecuteSqlRaw("DELETE FROM P" + Environment.NewLine + "WHERE Id = {0}", id)', False,
+         "Environment.NewLine não é valor"),
+    ]
+    erradas = []
+    for corpo, espera, nome_caso in sql_casos:
+        codigo = "public class R { async Task M(int id, string nome, CancellationToken ct) { " + corpo + "; } }"
+        if bool(rc.detectar(codigo, "src/Infra/R.cs", "sql-concatenado")) != espera:
+            erradas.append(nome_caso)
+    checar(f"sql-concatenado: {len(sql_casos)} formas (EF Core, Dapper, ADO, variável local, nameof, FormattableString)",
+           not erradas, str(erradas))
+    ef6 = ("using System.Data.Entity;\npublic class R { void M(int id) { var r = db.Database.SqlQuery<int>("
+           "$\"SELECT Id FROM P WHERE Id = {id}\"); db.Database.ExecuteSqlCommand($\"DELETE FROM P WHERE Id = {id}\"); } }")
+    checar("sql-concatenado: no EF6 (System.Data.Entity) o $\"\" em SqlQuery/ExecuteSqlCommand também é injeção",
+           len(rc.detectar(ef6, "src/Legado/R.cs", "sql-concatenado")) == 2)
     dupla = casos[[c[0] for c in casos].index("escrita-dupla")][1]
     checar("escrita-dupla: outbox no repositório (fato) silencia",
            rc.detectar(dupla, "a.cs", "escrita-dupla", {**rc.config_regras(None), "_fatos": {"outbox": True}}) == [])
@@ -1577,6 +1645,64 @@ def regras_arquitetura() -> None:
         checar("inventário: lista por regra os arquivos que a violam hoje, sem reprovar",
                inv.returncode == 0 and "## utc — Hora em UTC · 2 arquivo(s)" in inv.stdout
                and "PrazoService.cs: 2 ocorrência(s) — linhas 6" in inv.stdout, inv.stdout[-600:] + inv.stderr[-300:])
+
+        # regime não piora: o existente tocado não aumenta; o novo cumpre inteiro
+        try:
+            rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow", "Walter",
+                         parametros={"regime": "talvez"})
+            recusou = False
+        except rc.RegraInvalida:
+            recusou = True
+        checar("regime fora de reforma/nao-piora é recusado", recusou)
+        rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter",
+                     parametros={"regime": "nao-piora"})
+        titulos, _ = medir()
+        checar("não piora: tocado que aumentou as ocorrências reprova (1 → 2)",
+               any("regra utc em regime não piora piorou: 1 → 2" in t for t in titulos), str(titulos))
+        servico.write_text(base.replace("public class", "\npublic class"), encoding="utf-8")
+        titulos, notas = medir()
+        checar("não piora: tocado que manteve a antiga passa, com nota da ocorrência mantida",
+               titulos == [] and any("regime não piora, ocorrências antigas mantidas" in n and "(utc: 1)" in n for n in notas),
+               str(titulos) + str(notas))
+        titulos, _ = v.etapa_estrutura(raiz, ["src/Loja.Svc.Application/Pedidos/Relogio.cs"], {}, {})
+        checar("não piora: arquivo novo cumpre inteiro", any(x["titulo"].startswith("regra utc (Hora em UTC)") for x in titulos),
+               str(titulos))
+        diag = subprocess.run([sys.executable, str(NUCLEO / "estrutura_codigo.py"), "--raiz", str(raiz), rel],
+                              cwd=raiz, **UTF8)
+        checar("/reuso (Reforma): a regra em não piora avisa que a antiga pode ficar",
+               "[não piora: a antiga pode ficar; não aumente]" in diag.stdout, diag.stdout[-400:])
+        rc.registrar(pasta, "utc", "hora-local", "Hora em UTC", "use DateTime.UtcNow ou TimeProvider", "Walter",
+                     parametros={"regime": "reforma"})
+        checar("regime reforma é o padrão e não fica gravado",
+               "regime" not in json.loads((pasta / "decisoes-arquitetura.json").read_text(encoding="utf-8"))["regras"]["utc"])
+
+        # regras recomendadas: idempotentes, nunca sobrescrevem, cedem ao detector que o time já mede
+        shutil.copy2(NUCLEO / "regras-recomendadas.json", pasta / "regras-recomendadas.json")
+        recomendadas = json.loads((NUCLEO / "regras-recomendadas.json").read_text(encoding="utf-8"))
+        checar("regras-recomendadas.json: todo detector existe e toda regra tem título e conserto",
+               all(r["detector"] in rc.DETECTORES and r["titulo"].strip() and r["conserto"].strip()
+                   for r in recomendadas["regras"]) and recomendadas["regime"] == "nao-piora")
+        try:
+            rc.aplicar_recomendadas(pasta, "agente:kiro")
+            recusou = False
+        except rc.RegraInvalida:
+            recusou = True
+        checar("recomendadas: agente não decide", recusou)
+        rc.registrar(pasta, "meu-sync", "sync-over-async", "Sem bloqueio", "await", "Walter")
+        rc.registrar(pasta, "token-estrito", "token-de-cancelamento", "Token sempre", "receba e repasse", "Walter")
+        registradas, mantidas = rc.aplicar_recomendadas(pasta, "Walter")
+        ids = {r["id"] for r in registradas}
+        checar("recomendadas: cedem ao detector que o time já mede (sync-over-async; token-descartado cede ao estrito)",
+               "sem-sync-over-async" not in ids and "sem-token-descartado" not in ids
+               and len(registradas) == len(recomendadas["regras"]) - 2
+               and all(r["regime"] == "nao-piora" and r["origem"] == "recomendada" for r in registradas),
+               f"{sorted(ids)} {mantidas}")
+        rc.desativar(pasta, "sem-catch-silencioso", "Walter")
+        registradas, mantidas = rc.aplicar_recomendadas(pasta, "Ana")
+        checar("recomendadas: aplicar de novo não registra nada e a desativada fica desativada",
+               registradas == [] and any("sem-catch-silencioso: já registrada (desativada)" in m for m in mantidas)
+               and not [r for r in rc.regras(pasta) if r["id"] == "sem-catch-silencioso"],
+               str(mantidas))
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 
@@ -1756,6 +1882,103 @@ public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IM
     checar("N+1: subconsulta dentro da projeção do EF e laço while (paginação) não são N+1", 17 not in [l for l, _ in n1]
            and 21 not in [l for l, _ in n1])
     checar("N+1: só nos métodos criados ou alterados", cc.n_mais_um(codigo, {("PedidoConsultas", "Outro")}, dbsets) == [])
+    formas = [
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens).Include(p => p.Pagamentos).ToListAsync(ct);",
+         "explosão cartesiana", None),
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens).Include(p => p.Pagamentos).AsSplitQuery().ToListAsync(ct);",
+         None, None),
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens).Include(p => p.Pagamentos).ToListAsync(ct);",
+         None, {"split_global": True}),
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens).ThenInclude(i => i.Fotos).ToListAsync(ct);",
+         "explosão cartesiana", None),
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens).ThenInclude(i => i.Produto).Include(p => p.Cliente)"
+                          ".ToListAsync(ct);", None, None),
+        ("PedidoService", "return await db.Pedidos.Include(p => p.Itens.Where(i => i.Ativo)).Include(\"Pagamentos\").ToListAsync(ct);",
+         "explosão cartesiana", None),
+        ("PedidoQueries", "return await db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct);", "leitura rastreada", None),
+        ("PedidoQueries", "return await db.Pedidos.AsNoTracking().Where(p => p.Id > 0).ToListAsync(ct);", None, None),
+        ("PedidoQueries", "return await db.Pedidos.Where(p => p.Id > 0).Select(p => new { p.Id }).ToListAsync(ct);", None, None),
+        ("PedidoQueries", "return await db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct);", None, {"notracking_global": True}),
+        ("PedidoService", "return await db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct);", None, None),
+        ("PedidoQueries", "return await db.Pedidos.CountAsync(p => p.Id > 0, ct);", None, None),
+        ("PedidoService", "return await db.Pedidos.CountAsync(p => p.ClienteId == 1, ct) > 0;", "contagem para saber se existe", None),
+        ("PedidoService", "return 0 < await db.Pedidos.CountAsync(p => p.ClienteId == 1, ct);", "contagem para saber se existe", None),
+        ("PedidoService", "return await db.Pedidos.CountAsync(p => p.ClienteId == 1, ct) == 1;", None, None),
+        ("PedidoService", "return db.Pedidos.ToList().Where(p => p.Ativo).ToList();", "filtro em memória", None),
+        ("PedidoService", "return (await db.Pedidos.ToListAsync(ct)).Where(p => p.Ativo).ToList();", "filtro em memória", None),
+        ("PedidoService", "var todos = await db.Pedidos.ToListAsync(ct); return todos.OrderBy(p => p.Data).Take(10).ToList();",
+         "filtro em memória", None),
+        ("PedidoService", "return db.Pedidos.AsEnumerable().Where(p => p.Ativo).ToList();", "filtro em memória", None),
+        ("PedidoService", "var doCliente = await db.Pedidos.Where(p => p.ClienteId == 1).ToListAsync(ct); "
+                          "return doCliente.Where(p => p.Ativo).ToList();", None, None),
+    ]
+    erradas = []
+    for classe, corpo, espera, fatos in formas:
+        fonte = "public class " + classe + "(LojaDbContext db) { public async Task<object> M(CancellationToken ct) { " + corpo + " } }"
+        achados = [m for q in cc.consultas(fonte, dbsets) for m in cc.formas_caras(q, {"Itens", "Pagamentos", "Fotos"}, fatos)]
+        if not ((espera is None and not achados) or (espera and len(achados) == 1 and espera in achados[0])):
+            erradas.append((corpo[:60], achados))
+    checar(f"formas caras: {len(formas)} casos (Include de coleções, rastreio na leitura, Count > 0, filtro em memória)",
+           not erradas, str(erradas))
+    checar("formas caras: repositório com especificação decide o rastreio no spec — não é acusado",
+           not [m for q in cc.consultas(
+               "public class H(IReadRepository<Pedido> repository) { public async Task<Pedido?> Handle(ObterPedidoQuery q, "
+               "CancellationToken ct) => await repository.FirstOrDefaultAsync(new PedidoPorIdSpec(q.Id), ct); }", dbsets)
+                for m in cc.formas_caras(q, set())])
+    checar("formas caras: leitura rastreada vale para o método que recebe uma *Query",
+           any("leitura rastreada" in m for q in cc.consultas(
+               "public class H(LojaDbContext db) { public Task<List<Pedido>> Handle(ObterPedidosQuery q, CancellationToken ct)"
+               " => db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct); }", dbsets) for m in cc.formas_caras(q, set())))
+    asenum = cc.consultas("public class S(LojaDbContext db) { public List<Pedido> M() => "
+                          "db.Pedidos.AsEnumerable().Where(p => p.Nome.ToLower() == \"a\").ToList(); }", dbsets)
+    checar("depois do AsEnumerable nada é SQL: não vira filtro de índice nem não-sargável",
+           asenum and asenum[0]["filtros"] == [] and asenum[0]["nao_sargavel"] == [], str(asenum))
+    composta = cc.consultas(
+        "public class PedidoQueries(LojaDbContext db) { public async Task<object> M(string? nome, CancellationToken ct) { "
+        "var consulta = db.Pedidos.AsNoTracking().Where(p => p.Ativo); "
+        "if (nome is not null) { consulta = consulta.Where(p => p.Nome.ToLower() == nome); } "
+        "return await consulta.OrderBy(p => p.CriadoEm).Take(20).ToListAsync(ct); } }", dbsets)
+    checar("consulta montada na variável (filtro condicional): tabela, filtros, ordem, rastreio e não-sargável do que ela acumulou",
+           len(composta) == 1 and composta[0]["entidade"] == "Pedido" and composta[0]["filtros"] == ["Ativo", "Nome"]
+           and composta[0]["ordem"] == ["CriadoEm"] and len(composta[0]["nao_sargavel"]) == 1 and not composta[0]["rastreada"],
+           str(composta))
+    em_cadeia = cc.consultas(
+        "public class PedidoService(LojaDbContext db) { public async Task<object> M(CancellationToken ct) { "
+        "var inicial = db.Pedidos.Include(p => p.Itens); var completa = inicial.Include(p => p.Pagamentos); "
+        "return await completa.Where(p => p.Ativo).ToListAsync(ct); } }", dbsets)
+    checar("variável alimentada por outra: os Include das duas somam (explosão cartesiana)",
+           any("explosão cartesiana" in m for q in em_cadeia for m in cc.formas_caras(q, {"Itens", "Pagamentos"})), str(em_cadeia))
+    materializada = cc.consultas(
+        "public class PedidoService(LojaDbContext db) { public int M() { var lista = db.Pedidos.ToList(); "
+        "return lista.Where(p => p.Ativo).Count(); } }", dbsets)
+    checar("variável que guardou o ToList não é consulta: o Where dela é memória (só a primeira vai ao banco)",
+           len(materializada) == 1 and materializada[0]["filtros"] == [] and materializada[0]["em_memoria"], str(materializada))
+
+    def hash_composta(filtro: str) -> str:
+        return cc.consultas("public class S(LojaDbContext db) { public Task<List<Pedido>> M(bool a, CancellationToken ct) { "
+                            "var q = db.Pedidos.AsNoTracking(); if (a) { q = q.Where(p => " + filtro + "); } "
+                            "return q.ToListAsync(ct); } }", dbsets)[0]["hash"]
+    direta = "db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct)"
+    checar("hash: a consulta composta muda com o filtro condicional; a direta continua o hash do próprio texto",
+           hash_composta("p.Ativo") != hash_composta("p.ClienteId == 1")
+           and cc.consultas("public class S(LojaDbContext db) { public Task<List<Pedido>> M(CancellationToken ct) => "
+                            + direta + "; }", dbsets)[0]["hash"]
+           == hashlib.sha256(cc.RE_ESPACO.sub("", direta).encode("utf-8")).hexdigest()[:16])
+    por_membro = [q["dbset"] for q in cc.consultas(
+        "public class S(Servicos services) { public async Task<object> M(CancellationToken ct) { "
+        "var a = await this._db.Pedidos.Where(p => p.Id > 0).ToListAsync(ct); "
+        "return await services.Context.Pedidos.Where(p => p.Id > 0).ToListAsync(ct); } }", dbsets)]
+    checar("DbSet acessado por propriedade do contexto (this._db.Pedidos, services.Context.Pedidos)",
+           por_membro == ["Pedidos", "Pedidos"], str(por_membro))
+    prefixo = cc.consultas("public class S(LojaDbContext db) { public Task<List<Pedido>> M(string n) => "
+                           "db.Pedidos.Where(p => p.Nome.StartsWith(n) && p.Itens.Any(i => i.Ativo)).ToListAsync(); }", dbsets)
+    checar("StartsWith é filtro sargável na coluna (LIKE 'x%', usa índice); método de coleção (Itens.Any) não é coluna",
+           prefixo and prefixo[0]["filtros"] == ["Nome"] and not prefixo[0]["nao_sargavel"], str(prefixo))
+    checar("catálogo: navegações de coleção vêm das propriedades (coleção de tipo primitivo não conta)",
+           cc.colecoes_do_fonte("public class Pedido { public ICollection<ItemPedido> Itens { get; set; } = new List<ItemPedido>(); "
+                                "public List<string> Tags { get; set; } private readonly List<Pagamento> _pagamentos = new(); "
+                                "public IReadOnlyCollection<Pagamento> Pagamentos => _pagamentos.AsReadOnly(); "
+                                "public Dictionary<string, List<int>> Mapa { get; set; } }") == {"Itens", "Pagamentos"})
     checar("métodos alterados: só o que mudou", cc.metodos_alterados(codigo, codigo) == set()
            and cc.metodos_alterados(codigo, codigo.replace("var porStatus", "var porStatusAntigo")) == {("PedidoConsultas", "Listar")})
     alteradas = cc.consultas_alteradas(lista, cc.consultas(codigo.replace("p.Status == 1", "p.Status == 2"), dbsets))
@@ -1813,7 +2036,7 @@ public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IM
         (raiz / rel).parent.mkdir(parents=True)
         base = ("namespace Loja.Infra;\npublic class PedidoConsultas(LojaDbContext _context)\n{\n"
                 "    public Task<List<Pedido>> DoCliente(Guid id, CancellationToken ct) =>\n"
-                "        _context.Pedidos.Where(p => p.ClienteId == id).ToListAsync(ct);\n}\n")
+                "        _context.Pedidos.AsNoTracking().Where(p => p.ClienteId == id).ToListAsync(ct);\n}\n")
         (raiz / rel).write_text(base, encoding="utf-8")
         for comando in (["git", "init", "-q"], ["git", "add", "-A"],
                         ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
@@ -1883,6 +2106,27 @@ public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IM
         (raiz / rel).write_text(laco, encoding="utf-8")
         codigo, saida = validar(False)
         checar("fluxo: consulta-aceita (decisão humana) libera o laço intencional", codigo == 0 and "N+1" not in saida, saida[-400:])
+
+        trabalho.write_text(lista, encoding="utf-8")
+        caro = base.replace("_context.Pedidos.AsNoTracking().Where(p => p.ClienteId == id).ToListAsync(ct)",
+                            "_context.Pedidos.Include(p => p.Itens).Include(p => p.Pagamentos)"
+                            ".Where(p => p.ClienteId == id).ToListAsync(ct)")
+        (raiz / rel).write_text(caro, encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: catálogo sem navegações de coleção (anterior à 2.14) avisa que a explosão cartesiana não foi avaliada",
+               "explosão cartesiana não avaliada" in saida and "leitura rastreada" in saida and codigo == 6, saida[-600:])
+        catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+        (pasta / "catalogo.json").write_text(json.dumps({**catalogo, "colecoes": ["Itens", "Pagamentos"]}), encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: consulta alterada com Include de duas coleções e leitura rastreada no lado de leitura reprova (6)",
+               codigo == 6 and "explosão cartesiana em PedidoConsultas.DoCliente" in saida
+               and "leitura rastreada em PedidoConsultas.DoCliente" in saida, saida[-700:])
+        (raiz / rel).write_text(caro.replace(".Where(p => p.ClienteId == id)", ".AsSplitQuery().AsNoTracking()"
+                                             ".Where(p => p.ClienteId == id)"), encoding="utf-8")
+        codigo, saida = validar(False)
+        checar("fluxo: AsSplitQuery e AsNoTracking resolvem as duas", "explosão cartesiana" not in saida
+               and "leitura rastreada" not in saida, saida[-500:])
+        (pasta / "catalogo.json").write_text(json.dumps(catalogo), encoding="utf-8")
 
         mensageria = ("namespace Loja.App;\npublic class AprovarHandler(LojaDbContext db, IPublishEndpoint publishEndpoint)\n{\n"
                       "    public async Task Handle(Guid id, CancellationToken ct)\n    {\n        await db.SaveChangesAsync(ct);\n"

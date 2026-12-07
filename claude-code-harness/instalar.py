@@ -32,7 +32,7 @@ SONDA = ".claude/agents/sonda-harness.md"
 # .harness/: codigo e contrato (sempre atualizado); conhecimento humano e semente (so se faltar).
 PIPELINE_CODIGO = ["*.py", "adaptadores/*.py", "requirements.txt", "modelos-mapeamento.json",
                    "dominio-mapeamento.json", "referencia-harness.md", "exemplos-padrao.md",
-                   "taxonomia-mapeamento.md", "checklist-sessao.md", "telemetria.md",
+                   "taxonomia-mapeamento.md", "checklist-sessao.md", "telemetria.md", "regras-recomendadas.json",
                    # o carimbo vai junto: e ele que o proximo instalador le para
                    # decidir se pode publicar ou se rebaixaria o que ja esta la
                    "nucleo.json"]
@@ -353,6 +353,35 @@ def construir_mapa(repo: Path, simular: bool) -> None:
         print(f"  catalogo: {len(dados.get('nos', []))} nos · geracao {geracao}")
 
 
+def aplicar_regras_recomendadas(repo: Path, quem: str, simular: bool) -> None:
+    """Registra as regras recomendadas em nome de quem instala (decisão humana: o nome é dele, nunca do agente).
+
+    Quem decide é `arquitetura.py --regras-recomendadas`: idempotente, nunca sobrescreve regra registrada (ativa ou
+    desativada) e regenera arquitetura.md quando já há catálogo. Falhar aqui não desfaz a instalação."""
+    if simular:
+        print(f"  (simulacao) registraria as regras recomendadas em nome de {quem}")
+        return
+    script = repo / ".harness" / "arquitetura.py"
+    processo = subprocess.run([sys.executable, str(script), "--regras-recomendadas", "--quem", quem], cwd=repo,
+                              **CAPTURA_UTF8)
+    for linha in (processo.stdout or "").strip().splitlines():
+        print(f"    {linha}")
+    if processo.returncode != 0:
+        ultima = ((processo.stderr or "").strip().splitlines() or [""])[-1]
+        print(f"  aviso: regras recomendadas com falha (codigo {processo.returncode}) {ultima}".rstrip())
+        print("  rode de novo na raiz do repo: python .harness/arquitetura.py --regras-recomendadas --quem <seu nome>")
+        return
+    try:
+        analisadores = json.loads((repo / ".harness" / "regras-recomendadas.json").read_text(encoding="utf-8-sig"))
+        trecho = analisadores.get("analisadores", {}).get("editorconfig") or []
+    except (OSError, json.JSONDecodeError):
+        trecho = []
+    if trecho:
+        print("  analisadores do .NET que cobrem o mesmo terreno no build (mudam o repo do time: aplicar e decisao do time):")
+        for linha in trecho:
+            print(f"      {linha}")
+
+
 def registrar_repo(repo: Path, simular: bool) -> None:
     """repos.txt e o fallback multi-repo do servidor MCP. O caminho tem 'kiro' no nome
     por historia; e so uma pasta, e nao exige o Kiro instalado."""
@@ -381,6 +410,10 @@ def main() -> int:
                              "planejar_mapeamento e arquitetura, nessa ordem (pode demorar)")
     parser.add_argument("--sonda", action="store_true",
                         help="publica o agente-sonda de diagnostico; sem a flag, ele e removido do destino")
+    parser.add_argument("--quem", default="",
+                        help="seu nome: registra as regras recomendadas (regras-recomendadas.json, regime nao piora) "
+                             "como decisao sua; regra ja registrada nunca e sobrescrita")
+    parser.add_argument("--sem-regras", action="store_true", help="com --quem: nao registra as regras recomendadas")
     args = parser.parse_args()
     repo = Path(args.repo).resolve()
     if not repo.is_dir():
@@ -405,7 +438,14 @@ def main() -> int:
     registrar_repo(repo, args.simular)
     if args.extrair:
         construir_mapa(repo, args.simular)
+    quem = args.quem.strip()
+    if quem and not args.sem_regras:
+        etapa(f"regras de arquitetura recomendadas (decisao de {quem})")
+        aplicar_regras_recomendadas(repo, quem, args.simular)
     etapa("pronto")
+    if not quem and not args.sem_regras:
+        print("  regras recomendadas: nao registradas (falta --quem <seu nome>). Para registrar depois:")
+        print("       python .harness/arquitetura.py --regras-recomendadas --quem <seu nome>")
     if not args.extrair:
         print("  1) na RAIZ do repo, nesta ordem (ou use --extrair aqui, que faz os tres):")
         print("       python .harness/extrair.py")

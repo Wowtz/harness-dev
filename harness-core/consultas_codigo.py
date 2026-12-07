@@ -56,6 +56,7 @@ ORDENACAO = {"OrderBy", "OrderByDescending", "ThenBy", "ThenByDescending"}
 PAGINACAO = {"Skip", "Take"}
 NAO_SARGAVEIS_METODO = {"ToLower", "ToUpper", "ToLowerInvariant", "ToUpperInvariant", "Trim", "TrimStart", "TrimEnd",
                         "Substring", "Replace", "ToString", "Contains", "EndsWith", "IndexOf", "PadLeft", "PadRight"}
+SARGAVEIS_METODO = {"StartsWith", "Equals", "CompareTo"}
 NAO_SARGAVEIS_PROPRIEDADE = {"Year", "Month", "Day", "Hour", "Minute", "Second", "DayOfWeek", "DayOfYear", "Length",
                              "TimeOfDay"}
 ARITMETICOS = {"+", "-", "*", "/", "%"}
@@ -72,6 +73,30 @@ RE_VERBO_LEITURA = re.compile(r"^(Obter|Buscar|Listar|Consultar|Carregar|Get|Fin
                               r"Pesquisar|Existe|Exists|Contar|Count|Retornar|Recuperar|Selecionar|Select|Any|First|"
                               r"Single)")
 DAPPER = re.compile(r"^(Query|QueryAsync|QueryFirst\w*|QuerySingle\w*|QueryMultiple\w*|ExecuteScalar\w*)$")
+DIVISAO = {"AsSplitQuery", "AsSingleQuery"}
+SEM_RASTREIO = {"AsNoTracking", "AsNoTrackingWithIdentityResolution", "AsTracking"}  # AsTracking: rastrear foi escolha
+PROJECOES = {"Select", "SelectMany", "GroupBy", "Join", "GroupJoin", "ProjectTo", "ProjectToType"}
+# Terminal que não materializa entidade (agregado, existência, escrita em lote) ou que rastreia por definição (Find).
+SEM_ENTIDADE = {nome for base in ("Any", "All", "Count", "LongCount", "Sum", "Min", "Max", "Average", "Contains",
+                                  "ExecuteUpdate", "ExecuteDelete", "Find", "Load")
+                for nome in (base, base + "Async")}
+COLECAO_EM_MEMORIA = {"ToList", "ToListAsync", "ToArray", "ToArrayAsync", "ToHashSet", "ToHashSetAsync",
+                      "AsAsyncEnumerable"}
+FRONTEIRA_MEMORIA = {"AsEnumerable"}  # daqui em diante a cadeia roda na aplicação
+CONTAGEM = {"Count", "CountAsync", "LongCount", "LongCountAsync"}
+# (operador, literal) que pergunta "existe?" com contagem; o literal à esquerda tem o operador espelhado antes.
+EXISTENCIA = {(">", "0"), ("!=", "0"), (">=", "1"), ("==", "0"), ("<", "1"), ("<=", "0")}
+ESPELHO = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
+FILTRO_INCLUIDO = {"Where", "OrderBy", "OrderByDescending", "ThenBy", "ThenByDescending", "Skip", "Take"}
+RE_LADO_LEITURA = re.compile(r"(QueryHandler|ConsultaHandler|Queries|Consultas|QueryService|ConsultaService|"
+                             r"ReadRepository|ReadOnlyRepository|RepositorioDeLeitura|RepositorioLeitura|Leitura|"
+                             r"Relatorio|Relatorios|Report|Reports|ReadModel|Projection|Projecao)$")
+RE_PROPRIEDADE_COLECAO = re.compile(
+    r"\b(?:I?(?:Collection|List|Enumerable|ReadOnlyCollection|ReadOnlyList|Set|ReadOnlySet)|HashSet|SortedSet|"
+    r"ObservableCollection)\s*<\s*([\w.]+)\s*\??\s*>\s*\??\s+(\w+)\s*(?:\{|=>)")
+ELEMENTO_PRIMITIVO = {"string", "int", "long", "short", "byte", "bool", "decimal", "double", "float", "char", "guid",
+                      "datetime", "datetimeoffset", "dateonly", "timeonly", "timespan", "object", "uint", "ulong",
+                      "ushort", "sbyte", "int16", "int32", "int64", "boolean", "single"}
 RE_ESPACO = re.compile(r"\s+")
 
 
@@ -185,10 +210,12 @@ def _colunas_e_funcoes(lambda_no, src: bytes) -> tuple[list[str], list[tuple[int
             if chamado and nome in NAO_SARGAVEIS_METODO:
                 ruins.append((pai.start_point[0] + 1, f"{_texto(pai.parent, src)} — função sobre a coluna {coluna}"))
                 colunas.append(coluna)
+            elif chamado and nome in SARGAVEIS_METODO:
+                colunas.append(coluna)
             elif not chamado and nome in NAO_SARGAVEIS_PROPRIEDADE:
                 ruins.append((pai.start_point[0] + 1, f"{_texto(pai, src)} — função sobre a coluna {coluna}"))
                 colunas.append(coluna)
-            continue  # navegação (p.Cliente.Nome) ou método sargável (StartsWith): não é coluna desta tabela
+            continue  # navegação (p.Cliente.Nome) ou método de coleção (p.Itens.Any): não é coluna desta tabela
         colunas.append(coluna)
         if pai is not None and pai.type == "binary_expression" and _texto(pai.child_by_field_name("operator"), src) in ARITMETICOS:
             avo = pai.parent
@@ -218,21 +245,24 @@ def _eh_consulta(raiz, passos: list, src: bytes, dbsets: dict | None) -> tuple[b
     catálogo acessado por um contexto, ou começa em `Set<T>()`. Sem catálogo de DbSets, só os dois primeiros valem:
     `context.User.Claims.First(...)` num middleware não é consulta."""
     metodos = [nome for tipo, nome, _ in passos if tipo == "metodo"]
-    entidade, dbset = None, None
+    entidade, dbset, acesso = None, None, None
+    membros = []
     for tipo, nome, no in passos:
         if tipo == "metodo" and nome in DE_ENTIDADE:
             _, argumento = _nome_do_metodo(no.child_by_field_name("function"), src)
             entidade = argumento or None
             break
         if tipo == "membro":
-            dbset = nome
-            entidade = (dbsets or {}).get(nome)
-            break
+            membros.append((nome, no))
+    if entidade is None and membros:
+        dbset, acesso = next(((n, no) for n, no in membros if n in (dbsets or {})), membros[0])
+        entidade = (dbsets or {}).get(dbset)
     receptor = _texto(raiz, src) if raiz is not None else ""
     chamada_estatica = raiz is not None and raiz.type == "identifier" and receptor[:1].isupper() and len(passos) == 1
     do_ef = bool(set(metodos) & (OPERADORES_EF | SQL_BRUTO)) or bool(
         metodos and metodos[-1] in ASSINCRONOS_DO_EF and not chamada_estatica)
-    de_dbset = dbset is not None and dbset in (dbsets or {}) and bool(RE_RECEPTOR_CONTEXTO.search(receptor))
+    dono_do_dbset = _texto(acesso.child_by_field_name("expression"), src) if acesso is not None else ""
+    de_dbset = dbset is not None and dbset in (dbsets or {}) and bool(RE_RECEPTOR_CONTEXTO.search(dono_do_dbset))
     por_set = any(n in DE_ENTIDADE for n in metodos) and entidade is not None
     if not (do_ef or de_dbset or por_set):
         return False, None, None, False
@@ -241,9 +271,187 @@ def _eh_consulta(raiz, passos: list, src: bytes, dbsets: dict | None) -> tuple[b
     return True, entidade, dbset, bool(set(metodos) & SQL_BRUTO)
 
 
+def _navegacoes_incluidas(passos: list, src: bytes) -> list[str]:
+    """Caminhos de navegação carregados por Include/ThenInclude ("Itens", "Itens.Fotos"), sem repetição."""
+    caminhos, atual = [], []
+    for tipo, nome, passo in passos:
+        if tipo != "metodo" or nome not in ("Include", "ThenInclude"):
+            continue
+        segmentos = []
+        lista = passo.child_by_field_name("arguments")
+        argumento = next((c for c in (lista.children if lista is not None else []) if c.type == "argument"), None)
+        valor = argumento.named_children[-1] if argumento is not None and argumento.named_children else None
+        if valor is not None and valor.type == "lambda_expression":
+            corpo = valor.child_by_field_name("body")
+            while corpo is not None and corpo.type == "invocation_expression":  # Include filtrado: o.Itens.Where(...)
+                funcao = corpo.child_by_field_name("function")
+                if funcao is None or funcao.type != "member_access_expression" or \
+                        _texto(funcao.child_by_field_name("name"), src) not in FILTRO_INCLUIDO:
+                    break
+                corpo = funcao.child_by_field_name("expression")
+            while corpo is not None and corpo.type == "member_access_expression":
+                segmentos.insert(0, _texto(corpo.child_by_field_name("name"), src))
+                corpo = corpo.child_by_field_name("expression")
+        elif valor is not None and valor.type in ("string_literal", "verbatim_string_literal"):
+            segmentos = [x for x in _texto(valor, src).strip('@"').split(".") if x]
+        elif valor is not None and valor.type == "invocation_expression" and \
+                _texto(valor.child_by_field_name("function"), src) == "nameof":
+            segmentos = [_texto(valor, src)[len("nameof("):-1].split(".")[-1].strip()]
+        if not segmentos:
+            continue
+        atual = (atual if nome == "ThenInclude" else []) + segmentos
+        for i in range(1, len(atual) + 1):
+            caminho = ".".join(atual[:i])
+            if caminho not in caminhos:
+                caminhos.append(caminho)
+    return caminhos
+
+
+def _lado_de_leitura(no, src: bytes, classe: str) -> bool:
+    """Consulta do lado de leitura: classe de query/relatório, ou método que recebe uma *Query/*Consulta."""
+    if RE_LADO_LEITURA.search(classe or ""):
+        return True
+    pai = no.parent
+    while pai is not None and pai.type not in ("method_declaration", "local_function_statement"):
+        pai = pai.parent
+    parametros = pai.child_by_field_name("parameters") if pai is not None else None
+    primeiro = next((p for p in (parametros.children if parametros is not None else []) if p.type == "parameter"), None)
+    tipo = re.sub(r"<.*$", "", _texto(primeiro.child_by_field_name("type"), src) if primeiro is not None else "")
+    return bool(re.search(r"(Query|Consulta)$", tipo.split(".")[-1]))
+
+
+def _subir_resultado(no):
+    """O nó que carrega o resultado da consulta: sobe por await e parênteses."""
+    atual = no
+    while atual.parent is not None and atual.parent.type in ("await_expression", "parenthesized_expression"):
+        atual = atual.parent
+    return atual
+
+
+def _contagem_para_existir(no, src: bytes) -> bool:
+    resultado = _subir_resultado(no)
+    comparacao = resultado.parent
+    if comparacao is None or comparacao.type != "binary_expression":
+        return False
+    operador = _texto(comparacao.child_by_field_name("operator"), src)
+    esquerda, direita = comparacao.child_by_field_name("left"), comparacao.child_by_field_name("right")
+    if esquerda == resultado:
+        return (operador, _texto(direita, src).strip()) in EXISTENCIA
+    return (ESPELHO.get(operador, operador), _texto(esquerda, src).strip()) in EXISTENCIA
+
+
+def _operacao_em_memoria(invocacao, src: bytes) -> str | None:
+    funcao = invocacao.child_by_field_name("function") if invocacao is not None else None
+    if invocacao is None or invocacao.type != "invocation_expression" or funcao is None or \
+            funcao.type != "member_access_expression":
+        return None
+    nome, _ = _nome_do_metodo(funcao, src)
+    com_lambda = any(True for _ in _lambdas(invocacao))
+    if (nome in PREDICADOS and com_lambda) or nome in ORDENACAO or nome in PAGINACAO:
+        return nome
+    return None
+
+
+def _filtro_em_memoria(no, passos: list, src: bytes, terminal: str) -> str | None:
+    """O que filtra, ordena ou pagina depois que a consulta já trouxe as linhas: depois do AsEnumerable, encadeado
+    no resultado do ToList, ou na variável que guardou o resultado, no mesmo método."""
+    passou = False
+    for tipo, nome_passo, passo in passos:
+        if tipo != "metodo":
+            continue
+        if nome_passo in FRONTEIRA_MEMORIA:
+            passou = True
+            continue
+        feito = _operacao_em_memoria(passo, src) if passou else None
+        if feito:
+            return f"{feito} depois do AsEnumerable"
+    if terminal not in COLECAO_EM_MEMORIA:
+        return None
+    resultado = _subir_resultado(no)
+    acesso = resultado.parent
+    if acesso is not None and acesso.type == "member_access_expression" and acesso.child_by_field_name("expression") == resultado:
+        feito = _operacao_em_memoria(acesso.parent, src)
+        if feito:
+            return f"{feito} sobre o resultado do {terminal}"
+    declarador = resultado.parent
+    if declarador is not None and declarador.type == "variable_declarator":
+        variavel = _texto(declarador.child_by_field_name("name"), src)
+        corpo = _corpo_do_metodo(declarador)
+        for interno in (_nos(corpo) if corpo is not None else []):
+            if interno.type != "invocation_expression" or interno.start_byte < declarador.end_byte:
+                continue
+            funcao = interno.child_by_field_name("function")
+            if funcao is not None and funcao.type == "member_access_expression" and \
+                    _texto(funcao.child_by_field_name("expression"), src) == variavel:
+                feito = _operacao_em_memoria(interno, src)
+                if feito:
+                    return f"{feito} em {variavel}, que guardou o resultado do {terminal}"
+    return None
+
+
+ESCOPOS_DE_METODO = ("method_declaration", "local_function_statement", "constructor_declaration")
+
+
+def _corpo_do_metodo(no):
+    metodo = no.parent
+    while metodo is not None and metodo.type not in ESCOPOS_DE_METODO:
+        metodo = metodo.parent
+    return metodo.child_by_field_name("body") if metodo is not None else None
+
+
+def _valor_inicial(declarador):
+    filhos = list(declarador.children)
+    igual = next((i for i, c in enumerate(filhos) if c.type == "="), None)
+    valor = filhos[igual + 1] if igual is not None and igual + 1 < len(filhos) else None
+    if valor is not None and valor.type == "equals_value_clause":
+        valor = valor.named_children[0] if valor.named_children else None
+    return valor
+
+
+def _sem_envoltorio(no):
+    while no is not None and no.type in ("cast_expression", "parenthesized_expression"):
+        no = no.child_by_field_name("value") if no.type == "cast_expression" else next(iter(no.named_children), None)
+    return no
+
+
+def _composicao(no, raiz, src: bytes, profundidade: int = 0) -> tuple[object, list, str]:
+    """Consulta montada numa variável local do método: `var q = db.Pedidos.Where(...)`, `if (...) q = q.Where(...)`
+    e o terminal em `q`. Devolve (raiz, passos, texto) do que a variável acumulou antes do terminal — o inicializador
+    e cada reatribuição, em ordem (filtro condicional conta: é coluna que o banco pode receber); (None, [], "") quando
+    a raiz não é variável local, ou quando o que ela guarda já foi materializado (ToList: aí é memória)."""
+    if raiz is None or raiz.type != "identifier" or profundidade > 2:
+        return None, [], ""
+    nome = _texto(raiz, src)
+    corpo = _corpo_do_metodo(no)
+    origem, passos, partes = None, [], []
+    for interno in (_nos(corpo) if corpo is not None else []):
+        if interno.start_byte >= no.start_byte:
+            break
+        if interno.type == "variable_declarator" and _texto(interno.child_by_field_name("name"), src) == nome:
+            valor = _valor_inicial(interno)
+        elif interno.type == "assignment_expression" and _texto(interno.child_by_field_name("left"), src) == nome \
+                and _texto(interno.child_by_field_name("operator"), src) == "=":
+            valor = interno.child_by_field_name("right")
+        else:
+            continue
+        if valor is None:
+            continue
+        r, p = cadeia(_sem_envoltorio(valor), src)
+        if r is not None and r.type == "identifier" and _texto(r, src) == nome:
+            passos += p
+        else:
+            anterior, previos, _ = _composicao(valor, r, src, profundidade + 1)
+            origem, passos = (anterior, previos + p) if anterior is not None else (r, list(p))
+        partes.append(_texto(valor, src))
+    if origem is None or any(tipo == "metodo" and n in TERMINAIS for tipo, n, _ in passos):
+        return None, [], ""
+    return origem, passos, ";".join(partes)
+
+
 def consultas(texto: str, dbsets: dict | None = None) -> list[dict]:
     """Toda consulta ao banco do arquivo: método, linha, texto normalizado, hash, entidade, colunas filtradas e
-    ordenadas, paginação e ocorrências não-sargáveis."""
+    ordenadas, paginação, ocorrências não-sargáveis e as formas que custam caro (Include de coleções, leitura
+    rastreada, contagem para saber se existe, filtro depois de trazer as linhas)."""
     src = texto.encode("utf-8")
     raiz_arvore = _parser().parse(src).root_node
     achadas = []
@@ -261,12 +469,23 @@ def consultas(texto: str, dbsets: dict | None = None) -> list[dict]:
         if any(n in TERMINAIS for n in anteriores):
             continue  # depois do primeiro terminal a cadeia está em memória; o terminal de dentro é a consulta
         eh, entidade, dbset, sql = _eh_consulta(raiz, passos, src, dbsets)
+        composta, texto_previo = False, ""
+        if not (entidade or dbset):
+            origem, previos, texto_previo = _composicao(no, raiz, src)
+            composta = origem is not None and any(_eh_consulta(origem, previos + passos, src, dbsets)[1:3])
+            if composta:
+                raiz, passos = origem, previos + passos
+                eh, entidade, dbset, sql = _eh_consulta(raiz, passos, src, dbsets)
         if not eh:
             continue
         filtros, ordem, ruins = [], [], []
+        no_banco = []
         for tipo, metodo, passo in passos:
             if tipo != "metodo":
                 continue
+            if metodo in FRONTEIRA_MEMORIA:
+                break  # depois do AsEnumerable nada é SQL: não conta como filtro nem como função sobre coluna
+            no_banco.append(metodo)
             for lambda_no in _lambdas(passo):
                 colunas, nao_sarg = _colunas_e_funcoes(lambda_no, src)
                 if metodo in PREDICADOS:
@@ -275,15 +494,52 @@ def consultas(texto: str, dbsets: dict | None = None) -> list[dict]:
                 elif metodo in ORDENACAO:
                     ordem += colunas
         classe, metodo = _contexto(no, src)
-        normalizado = RE_ESPACO.sub("", _texto(no, src))
+        normalizado = RE_ESPACO.sub("", (texto_previo if composta else "") + _texto(no, src))
+        paginada = any(n in PAGINACAO for n in no_banco)
+        # só a cadeia que nasce no DbSet mostra o rastreio: `repositorio.FirstOrDefaultAsync(spec)` decide no spec
+        rastreada = bool(dbset or entidade) and not (set(no_banco) & (SEM_RASTREIO | PROJECOES)) and \
+            nome not in SEM_ENTIDADE
+        em_memoria = None if (filtros or paginada) else _filtro_em_memoria(no, passos, src, nome)
         achadas.append({
             "dono": classe, "metodo": metodo, "linha": no.start_point[0] + 1, "texto": _texto(no, src)[:300],
             "hash": hashlib.sha256(normalizado.encode("utf-8")).hexdigest()[:16], "entidade": entidade,
             "dbset": dbset, "sql_bruto": sql, "filtros": list(dict.fromkeys(filtros)),
-            "ordem": list(dict.fromkeys(ordem)),
-            "paginada": any(tipo == "metodo" and n in PAGINACAO for tipo, n, _ in passos),
-            "terminal": nome, "nao_sargavel": ruins})
+            "ordem": list(dict.fromkeys(ordem)), "paginada": paginada, "terminal": nome, "nao_sargavel": ruins,
+            "includes": _navegacoes_incluidas(passos, src), "divisao": bool(set(no_banco) & DIVISAO),
+            "rastreada": rastreada, "lado_leitura": _lado_de_leitura(no, src, classe),
+            "contagem_existencia": nome in CONTAGEM and _contagem_para_existir(no, src),
+            "em_memoria": em_memoria})
     return achadas
+
+
+def colecoes_do_fonte(texto: str) -> set[str]:
+    """Nomes de propriedade cujo tipo é coleção de classe (ICollection<Item> Itens): candidatos a navegação."""
+    return {nome for elemento, nome in RE_PROPRIEDADE_COLECAO.findall(texto)
+            if elemento.split(".")[-1].lower() not in ELEMENTO_PRIMITIVO}
+
+
+def formas_caras(consulta: dict, colecoes: set[str] | None, fatos: dict | None = None) -> list[str]:
+    """Mensagens do que a consulta faz de caro e tem conserto no próprio código. `colecoes` vem do catálogo
+    (None: catálogo antigo, a explosão cartesiana não é avaliada); `fatos` diz o que vale no repositório inteiro."""
+    fatos = fatos or {}
+    onde = f"{consulta['dono']}.{consulta['metodo']}".strip(".")
+    achados = []
+    if colecoes is not None and not consulta.get("divisao") and not fatos.get("split_global"):
+        carregadas = [c for c in consulta.get("includes", []) if c.split(".")[-1] in colecoes]
+        if len(carregadas) >= 2:
+            achados.append(f"explosão cartesiana em {onde}: Include de {len(carregadas)} coleções ({', '.join(carregadas)}) "
+                           "numa consulta só — o JOIN multiplica as linhas; AsSplitQuery() ou projete (Select) só o que "
+                           "a tela usa")
+    if consulta.get("rastreada") and consulta.get("lado_leitura") and not fatos.get("notracking_global"):
+        achados.append(f"leitura rastreada em {onde}: o lado de leitura materializa entidade com change tracking — "
+                       "AsNoTracking() ou projete para DTO (Select)")
+    if consulta.get("contagem_existencia"):
+        achados.append(f"contagem para saber se existe em {onde}: {consulta['terminal']} percorre todas as linhas — "
+                       f"{'AnyAsync' if consulta['terminal'].endswith('Async') else 'Any'}() para no primeiro")
+    if consulta.get("em_memoria"):
+        achados.append(f"filtro em memória em {onde}: {consulta['em_memoria']} — o banco devolveu a tabela inteira e o "
+                       "filtro rodou na aplicação; mova o Where/OrderBy/Take para antes do ToList")
+    return achados
 
 
 def consultas_alteradas(atual: list[dict], anterior: list[dict] | None) -> list[dict]:

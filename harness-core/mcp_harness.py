@@ -1048,6 +1048,13 @@ APELIDOS_EXEMPLO = {
     "n+1": "teste-contagem-consultas", "n-mais-um": "teste-contagem-consultas", "contagem": "teste-contagem-consultas",
     "interceptor": "teste-contagem-consultas", "erro": "resultado", "problemdetails": "resultado",
     "contrato-de-erro": "resultado",
+    "concorrencia": "concorrencia-otimista", "concurrency": "concorrencia-otimista", "rowversion": "concorrencia-otimista",
+    "optimistic-concurrency": "concorrencia-otimista", "dbupdateconcurrencyexception": "concorrencia-otimista",
+    "etag": "concorrencia-otimista", "ifmatch": "concorrencia-otimista", "xmin": "concorrencia-otimista",
+    "conflito": "concorrencia-otimista", "409": "concorrencia-otimista", "lost-update": "concorrencia-otimista",
+    "atualizacao-perdida": "concorrencia-otimista", "paginacao": "paginacao-por-chave", "pagination": "paginacao-por-chave",
+    "keyset": "paginacao-por-chave", "keyset-pagination": "paginacao-por-chave", "cursor": "paginacao-por-chave",
+    "seek": "paginacao-por-chave", "rolagem-infinita": "paginacao-por-chave", "infinite-scroll": "paginacao-por-chave",
     "iconsumer": "consumer", "listener": "consumer", "subscriber": "consumer", "integrationeventhandler": "consumer",
     "iworker": "worker", "backgroundservice": "worker", "hostedservice": "worker", "ihostedservice": "worker", "background": "worker",
     "ijob": "job", "quartz": "job", "hangfire": "job", "agendado": "job", "scheduled": "job",
@@ -1103,7 +1110,7 @@ def _secoes_exemplos(texto: str) -> dict:
 
 
 def _resolver_papel_exemplo(pedido: str, secoes: dict) -> Optional[str]:
-    bruto = pedido.strip()
+    bruto = "".join(c for c in unicodedata.normalize("NFKD", pedido.strip()) if not unicodedata.combining(c))
     chave = re.sub(r"[\s_]+", "-", bruto.lower())
     kebab = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", bruto).lower()
     for candidata in (chave, kebab):

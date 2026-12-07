@@ -21,7 +21,12 @@ param(
   [switch]$SemKiro,
   [switch]$SemPipeline,
   # Repassado ao instalador do Kiro: descarta de propósito envelopes pendentes.
-  [switch]$IgnorarEnvelopesPendentes
+  [switch]$IgnorarEnvelopesPendentes,
+  # Seu nome: registra as regras de arquitetura recomendadas (harness-core\regras-recomendadas.json, regime
+  # "nao piora") como decisao sua, em cada repo. Regra ja registrada, ativa ou desativada, nunca e sobrescrita.
+  [string]$Quem = "",
+  # Com -Quem: instala sem registrar as regras recomendadas.
+  [switch]$SemRegras
 )
 
 $ErrorActionPreference = "Continue"
@@ -45,7 +50,7 @@ foreach ($r in $repos) {
   $caminho = $r.FullName
   Write-Host ""
   Write-Host "=============== $nome ===============" -ForegroundColor Cyan
-  $linha = [ordered]@{ repo = $nome; kiro = "-"; claude = "-"; extrair = "-"; planejar = "-"; arquitetura = "-" }
+  $linha = [ordered]@{ repo = $nome; kiro = "-"; claude = "-"; extrair = "-"; planejar = "-"; arquitetura = "-"; regras = "-" }
 
   if (-not $SemKiro) {
     Write-Host "-- kiro" -ForegroundColor Yellow
@@ -56,8 +61,12 @@ foreach ($r in $repos) {
   }
 
   Write-Host "-- claude" -ForegroundColor Yellow
-  & python $Claude --repo $caminho
+  # O Claude roda por ultimo, entao e ele quem registra as regras: o .harness e o mesmo para os dois clientes.
+  $extraClaude = @()
+  if ($Quem -and -not $SemRegras) { $extraClaude += @("--quem", $Quem) }
+  & python $Claude --repo $caminho @extraClaude
   $linha.claude = if ($LASTEXITCODE -eq 0) { "ok" } else { "FALHA($LASTEXITCODE)" }
+  if ($Quem -and -not $SemRegras) { $linha.regras = "por $Quem" }
 
   # O instalador do Kiro ja roda extrair -> planejar -> arquitetura por conta
   # propria, e os dois extrair.py divergem em 6 linhas de help e nada mais, entao
@@ -90,3 +99,6 @@ foreach ($r in $repos) {
 Write-Host ""
 Write-Host "=============== RESUMO ===============" -ForegroundColor Cyan
 $resultado | Format-Table -AutoSize
+if (-not $Quem -and -not $SemRegras) {
+  Write-Host "regras recomendadas nao registradas: rode de novo com -Quem `"Seu Nome`" (ou, num repo, python .harness\arquitetura.py --regras-recomendadas --quem `"Seu Nome`")" -ForegroundColor Yellow
+}

@@ -763,8 +763,9 @@ def violacoes_de_regras(pasta: Path, config: dict, rel: str, texto: str, ativas:
     por_id = {r["id"]: r for r in ativas}
     tipos = rc.tipos_do_catalogo(pasta) if tipos is False else tipos
     return [{"arquivo_rel": rel, "linha": linha, "regra": id_regra,
-             "titulo": f"regra {id_regra} ({por_id[id_regra]['titulo']}): {trecho} — conserto: "
-                       f"{por_id[id_regra]['conserto']}"}
+             "titulo": f"regra {id_regra} ({por_id[id_regra]['titulo']})"
+                       f"{' [não piora: a antiga pode ficar; não aumente]' if por_id[id_regra].get('regime') == 'nao-piora' else ''}"
+                       f": {trecho} — conserto: {por_id[id_regra]['conserto']}"}
             for id_regra, achados in rc.violacoes(texto, rel, ativas, rc.config_regras(config, pasta.parent), tipos).items()
             for linha, trecho in achados]
 
@@ -792,7 +793,8 @@ def inventario_de_regras(raiz: Path) -> list[str]:
     linhas = [f"# inventário das regras de arquitetura · {len(arquivos)} arquivo(s) de produção .cs"]
     for regra in ativas:
         violadores = achado[regra["id"]]
-        linhas.append(f"\n## {regra['id']} — {regra['titulo']} · {len(violadores)} arquivo(s) · detector {regra['detector']}")
+        linhas.append(f"\n## {regra['id']} — {regra['titulo']} · {len(violadores)} arquivo(s) · detector {regra['detector']}"
+                      f"{' · regime não piora' if regra.get('regime') == 'nao-piora' else ''}")
         linhas += [f"- {rel}: {len(ls)} ocorrência(s) — linhas {', '.join(map(str, sorted(set(ls))[:12]))}"
                    f"{' …' if len(set(ls)) > 12 else ''}" for rel, ls in violadores]
     return linhas

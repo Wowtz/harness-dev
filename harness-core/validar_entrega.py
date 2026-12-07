@@ -1313,6 +1313,7 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     adiadas_regra = {tipo.split(":", 1)[1]: {normalizar(c) for c in caminhos}
                      for tipo, caminhos in excecoes.items() if tipo.startswith("regra-adiada:")}
     regras_nao_piora: list[str] = []
+    regime_mantidas: list[str] = []
     try:
         for rel in producao:
             alvo = resolver(rel, raiz)
@@ -1336,18 +1337,25 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
             # regras de arquitetura decididas pelo humano: mesmo regime — novo ou tocado, o arquivo inteiro
             por_regra = (regras_codigo.violacoes(atual, rel, regras_ativas, cfg_regras, tipos_solucao)
                          if regras_ativas else {})
+            com_regime = anterior is not None and any(r.get("regime") == "nao-piora" for r in regras_ativas)
             antes_por_regra = (regras_codigo.violacoes(anterior, rel, regras_ativas, cfg_regras, tipos_solucao)
-                               if anterior is not None and any(normalizar(rel) in a for a in adiadas_regra.values())
+                               if por_regra and anterior is not None and (
+                                   com_regime or any(normalizar(rel) in a for a in adiadas_regra.values()))
                                else {})
             por_id = {r["id"]: r for r in regras_ativas}
             for id_regra, ocorrencias in por_regra.items():
                 regra = por_id[id_regra]
-                if normalizar(rel) in adiadas_regra.get(id_regra, set()):
-                    regras_nao_piora.append(f"{rel} ({id_regra})")
+                adiada = normalizar(rel) in adiadas_regra.get(id_regra, set())
+                if adiada or (anterior is not None and regra.get("regime") == "nao-piora"):
                     antes_n = len(antes_por_regra.get(id_regra, []))
+                    if adiada:
+                        regras_nao_piora.append(f"{rel} ({id_regra})")
+                    else:
+                        regime_mantidas.append(f"{rel} ({id_regra}: {min(antes_n, len(ocorrencias))})")
                     if len(ocorrencias) > antes_n:
+                        motivo = "adiada por decisão humana" if adiada else "em regime não piora"
                         violacoes.append({"arquivo": alvo, "linha": ocorrencias[-1][0],
-                                          "titulo": f"regra {id_regra} adiada por decisão humana piorou: {antes_n} → "
+                                          "titulo": f"regra {id_regra} {motivo} piorou: {antes_n} → "
                                                     f"{len(ocorrencias)} ocorrência(s) ({regra['titulo']}) — conserto: "
                                                     f"{regra['conserto']}"})
                     continue
@@ -1382,6 +1390,9 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
                      "o dossiê (Checagem da constituição) é quem as garante; confira antes de fechar")
     if regras_nao_piora:
         notas.append(f"regra adiada, não piora, por decisão humana: {', '.join(sorted(set(regras_nao_piora)))}")
+    if regime_mantidas:
+        notas.append(f"regra em regime não piora, ocorrências antigas mantidas (consertar é bem-vindo se for barato): "
+                     f"{', '.join(sorted(set(regime_mantidas)))}")
     if catalogo is None:
         notas.append("DRY: sem catalogo.json, só entre os arquivos entregues")
     return violacoes, notas
@@ -1396,15 +1407,16 @@ ITENS_CONSULTA = (("índices usados (ou informados pelo humano)", r"[ií]ndice|i
                   ("LINQ × SQL bruto (medido)", r"LINQ.{0,80}(SQL|bruto|raw)|(SQL|bruto|raw).{0,80}LINQ|FromSql|SqlQuery|Dapper"))
 
 
-def _catalogo_de_consultas(pasta: Path) -> tuple[dict, dict, bool]:
-    """(dbsets, índices conhecidos = catálogo + informados, catálogo tem índices)."""
+def _catalogo_de_consultas(pasta: Path) -> tuple[dict, dict, bool, set[str] | None]:
+    """(dbsets, índices conhecidos = catálogo + informados, catálogo tem índices, navegações de coleção — None em
+    catálogo anterior à 2.14)."""
     consultas_codigo = _consultas()
     try:
         catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         catalogo = {}
     return (catalogo.get("dbsets") or {}, consultas_codigo.indices_conhecidos(catalogo, pasta),
-            "indices" in catalogo)
+            "indices" in catalogo, set(catalogo["colecoes"]) if "colecoes" in catalogo else None)
 
 
 def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str]] | None = None
@@ -1420,7 +1432,11 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
     except ImportError:
         return [], [], [], ["consultas: não avaliadas (consultas_codigo.py ausente em .harness/ — reinstale o harness)"]
     pasta = raiz / ".harness"
-    dbsets, conhecidos, com_indices = _catalogo_de_consultas(pasta)
+    dbsets, conhecidos, com_indices, colecoes = _catalogo_de_consultas(pasta)
+    try:
+        fatos = _regras().fatos_do_repositorio(raiz)
+    except ImportError:
+        fatos = {}
     registro = consultas_codigo.verificadas(pasta)
     aceitas = {c.replace("\\", "/") for c in (excecoes or {}).get("consulta-aceita", set())}
     violacoes, pendentes, registros = [], [], []
@@ -1464,6 +1480,9 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
                                       "titulo": f"filtro não-sargável em {onde}: {trecho} — o banco não usa o índice; "
                                                 "compare com a coluna pura (normalize o valor, não a coluna; StartsWith "
                                                 "no lugar de Contains; intervalo de datas no lugar de .Year)"})
+                formas_caras = getattr(consultas_codigo, "formas_caras", None)
+                for mensagem in (formas_caras(consulta, colecoes, fatos) if formas_caras else []):
+                    violacoes.append({"arquivo": alvo, "linha": consulta["linha"], "titulo": mensagem})
             achado = consultas_codigo.avaliar_indices(consulta, conhecidos)
             if achado:
                 pendentes.append({"arquivo": rel, "onde": onde, "metodo": consulta["metodo"], "linha": consulta["linha"],
@@ -1479,6 +1498,9 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
                      f"índices, {len(pendentes)} pendente(s) de tunagem")
     if (criadas or pendentes) and not com_indices:
         notas.append("consultas: catalogo.json sem o catálogo de índices — rode `python .harness/extrair.py` (núcleo 2.12+)")
+    if criadas and com_indices and colecoes is None:
+        notas.append("consultas: explosão cartesiana não avaliada (catalogo.json sem as navegações de coleção — rode "
+                     "`python .harness/extrair.py`, núcleo 2.14+)")
     return violacoes, pendentes, registros, notas
 
 

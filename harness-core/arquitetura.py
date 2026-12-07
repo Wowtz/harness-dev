@@ -9,6 +9,9 @@ arquitetura.py — "como se faz AQUI": receitas geradas do código real, por pap
   python .harness/arquitetura.py --regra sem-service-locator --detector service-locator \
       --titulo "Nada de service locator" --conserto "receba a interface no construtor" --quem Walter
                                                 # decisão HUMANA: regra de arquitetura medida pelo validar_entrega.py
+                                                # (--nao-piora: arquivo existente tocado só não pode aumentar as ocorrências)
+  python .harness/arquitetura.py --regras-recomendadas --quem Walter
+                                                # registra regras-recomendadas.json (regime não piora; nunca sobrescreve)
   python .harness/arquitetura.py --desativar-regra <id> --quem <nome>
   python .harness/arquitetura.py --regras       # lista as regras registradas e os detectores que existem
   python .harness/arquitetura.py --contrato Handler --quem Walter [--bases "IRequestHandler<,>|I{Nome}"] [--sealed sim] [--record sim]
@@ -1509,7 +1512,9 @@ def render(
     if ativas:
         for r in sorted(ativas, key=lambda x: x["id"]):
             cobranca = f"detector `{r['detector']}`" if r.get("detector") else "**cobrada no plano** (sem medição: o /reuso a confere na Checagem da constituição)"
-            L.append(f"- `{r['id']}` — **{r['titulo']}** · {cobranca} · escopo `{r.get('escopo', '**/*.cs')}` "
+            regime = (" · regime **não piora** (arquivo novo cumpre inteiro; existente tocado não aumenta as ocorrências)"
+                      if r.get("regime") == "nao-piora" else "")
+            L.append(f"- `{r['id']}` — **{r['titulo']}** · {cobranca} · escopo `{r.get('escopo', '**/*.cs')}`{regime} "
                      f"· {r.get('quem', '?')} em {r.get('data', '?')}")
             L.append(f"  conserto: {r['conserto']}")
         L.append("- exceção por arquivo: `regra-adiada:<id>` em `Exceções estruturais` do trabalho, com decisão humana "
@@ -1566,6 +1571,10 @@ def main():
     ap.add_argument("--titulo")
     ap.add_argument("--conserto")
     ap.add_argument("--escopo", default=None, help="globs separados por vírgula (padrão **/*.cs)")
+    ap.add_argument("--nao-piora", action="store_true",
+                    help="com --regra: arquivo novo cumpre inteiro; existente tocado só não pode aumentar as ocorrências")
+    ap.add_argument("--regras-recomendadas", action="store_true",
+                    help="registra as regras de regras-recomendadas.json em nome de --quem (nunca sobrescreve)")
     ap.add_argument("--desativar-regra", metavar="ID")
     ap.add_argument("--regras", action="store_true", help="lista regras registradas e detectores disponíveis")
     ap.add_argument("--contrato", metavar="SUFIXO", help="ratifica o contrato do papel (decisão humana; exige --quem)")
@@ -1578,6 +1587,7 @@ def main():
     if a.regras:
         for r in regras_codigo.regras(AQUI, so_ativas=False):
             print(f"{r['id']}: {r['titulo']} · detector {r['detector']} · escopo {r.get('escopo')} · "
+                  f"regime {r.get('regime', 'reforma')} · "
                   f"{'ativa' if r.get('ativa', True) else 'desativada'} · {r.get('quem')} {r.get('data')}")
         for r in regras_codigo.regras_do_plano(AQUI, so_ativas=False):
             print(f"{r['id']}: {r['titulo']} · cobrada no plano (sem detector) · escopo {r.get('escopo')} · "
@@ -1608,6 +1618,23 @@ def main():
               f" ({r['quem']} {r['data']})")
         if not (AQUI / "catalogo.json").exists():
             return
+    if a.regras_recomendadas:
+        quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None
+        try:
+            registradas, mantidas = regras_codigo.aplicar_recomendadas(AQUI, quem)
+        except (regras_codigo.RegraInvalida, OSError, json.JSONDecodeError) as exc:
+            print(f"recusado: {exc}")
+            sys.exit(2)
+        for r in registradas:
+            print(f"regra {r['id']} registrada ({r['detector']}, regime {r.get('regime', 'reforma')}, {r['quem']} {r['data']})")
+        for linha in mantidas:
+            print(f"regra {linha}")
+        if registradas:
+            print("desligar uma: python .harness/arquitetura.py --desativar-regra <id> --quem <nome>")
+        if not registradas or not (AQUI / "catalogo.json").exists():
+            if registradas:
+                print("arquitetura.md sai com as regras na próxima geração (sem catalogo.json agora); o validador já as mede")
+            return
     if a.regra or a.desativar_regra:
         # --quem tem padrão "humano" nas outras decisões; regra exige o nome explícito de quem decidiu
         quem = a.quem if any(arg == "--quem" or arg.startswith("--quem=") for arg in sys.argv[1:]) else None
@@ -1618,9 +1645,13 @@ def main():
                         "informe --detector <d> (medida pelo validador) ou --cobrada-no-plano (sem medição, só no plano)")
                 if a.detector and a.cobrada_no_plano:
                     raise regras_codigo.RegraInvalida("--detector e --cobrada-no-plano não andam juntos")
-                r = regras_codigo.registrar(AQUI, a.regra, a.detector, a.titulo, a.conserto, quem, a.escopo)
+                if a.nao_piora and a.cobrada_no_plano:
+                    raise regras_codigo.RegraInvalida("--nao-piora vale para regra medida (--detector), não para a do plano")
+                r = regras_codigo.registrar(AQUI, a.regra, a.detector, a.titulo, a.conserto, quem, a.escopo,
+                                            parametros={"regime": "nao-piora"} if a.nao_piora else None)
                 print(f"regra {r['id']} gravada em decisoes-arquitetura.json "
-                      f"({r['detector'] or 'cobrada no plano'}, {r['quem']} {r['data']})")
+                      f"({r['detector'] or 'cobrada no plano'}, regime {r.get('regime', 'reforma')}, "
+                      f"{r['quem']} {r['data']})")
             else:
                 regras_codigo.desativar(AQUI, a.desativar_regra, quem)
                 print(f"regra {a.desativar_regra} desativada")

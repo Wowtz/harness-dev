@@ -1,0 +1,75 @@
+{
+ "versao": 1,
+ "descricao": "Regras de arquitetura que o instalador registra quando recebe o nome de quem decide (--quem / -Quem). Todas com conserto local e regime nao-piora: arquivo novo cumpre inteiro; arquivo existente tocado não pode aumentar as ocorrências. Regra já registrada (ativa ou desativada) nunca é sobrescrita.",
+ "regime": "nao-piora",
+ "regras": [
+  {
+   "id": "sem-token-descartado",
+   "detector": "token-descartado",
+   "titulo": "Token de cancelamento chega até o I/O",
+   "conserto": "repasse o CancellationToken recebido (ou HttpContext.RequestAborted, context.CancellationToken) a todo I/O que o aceita; nunca CancellationToken.None/default no lugar dele, nunca token em campo"
+  },
+  {
+   "id": "sem-sql-concatenado",
+   "detector": "sql-concatenado",
+   "titulo": "SQL nunca montado com valor",
+   "conserto": "FromSql/SqlQuery/ExecuteSql com $\"\" no EF Core (vira parâmetro), @parametro no Dapper e no SqlCommand; nome de tabela ou coluna só de lista fechada"
+  },
+  {
+   "id": "transacao-na-estrategia",
+   "detector": "transacao-com-retry",
+   "titulo": "Transação manual dentro da estratégia de execução",
+   "conserto": "envolva BeginTransaction e o commit em db.Database.CreateExecutionStrategy().ExecuteAsync(async () => { ... }) — com EnableRetryOnFailure a transação fora da estratégia lança InvalidOperationException"
+  },
+  {
+   "id": "sem-sync-over-async",
+   "detector": "sync-over-async",
+   "titulo": "Nada de .Result, .Wait() ou GetAwaiter().GetResult()",
+   "conserto": "await de ponta a ponta; método que chama assíncrono vira assíncrono (com o token)"
+  },
+  {
+   "id": "sem-catch-silencioso",
+   "detector": "catch-silencioso",
+   "titulo": "Exceção nunca engolida em silêncio",
+   "conserto": "registre com contexto e relance (throw;), ou trate de verdade o caso esperado; capture a exceção específica, não Exception"
+  },
+  {
+   "id": "sem-fire-and-forget",
+   "detector": "fire-and-forget",
+   "titulo": "Nada de Task.Run solto",
+   "conserto": "aguarde a tarefa; trabalho de fundo vai para BackgroundService/fila (Channel ou broker) com escopo, token e tratamento de erro"
+  },
+  {
+   "id": "sem-httpclient-direto",
+   "detector": "httpclient-direto",
+   "titulo": "HttpClient vem do IHttpClientFactory",
+   "conserto": "cliente tipado registrado com AddHttpClient<TCliente>() no composition root e recebido no construtor; resiliência (timeout, retry) no registro"
+  },
+  {
+   "id": "sem-escrita-dupla",
+   "detector": "escrita-dupla",
+   "titulo": "Commit e mensagem na mesma transação (outbox)",
+   "conserto": "publique pela outbox (MassTransit AddEntityFrameworkOutbox + UseBusOutbox, ou tabela de outbox no mesmo SaveChanges); consumidor idempotente"
+  }
+ ],
+ "analisadores": {
+  "descricao": "Analisadores do próprio .NET que cobrem o mesmo terreno no build. Mudam o repositório do time: o instalador só mostra o trecho; aplicar é decisão do time.",
+  "editorconfig": [
+   "[*.cs]",
+   "dotnet_diagnostic.CA2016.severity = warning",
+   "dotnet_diagnostic.CA1068.severity = warning",
+   "dotnet_diagnostic.CA1849.severity = warning",
+   "dotnet_diagnostic.CA2100.severity = warning",
+   "dotnet_diagnostic.CA2254.severity = warning",
+   "dotnet_diagnostic.xUnit1051.severity = warning"
+  ],
+  "significado": {
+   "CA2016": "repasse o CancellationToken a quem o aceita",
+   "CA1068": "CancellationToken é o último parâmetro",
+   "CA1849": "método assíncrono não chama a versão síncrona",
+   "CA2100": "SQL de CommandText montado com valor (injeção)",
+   "CA2254": "template de log constante (log estruturado)",
+   "xUnit1051": "teste repassa TestContext.Current.CancellationToken (xUnit v3)"
+  }
+ }
+}

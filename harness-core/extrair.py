@@ -1285,18 +1285,21 @@ def _consultas_codigo():
     return consultas_codigo
 
 
-def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[dict, dict]:
-    """(índices por entidade, DbSets) lidos do snapshot do EF, da configuração, de atributos, de migrações e dos .sql."""
+def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[dict, dict, list]:
+    """(índices por entidade, DbSets, navegações de coleção) lidos do snapshot do EF, da configuração, de atributos,
+    de migrações, dos .sql e das propriedades `ICollection<Item> Itens` das classes."""
     modulo = _consultas_codigo()
     if modulo is None:
-        return {}, {}
-    entradas, dbsets = [], {}
+        return {}, {}, []
+    entradas, dbsets, colecoes = [], {}, set()
     for _p, lang, src, rel, _arvore in mapeaveis:
         if lang != "cs":
             continue
         texto = src.decode("utf-8", errors="replace")
         if "DbSet" in texto:
             dbsets.update(modulo.dbsets_do_fonte(texto))
+        if "<" in texto and hasattr(modulo, "colecoes_do_fonte"):
+            colecoes |= modulo.colecoes_do_fonte(texto)
         if re.search(r"HasKey|HasIndex|HasAlternateKey|ToTable|HasOne|\[\s*Index\s*\(|\[\s*Key\s*\]|migrationBuilder|BuildModel",
                      texto):
             entradas += modulo.indices_do_fonte(rel, texto)
@@ -1307,7 +1310,7 @@ def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[
             except OSError:
                 continue
             entradas += modulo.indices_do_fonte(item["caminho"], texto)
-    return modulo.consolidar_indices(entradas, dbsets), dbsets
+    return modulo.consolidar_indices(entradas, dbsets), dbsets, sorted(colecoes)
 
 
 def armadilhas_no_fluxo(cat: dict, origem: str, passos: list) -> list[dict]:
@@ -5812,7 +5815,7 @@ def _main_impl():
                if item["estado"] in {"mapeado", "suspeito"}
            ]),
            "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts, "armadilhas": armadilhas}
-    cat["indices"], cat["dbsets"] = catalogo_de_indices(raiz, mapeaveis, inventario)
+    cat["indices"], cat["dbsets"], cat["colecoes"] = catalogo_de_indices(raiz, mapeaveis, inventario)
     _registrar_progresso("casando chamadas HTTP com endpoints", forcar=True)
     cat["http_casadas"] = juntar_http(nos, arestas)
 

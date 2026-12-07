@@ -55,7 +55,7 @@ def medir(repo: Path, nucleo: Path) -> dict:
 
 
 def medir_consultas(repo: Path, amostras: int = 3) -> dict:
-    """Detectores da 2.12 sobre todo .cs de produção, como se fosse novo (o pior caso de ruído)."""
+    """Detectores da 2.12+ sobre todo .cs de produção, como se fosse novo (o pior caso de ruído)."""
     sys.path.insert(0, str(repo / ".harness"))
     import consultas_codigo as cc
     import regras_codigo as rc
@@ -79,14 +79,17 @@ def medir_consultas(repo: Path, amostras: int = 3) -> dict:
             contagem["consultas"] += 1
             for linha, trecho in c["nao_sargavel"]:
                 anotar("nao-sargavel", rel, linha, trecho)
+            for mensagem in cc.formas_caras(c, set(cat["colecoes"]) if "colecoes" in cat else None, cfg.get("_fatos")):
+                anotar(mensagem.split(" em ")[0], rel, c["linha"], mensagem)
             achado = cc.avaliar_indices(c, conhecidos)
             if achado:
                 anotar(achado["tipo"], rel, c["linha"], achado["mensagem"])
         for linha, mensagem in cc.n_mais_um(texto, None, dbsets):
             anotar("n+1", rel, linha, mensagem)
-        for detector in ("token-de-cancelamento", "escrita-dupla", "transacao-com-retry"):
+        for detector in ("token-de-cancelamento", "token-descartado", "sql-concatenado", "escrita-dupla",
+                         "transacao-com-retry"):
             for linha, trecho in rc.detectar(texto, rel, detector, cfg):
-                chave = detector if detector != "token-de-cancelamento" else (
+                chave = detector if detector not in ("token-de-cancelamento",) else (
                     "token:sem" if "sem CancellationToken" in trecho else "token:nao-repassado" if "não repassado" in trecho
                     else "token:descartado" if "descartado" in trecho else "token:campo")
                 anotar(chave, rel, linha, trecho)
@@ -99,7 +102,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pasta", required=True, help="onde ficam (ou serão clonados) os repositórios do corpus")
     ap.add_argument("--antigo", help="pasta de outro harness-core para comparar")
-    ap.add_argument("--consultas", action="store_true", help="mede também índices, consultas, N+1 e cancelamento (2.12)")
+    ap.add_argument("--consultas", action="store_true",
+                    help="mede também índices, consultas, N+1, formas caras, SQL concatenado e cancelamento (2.12+)")
     args = ap.parse_args()
     pasta = Path(args.pasta)
     pasta.mkdir(parents=True, exist_ok=True)

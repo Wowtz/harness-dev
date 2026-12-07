@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · configuracao-ef · consultas · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -452,6 +452,41 @@ Com `EnableRetryOnFailure` no `UseSqlServer`, a transação manual vai dentro de
 
 Não faça: `CancellationToken.None` ou `default` no meio do caminho (corta o cancelamento de quem chamou); método assíncrono com I/O sem token; token guardado em campo; publicar no broker depois do `SaveChanges` sem outbox (escrita dupla: cai entre os dois e banco e mensagem divergem); usar o token da requisição em trabalho que sobrevive a ela (fire-and-forget, fila em memória); confundir cancelamento de negócio ("cancelar pedido" é comando e evento) com `CancellationToken`.
 
+## concorrencia-otimista
+
+Duas requisições alteram o mesmo agregado ao mesmo tempo: sem token de concorrência, o segundo `SaveChanges` grava por cima do primeiro e a mudança some sem erro nenhum (atualização perdida). Com o token, o EF põe `WHERE Versao = @lida` no `UPDATE` e, se nenhuma linha mudou, lança `DbUpdateConcurrencyException`. O token fica na configuração (`builder.Property<byte[]>("Versao").IsRowVersion()`, seção configuracao-ef): no SQL Server vira `rowversion`, que o banco muda a cada `UPDATE`; no PostgreSQL (Npgsql 7+), `builder.Property<uint>("Versao").IsRowVersion()` usa a coluna de sistema `xmin` (sem coluna nova). A unidade de trabalho traduz a exceção do EF para uma da aplicação (que não conhece EF), e o tratador de exceções responde 409.
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public sealed class ConflitoDeConcorrenciaException(string mensagem, Exception causa) : Exception(mensagem, causa);
+```
+
+```csharp
+namespace Loja.Infrastructure;
+
+public sealed class UnidadeDeTrabalhoComConcorrencia(LojaDbContext contexto) : IUnitOfWork
+{
+    public async Task SalvarAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await contexto.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            throw new ConflitoDeConcorrenciaException("O registro mudou desde a leitura; recarregue e tente de novo.", ex);
+        }
+    }
+}
+```
+
+Quando a unidade de trabalho é o próprio `LojaDbContext`, o mesmo `try/catch` vai no `SalvarAsync` dele; o `TratadorDeExcecoes` (seção tratador-de-excecao) mapeia `ConflitoDeConcorrenciaException` para 409, e o handler fica sem `try/catch`.
+
+Edição longa (formulário aberto por minutos): a consulta devolve a versão (`EF.Property<byte[]>(p, "Versao")` na projeção, `ETag` na resposta), o cliente a manda de volta (`If-Match`) e o repositório a põe como valor original antes do commit: `contexto.Entry(pedido).Property("Versao").OriginalValue = versaoLida;`. Repetir sozinho só quando refazer é seguro: recarregue o agregado e reaplique o comando inteiro; senão o 409 volta ao cliente, que decide.
+
+Não faça: `catch (DbUpdateConcurrencyException)` que ignora, ou que recarrega e salva por cima ("o último vence" é decisão humana, não padrão); versão como propriedade pública com `set` na entidade; trava pessimista (`UPDLOCK`, `SELECT ... FOR UPDATE`) como primeira opção; conflito respondido como 500.
+
 ## configuracao-ef
 
 Uma por entidade, fora da entidade (o domínio não conhece EF).
@@ -468,9 +503,13 @@ public sealed class PedidoConfiguration : IEntityTypeConfiguration<Pedido>
         builder.Property(p => p.Status).HasConversion<string>().HasMaxLength(20);
         builder.HasMany(p => p.Itens).WithOne().HasForeignKey("PedidoId");
         builder.Navigation(p => p.Itens).UsePropertyAccessMode(PropertyAccessMode.Field);
+        builder.Property<byte[]>("Versao").IsRowVersion();
+        builder.HasIndex(p => new { p.ClienteId, p.CriadoEm, p.Id });
     }
 }
 ```
+
+`Versao` é o token de concorrência (seção concorrencia-otimista), em propriedade de sombra: a entidade não sabe dele. O índice nasce da consulta que ele serve (filtro de igualdade primeiro, depois a ordenação; seção paginacao-por-chave), nunca "por via das dúvidas": cada índice custa em toda escrita.
 
 `HasQueryFilter` aqui filtra TODA consulta da entidade (soft delete, tenant): é armadilha — o harness a lista em `transversais.md`.
 
@@ -513,7 +552,74 @@ public sealed class PedidoConsultas(LojaDbContext contexto) : IPedidoConsultas
 }
 ```
 
-Não faça: `ToListAsync()` antes do `Where`; `Include` em leitura (projete); consulta dentro de laço (N+1); método C# próprio dentro do `Where` (não traduz para SQL); `Count() > 0` (use `AnyAsync`). Tabela grande: pagine por chave, não por `Skip` profundo. Otimize só com o SQL gerado (`ToQueryString()`) e o plano medidos.
+Não faça: `ToListAsync()` antes do `Where`; `Include` em leitura (projete); consulta dentro de laço (N+1); método C# próprio dentro do `Where` (não traduz para SQL); `Count() > 0` (use `AnyAsync`). Tabela grande: pagine por chave (seção paginacao-por-chave), não por `Skip` profundo. Otimize só com o SQL gerado (`ToQueryString()`) e o plano medidos.
+
+## paginacao-por-chave
+
+Tabela que cresce sem limite (pedidos, movimentos, logs) ou rolagem infinita: `Skip(n)` faz o banco ler e descartar as `n` linhas anteriores (a última página é a mais cara), e uma linha inserida entre duas chamadas desloca a página (item repetido ou pulado). Por chave, o cliente devolve a última chave que viu e o banco continua dali pelo índice, com o mesmo custo em qualquer página. A ordem é total: a coluna de ordenação mais o `Id` para desempatar, as duas no índice (`HasIndex(p => new { p.ClienteId, p.CriadoEm, p.Id })`, seção configuracao-ef). Tela pequena que precisa pular para a página N: `Skip`/`Take` (seção consultas) basta.
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public sealed record CursorDePedido(DateTimeOffset CriadoEm, Guid Id);
+```
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public sealed record PedidoNoHistorico(Guid Id, DateTimeOffset CriadoEm, StatusPedido Status);
+```
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public sealed record PaginaDePedidos(IReadOnlyList<PedidoNoHistorico> Itens, CursorDePedido? Proximo);
+```
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public interface IHistoricoDePedidosConsultas
+{
+    Task<PaginaDePedidos> ListarAsync(Guid clienteId, CursorDePedido? depoisDe, int tamanho, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Pedidos;
+
+public sealed class HistoricoDePedidosConsultas(LojaDbContext contexto) : IHistoricoDePedidosConsultas
+{
+    public async Task<PaginaDePedidos> ListarAsync(
+        Guid clienteId, CursorDePedido? depoisDe, int tamanho, CancellationToken cancellationToken)
+    {
+        var consulta = contexto.Pedidos.AsNoTracking().Where(p => p.ClienteId == clienteId);
+        if (depoisDe is not null)
+        {
+            consulta = consulta.Where(p => p.CriadoEm < depoisDe.CriadoEm
+                || (p.CriadoEm == depoisDe.CriadoEm && p.Id < depoisDe.Id));
+        }
+
+        var itens = await consulta
+            .OrderByDescending(p => p.CriadoEm)
+            .ThenByDescending(p => p.Id)
+            .Take(tamanho + 1)
+            .Select(p => new PedidoNoHistorico(p.Id, p.CriadoEm, p.Status))
+            .ToListAsync(cancellationToken);
+        if (itens.Count <= tamanho)
+        {
+            return new PaginaDePedidos(itens, null);
+        }
+
+        var pagina = itens.GetRange(0, tamanho);
+        return new PaginaDePedidos(pagina, new CursorDePedido(pagina[^1].CriadoEm, pagina[^1].Id));
+    }
+}
+```
+
+Pedir `tamanho + 1` diz se há próxima página sem `COUNT`. Na API, o cursor vai e volta opaco (Base64 do par, por exemplo) e o `tamanho` tem teto no validator.
+
+Não faça: `Skip` profundo em tabela grande; ordenar só por coluna que repete (data sem o `Id`: itens empatados pulam ou repetem entre páginas); `CountAsync` do total a cada página (varre tudo de novo); índice com as colunas em outra ordem que a do filtro e da ordenação; cursor que o cliente monta à mão.
 
 ## consulta-sql-bruta
 
@@ -816,6 +922,7 @@ public sealed class TratadorDeExcecoes(ILogger<TratadorDeExcecoes> logger) : IEx
         {
             ValidationException => (StatusCodes.Status400BadRequest, "Requisição inválida"),
             RegraDeNegocioException => (StatusCodes.Status422UnprocessableEntity, "Regra de negócio violada"),
+            ConflitoDeConcorrenciaException => (StatusCodes.Status409Conflict, "Conflito de concorrência"),
             _ => (StatusCodes.Status500InternalServerError, "Erro inesperado"),
         };
         if (status == StatusCodes.Status500InternalServerError)

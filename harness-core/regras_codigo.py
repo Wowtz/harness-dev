@@ -63,8 +63,14 @@ DETECTORES = {
     "contrato-papel": "tipo do papel (pelo sufixo) sem a base, o sealed ou o record do contrato ratificado",
     "erro-sem-campo": "erro de entrada sem identificar o campo: AddError(\"texto\") de um argumento só, Validate() que "
                       "devolve string, ou BadRequest/UnprocessableEntity/Conflict fora do envelope de erro do projeto",
-    "token-de-cancelamento": "método assíncrono com I/O sem CancellationToken, token descartado (CancellationToken.None/"
-                             "default), token não repassado ao I/O que o aceita, ou token guardado em campo",
+    "token-de-cancelamento": "o estrito: tudo do token-descartado e mais o método assíncrono com I/O sem "
+                             "CancellationToken (conserto muda a assinatura e sobe a cadeia; para código novo ou repo "
+                             "que já adotou o token)",
+    "token-descartado": "token que existe e não chega ao I/O: CancellationToken.None/default no lugar do recebido, "
+                        "token não repassado ao I/O que o aceita, ou token guardado em campo (conserto local, sem "
+                        "mudar assinatura)",
+    "sql-concatenado": "SQL montado com interpolação, concatenação ou string.Format em FromSqlRaw/ExecuteSqlRaw/"
+                       "SqlQueryRaw, Dapper, SqlCommand/CommandText ou SqlQuery/ExecuteSqlCommand do EF6: injeção de SQL",
     "escrita-dupla": "commit (SaveChanges) e publicação no broker no mesmo método sem outbox no repositório: cair entre "
                      "os dois deixa o banco e a mensagem divergentes",
     "transacao-com-retry": "BeginTransaction manual com EnableRetryOnFailure, fora de CreateExecutionStrategy().Execute: "
@@ -117,7 +123,39 @@ ACEITAM_TOKEN = {
     "ReadAsStringAsync", "ReadFromJsonAsync", "ReadAsStreamAsync", "ReadAsByteArrayAsync", "ValidateAsync",
     "ValidateAndThrowAsync"}
 RE_MENSAGEIRO = re.compile(r"(?i)mediat|sender|publisher|bus|endpoint")
-RE_TOKEN_NO_ARGUMENTO = re.compile(r"CancellationToken|RequestAborted|stoppingToken|ConnectionAborted")
+DETECTORES_DE_TOKEN = ("token-de-cancelamento", "token-descartado")
+# SQL bruto: o *Raw recebe string pronta — interpolar ou concatenar valor nele é injeção.
+SQL_TEXTO_PRONTO = {"FromSqlRaw", "ExecuteSqlRaw", "ExecuteSqlRawAsync", "SqlQueryRaw"}
+# Recebem FormattableString no EF Core: o $"" direto vira parâmetro; concatenar rebaixa a string (RawSqlString no EF
+# Core 2/3). No EF6 (System.Data.Entity) SqlQuery/ExecuteSqlCommand só têm string: até o $"" é injeção.
+SQL_FORMATAVEL = {"FromSql", "FromSqlInterpolated", "ExecuteSql", "ExecuteSqlAsync", "ExecuteSqlInterpolated",
+                  "ExecuteSqlInterpolatedAsync", "SqlQuery", "ExecuteSqlCommand", "ExecuteSqlCommandAsync"}
+SQL_EF6 = {"SqlQuery", "ExecuteSqlCommand", "ExecuteSqlCommandAsync"}
+SQL_DAPPER_ADO = re.compile(r"^(?:Query|QueryAsync|QueryFirst\w*|QuerySingle\w*|QueryMultiple\w*|Execute|ExecuteAsync|"
+                            r"ExecuteScalar\w*|ExecuteReader\w*)$")
+COMANDOS_ADO = {"SqlCommand", "NpgsqlCommand", "MySqlCommand", "OracleCommand", "SqliteCommand", "SQLiteCommand",
+                "OleDbCommand", "OdbcCommand", "SqlDataAdapter", "NpgsqlDataAdapter", "MySqlDataAdapter",
+                "OracleDataAdapter"}
+RE_PARECE_SQL = re.compile(r"(?i)\b(?:select|insert\s+into|update|delete\s+from|merge|exec|execute|from|where|values|"
+                           r"join|order\s+by|group\s+by)\b")
+LITERAIS_TEXTO = {"string_literal", "verbatim_string_literal", "raw_string_literal", "character_literal",
+                  "integer_literal"}
+RE_TOKEN_NO_ARGUMENTO = re.compile(r"CancellationToken|RequestAborted|stoppingToken|ConnectionAborted|ShutdownToken")
+# No token-descartado (conserto local) o nome genérico só conta no receptor que certamente aceita o token: o
+# GetAsync de um repositório do projeto pode não ter o parâmetro, e pôr o parâmetro já é mudar contrato.
+RECEPTOR_QUE_ACEITA = (
+    ({"GetAsync", "PostAsync", "PutAsync", "DeleteAsync", "PatchAsync", "GetStringAsync", "GetStreamAsync",
+      "GetByteArrayAsync", "GetFromJsonAsync", "PostAsJsonAsync", "PutAsJsonAsync", "PatchAsJsonAsync",
+      "DeleteFromJsonAsync"}, re.compile(r"(?i)http|client|cliente")),
+    ({"ReadAsStringAsync", "ReadFromJsonAsync", "ReadAsStreamAsync", "ReadAsByteArrayAsync"}, re.compile(r"^Content$")),
+    ({"BeginTransactionAsync"}, re.compile(r"^Database$")),
+    ({"CommitAsync", "RollbackAsync"}, re.compile(r"(?i)transa")),
+    ({"ValidateAsync", "ValidateAndThrowAsync"}, re.compile(r"(?i)validat|validad")),
+    ({"Send", "Publish", "SendAsync", "PublishAsync"}, re.compile(r"(?i)mediat|sender|publishendpoint|sendendpoint|^_?bus$")),
+)
+# Receptor que é contrato do projeto (repositório, serviço, gerente): a assinatura dele decide, e mudá-la não é local.
+RE_RECEPTOR_DO_PROJETO = re.compile(r"(?i)repo|reposit|service|servic|manager|gerenciador|gateway|facade|fachada|"
+                                    r"provider|provedor|store$|eventbus")
 _FATOS: dict[str, dict] = {}
 
 
@@ -146,6 +184,9 @@ def fatos_do_repositorio(raiz: Path | None) -> dict:
         "outbox": tem(r"AddEntityFrameworkOutbox|UseBusOutbox|AddInMemoryOutbox|UseInMemoryOutbox|EnableOutbox\(|"
                       r"AddMongoDbOutbox|UseOutbox|IntegrationEventLog|AddCap\(|ICapPublisher|AddOutbox"),
         "retry_sql": tem(r"EnableRetryOnFailure"),
+        "split_global": tem(r"UseQuerySplittingBehavior\(\s*QuerySplittingBehavior\.SplitQuery"),
+        "notracking_global": tem(r"UseQueryTrackingBehavior\(\s*QueryTrackingBehavior\.NoTracking|"
+                                 r"QueryTrackingBehavior\s*=\s*QueryTrackingBehavior\.NoTracking"),
         "clientes_signalr": sorted({m.group(1) for m in re.finditer(r"<\s*(?:\w+\s*,\s*)?(\w+)\s*>", hubs)
                                     if m.group(1).startswith("I")}),
     }
@@ -164,6 +205,12 @@ TIPOS_TAREFA = re.compile(r"^(System\.Threading\.Tasks\.)?(Task|ValueTask)(<.*>)
 
 class RegraInvalida(Exception):
     pass
+
+
+# reforma: novo ou tocado, o arquivo inteiro cumpre (padrão). nao-piora: arquivo novo cumpre inteiro; existente
+# tocado não pode aumentar as ocorrências — é o regime das regras recomendadas, que chegam num legado que já viola.
+REGIMES = ("reforma", "nao-piora")
+ARQUIVO_RECOMENDADAS = "regras-recomendadas.json"
 
 
 # ---------------------------------------------------------------- registro
@@ -202,6 +249,10 @@ def registrar(pasta: Path, id_regra: str, detector: str | None, titulo: str, con
             raise RegraInvalida("contrato de papel precisa do sufixo do papel (ex.: Handler)")
         if not (parametros.get("bases") or parametros.get("sealed") or parametros.get("record")):
             raise RegraInvalida("contrato de papel precisa de ao menos uma exigência: bases, sealed ou record")
+    if parametros.get("regime", "reforma") not in REGIMES:
+        raise RegraInvalida(f"regime '{parametros.get('regime')}' não existe; os regimes são: {', '.join(REGIMES)}")
+    if parametros.get("regime") == "reforma":
+        parametros.pop("regime")
     if not RE_ID.match(id_regra or ""):
         raise RegraInvalida("id da regra: minúsculas, dígitos e hífen (ex.: sem-service-locator)")
     if detector is not None and detector not in DETECTORES:
@@ -215,6 +266,37 @@ def registrar(pasta: Path, id_regra: str, detector: str | None, titulo: str, con
     decisoes.setdefault("regras", {})[id_regra] = regra
     _gravar(pasta, decisoes)
     return regra
+
+
+def aplicar_recomendadas(pasta: Path, quem: str | None, recomendadas: dict | None = None) -> tuple[list[dict], list[str]]:
+    """Registra as regras de `regras-recomendadas.json` em nome de `quem`. Nunca sobrescreve: id já registrado (ativa
+    ou desativada) fica como está, e detector que outra regra já mede também — o token-descartado cede ao estrito.
+
+    Devolve (registradas, mantidas com o motivo)."""
+    quem = _quem_humano(quem)
+    if recomendadas is None:
+        caminho = pasta / ARQUIVO_RECOMENDADAS
+        if not caminho.exists():
+            raise RegraInvalida(f"{ARQUIVO_RECOMENDADAS} ausente em {pasta} — reinstale o harness")
+        recomendadas = json.loads(caminho.read_text(encoding="utf-8-sig"))
+    existentes = _decisoes(pasta).get("regras") or {}
+    medidos = {r.get("detector") for r in existentes.values() if r.get("detector")}
+    if "token-de-cancelamento" in medidos:
+        medidos.add("token-descartado")
+    registradas, mantidas = [], []
+    for item in recomendadas.get("regras", []):
+        if item["id"] in existentes:
+            estado = "ativa" if existentes[item["id"]].get("ativa", True) else "desativada"
+            mantidas.append(f"{item['id']}: já registrada ({estado}), mantida como está")
+            continue
+        if item["detector"] in medidos:
+            mantidas.append(f"{item['id']}: o detector {item['detector']} já é medido por outra regra do time")
+            continue
+        regime = item.get("regime") or recomendadas.get("regime") or "reforma"
+        registradas.append(registrar(pasta, item["id"], item["detector"], item["titulo"], item["conserto"], quem,
+                                     item.get("escopo"), parametros={"regime": regime, "origem": "recomendada"}))
+        medidos.add(item["detector"])
+    return registradas, mantidas
 
 
 def desativar(pasta: Path, id_regra: str, quem: str | None) -> dict:
@@ -461,6 +543,21 @@ def _fontes_de_token(metodo, src: bytes) -> list[str]:
             if _nome_simples(tipo) == "CancellationToken" or RE_CONTEXTO_COM_TOKEN.search(_nome_simples(tipo))]
 
 
+def _expressao_do_token(metodo, src: bytes) -> str:
+    """Como escrever o token a repassar: o parâmetro, ou a propriedade do contexto que o carrega."""
+    for tipo, nome in _parametros(metodo, src):
+        simples = _nome_simples(tipo)
+        if simples == "CancellationToken":
+            return nome
+        if RE_CONTEXTO_COM_TOKEN.search(simples):
+            if simples == "HttpContext":
+                return f"{nome}.RequestAborted"
+            if simples == "IJobCancellationToken":
+                return f"{nome}.ShutdownToken"
+            return f"{nome}.CancellationToken"
+    return "o token"
+
+
 def _sem_token(metodo, src: bytes) -> str | None:
     nome = _texto(metodo.child_by_field_name("name"), src)
     modificadores = {_texto(c, src) for c in metodo.children if c.type == "modifier"}
@@ -480,7 +577,7 @@ def _sem_token(metodo, src: bytes) -> str | None:
             "até o I/O (o token nasce na porta: action, consumer, job, worker)")
 
 
-def _token_nao_repassado(no, src: bytes) -> str | None:
+def _token_nao_repassado(no, src: bytes, estrito: bool = True) -> str | None:
     funcao = no.child_by_field_name("function")
     if funcao is None or funcao.type != "member_access_expression":
         return None
@@ -488,6 +585,9 @@ def _token_nao_repassado(no, src: bytes) -> str | None:
     receptor = _texto(funcao.child_by_field_name("expression"), src).split(".")[-1]
     if nome not in ACEITAM_TOKEN and not (nome in ("Send", "Publish", "SendAsync", "PublishAsync")
                                           and RE_MENSAGEIRO.search(receptor)):
+        return None
+    if not estrito and (RE_RECEPTOR_DO_PROJETO.search(receptor) or any(
+            nome in nomes and not padrao.search(receptor) for nomes, padrao in RECEPTOR_QUE_ACEITA)):
         return None
     metodo = _metodo_que_contem(no)
     if metodo is None or metodo.type != "method_declaration":
@@ -500,7 +600,134 @@ def _token_nao_repassado(no, src: bytes) -> str | None:
         return None  # o argumento já é acusado como token descartado
     if RE_TOKEN_NO_ARGUMENTO.search(argumentos) or any(re.search(rf"\b{re.escape(f)}\b", argumentos) for f in fontes):
         return None
-    return f"token não repassado para {nome}: {_texto(no, src)[:70]} — passe {fontes[0]}"
+    return f"token não repassado para {nome}: {_texto(no, src)[:70]} — passe {_expressao_do_token(metodo, src)}"
+
+
+def _eh_nameof(no, src: bytes) -> bool:
+    return no is not None and no.type == "invocation_expression" and \
+        _texto(no.child_by_field_name("function"), src) == "nameof"
+
+
+def _montagem(no, src: bytes, metodo, profundidade: int = 0) -> str | None:
+    """'interpolação' / 'concatenação' / 'string.Format' quando a expressão monta texto com valor de fora; None se o
+    texto é fixo (literal, nameof, Environment.NewLine) ou não dá para saber (parâmetro, campo, retorno de método)."""
+    if no is None:
+        return None
+    t = no.type
+    if t == "parenthesized_expression":
+        return _montagem(no.named_children[0] if no.named_children else None, src, metodo, profundidade)
+    if t == "interpolated_string_expression":
+        valores = [next((v for v in c.named_children if v.type not in ("interpolation_brace", "interpolation_alignment_clause",
+                                                                       "interpolation_format_clause")), None)
+                   for c in no.children if c.type == "interpolation"]
+        return "interpolação" if any(not _eh_nameof(v, src) for v in valores) else None
+    if t == "binary_expression" and _texto(no.child_by_field_name("operator"), src) == "+":
+        lados = [no.child_by_field_name("left"), no.child_by_field_name("right")]
+        for lado in lados:
+            if lado is None or lado.type in LITERAIS_TEXTO or _eh_nameof(lado, src) or \
+                    _texto(lado, src).replace(" ", "") in ("Environment.NewLine", "System.Environment.NewLine"):
+                continue
+            if lado.type in ("binary_expression", "parenthesized_expression", "interpolated_string_expression"):
+                interno = _montagem(lado, src, metodo, profundidade)
+                if interno:
+                    return interno
+                continue
+            return "concatenação"
+        return None
+    if t == "invocation_expression":
+        funcao = _texto(no.child_by_field_name("function"), src).replace(" ", "")
+        if funcao in ("string.Format", "String.Format", "System.String.Format", "string.Concat", "String.Concat"):
+            return "string." + funcao.split(".")[-1]
+        return None
+    if t == "identifier" and metodo is not None and profundidade < 2:
+        nome = _texto(no, src)
+        corpo = metodo.child_by_field_name("body")
+        for interno in (_nos(corpo) if corpo is not None else []):
+            if interno.type == "variable_declarator" and _texto(interno.child_by_field_name("name"), src) == nome:
+                declaracao = interno.parent
+                tipo = _texto(declaracao.child_by_field_name("type"), src) if declaracao is not None else ""
+                if _nome_simples(tipo) == "FormattableString":
+                    return None
+                filhos = list(interno.children)
+                igual = next((i for i, c in enumerate(filhos) if c.type == "="), None)
+                valor = filhos[igual + 1] if igual is not None and igual + 1 < len(filhos) else None
+                if valor is not None and valor.type == "equals_value_clause":
+                    valor = valor.named_children[0] if valor.named_children else None
+                achado = _montagem(valor, src, metodo, profundidade + 1)
+                if achado:
+                    return f"{achado} em {nome}"
+            elif interno.type == "assignment_expression" and _texto(interno.child_by_field_name("left"), src) == nome:
+                operador = _texto(interno.child_by_field_name("operator"), src)
+                direita = interno.child_by_field_name("right")
+                if operador == "+=" and direita is not None and direita.type not in LITERAIS_TEXTO and \
+                        not _eh_nameof(direita, src):
+                    return f"{_montagem(direita, src, metodo, profundidade + 1) or 'concatenação'} em {nome}"
+                achado = _montagem(direita, src, metodo, profundidade + 1) if operador == "=" else None
+                if achado:
+                    return f"{achado} em {nome}"
+    return None
+
+
+def _texto_sql(no, src: bytes, metodo) -> str:
+    """Texto do SQL para conferir se parece SQL: o da expressão ou o da variável local que o guarda."""
+    texto = _texto(no, src)
+    if no is not None and no.type == "identifier" and metodo is not None:
+        corpo = metodo.child_by_field_name("body")
+        texto += " ".join(_texto(i, src) for i in (_nos(corpo) if corpo is not None else [])
+                          if (i.type == "variable_declarator" and _texto(i.child_by_field_name("name"), src) == texto)
+                          or (i.type == "assignment_expression" and _texto(i.child_by_field_name("left"), src) == texto))
+    return texto
+
+
+def _primeiro_argumento(no, src: bytes):
+    lista = no.child_by_field_name("arguments")
+    argumentos = [c for c in (lista.children if lista is not None else []) if c.type == "argument"]
+    for argumento in argumentos:  # Dapper aceita sql: nomeado
+        rotulo = next((c for c in argumento.children if c.type == "identifier"), None) \
+            if any(c.type == ":" for c in argumento.children) else None
+        if rotulo is not None and _texto(rotulo, src) in ("sql", "commandText", "cmdText"):
+            return argumento.named_children[-1]
+    return argumentos[0].named_children[-1] if argumentos and argumentos[0].named_children else None
+
+
+def _sql_montado(no, src: bytes, ef6: bool) -> str | None:
+    metodo = _metodo_que_contem(no)
+    conserto = ("valor vira parâmetro: FromSql/SqlQuery/ExecuteSql com $\"\" no EF Core, @parametro no Dapper e no "
+                "SqlCommand; nome de tabela ou coluna só de lista fechada, nunca do usuário")
+    if no.type == "assignment_expression":
+        esquerda = no.child_by_field_name("left")
+        if esquerda is None or esquerda.type != "member_access_expression" or \
+                _texto(esquerda.child_by_field_name("name"), src) != "CommandText":
+            return None
+        direita = no.child_by_field_name("right")
+        operador = _texto(no.child_by_field_name("operator"), src)
+        forma = _montagem(direita, src, metodo) or (
+            "concatenação" if operador == "+=" and direita is not None and direita.type not in LITERAIS_TEXTO else None)
+        return f"CommandText montado com {forma}: {conserto}" if forma else None
+    if no.type == "object_creation_expression":
+        tipo = _nome_simples(_texto(no.child_by_field_name("type"), src))
+        if tipo not in COMANDOS_ADO:
+            return None
+        forma = _montagem(_primeiro_argumento(no, src), src, metodo)
+        return f"new {tipo} com SQL montado por {forma}: {conserto}" if forma else None
+    funcao = no.child_by_field_name("function")
+    if funcao is None or funcao.type != "member_access_expression":
+        return None
+    nome = re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src))
+    argumento = _primeiro_argumento(no, src)
+    if nome in SQL_TEXTO_PRONTO:
+        forma = _montagem(argumento, src, metodo)
+    elif nome in SQL_FORMATAVEL:
+        forma = _montagem(argumento, src, metodo)
+        if forma == "interpolação" and not (ef6 and nome in SQL_EF6):
+            forma = None  # $"" direto vira FormattableString: o EF Core parametriza
+    elif SQL_DAPPER_ADO.match(nome):
+        forma = _montagem(argumento, src, metodo)
+        if forma and not RE_PARECE_SQL.search(_texto_sql(argumento, src, metodo)):
+            forma = None  # Execute/Query de outra coisa (estratégia, mediator): só conta texto com cara de SQL
+    else:
+        return None
+    return f"{nome} com SQL montado por {forma}: {conserto}" if forma else None
 
 
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
@@ -518,8 +745,9 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
 
     teste = bool(RE_TESTE_ARQUIVO.search(caminho.replace("\\", "/")))
     fatos = cfg.get("_fatos") or {}
-    if detector == "token-de-cancelamento" and (teste or composicao):
+    if detector in DETECTORES_DE_TOKEN and (teste or composicao):
         return []
+    ef6 = detector == "sql-concatenado" and re.search(r"^\s*using\s+System\.Data\.Entity\s*;", texto, re.M) is not None
 
     for no in _nos(raiz):
         t = no.type
@@ -605,8 +833,10 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
                 if RE_RETORNO_TEXTO.match(retorno) or saida_texto:
                     achar(no.child_by_field_name("name") or no, f"{_texto(no.child_by_field_name('name'), src)} devolve só texto "
                                                                 "de erro, sem o campo")
-        elif detector == "token-de-cancelamento":
+        elif detector in DETECTORES_DE_TOKEN:
             if t == "method_declaration":
+                if detector == "token-descartado":
+                    continue  # método sem token é contrato: só o estrito cobra
                 dono = no.parent.parent if no.parent is not None else None
                 if dono is not None and dono.type == "interface_declaration" and \
                         _texto(dono.child_by_field_name("name"), src) in (fatos.get("clientes_signalr") or []):
@@ -632,7 +862,7 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
                     achar(no, f"token guardado em campo ({_texto(no, src).strip()[:60]}): token é do chamador e da "
                               "chamada — receba por parâmetro, nunca guarde")
             elif t == "invocation_expression":
-                faltou = _token_nao_repassado(no, src)
+                faltou = _token_nao_repassado(no, src, estrito=detector == "token-de-cancelamento")
                 if faltou:
                     achar(no, faltou)
         elif detector == "escrita-dupla" and t == "method_declaration" and not fatos.get("outbox"):
@@ -672,6 +902,11 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
                 if not dentro_da_estrategia:
                     achar(no, f"{_texto(no, src)[:60]} com EnableRetryOnFailure fora de "
                               "CreateExecutionStrategy().ExecuteAsync(...)")
+        elif detector == "sql-concatenado" and t in ("invocation_expression", "object_creation_expression",
+                                                     "assignment_expression"):
+            problema = _sql_montado(no, src, ef6)
+            if problema:
+                achar(no, problema)
         elif detector == "region" and t == "preproc_region":
             achar(no, _texto(no, src).strip())
         elif detector == "contrato-papel" and t in ("class_declaration", "record_declaration", "struct_declaration"):

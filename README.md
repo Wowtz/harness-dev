@@ -39,7 +39,7 @@ python empacotar.py            # dist/harness-<versão>-<commit>-<data>.zip
 O zip traz só o que os instaladores usam, um `LEIA-ME.md` com os passos e um `MANIFESTO.sha256`. Na máquina de destino, descompacte (ex.: `C:\meusAgents`) e rode:
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\meusAgents\instalar-harness.ps1 -Raiz C:\Repo
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\meusAgents\instalar-harness.ps1 -Raiz C:\Repo -Quem "Seu Nome"
 ```
 
-`instalar-harness.ps1` acha os instaladores ao lado dele, então funciona igual no clone e no zip.
+`instalar-harness.ps1` acha os instaladores ao lado dele, então funciona igual no clone e no zip. `-Quem` registra em seu nome as regras de arquitetura recomendadas (`harness-core/regras-recomendadas.json`, regime **não piora**: arquivo novo cumpre inteiro, existente tocado não aumenta as ocorrências); sem ele a instalação é a mesma e só não registra. Detalhe e como desligar uma regra: o `LEIA-ME.md` do pacote.

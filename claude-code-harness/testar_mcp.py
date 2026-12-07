@@ -193,7 +193,10 @@ def main() -> int:
                               ("CancelarPedidoCommandHandler", "handler-comando"), ("ObjetoDeValor", "objeto-de-valor"),
                               ("IUnitOfWork", "unidade-de-trabalho"), ("AprovarPedidoCommand", "command"),
                               ("outbox", "outbox-e-inbox"), ("CancellationToken", "cancelamento"), ("n+1", "teste-contagem-consultas"),
-                              ("FromSql", "consulta-sql-bruta"), ("ProblemDetails", "resultado")):
+                              ("FromSql", "consulta-sql-bruta"), ("ProblemDetails", "resultado"),
+                              ("RowVersion", "concorrencia-otimista"), ("concorrência", "concorrencia-otimista"),
+                              ("DbUpdateConcurrencyException", "concorrencia-otimista"), ("paginação", "paginacao-por-chave"),
+                              ("keyset", "paginacao-por-chave")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))

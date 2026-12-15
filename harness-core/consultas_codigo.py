@@ -508,7 +508,7 @@ def consultas(texto: str, dbsets: dict | None = None) -> list[dict]:
             "includes": _navegacoes_incluidas(passos, src), "divisao": bool(set(no_banco) & DIVISAO),
             "rastreada": rastreada, "lado_leitura": _lado_de_leitura(no, src, classe),
             "contagem_existencia": nome in CONTAGEM and _contagem_para_existir(no, src),
-            "em_memoria": em_memoria})
+            "em_memoria": em_memoria, "ignora_filtros": "IgnoreQueryFilters" in no_banco})
     return achadas
 
 
@@ -758,7 +758,7 @@ def _do_snapshot(rel: str, texto: str) -> list[dict]:
                 nome = re.search(r"HasDatabaseName\(\s*\"([^\"]+)\"", trecho)
                 entradas.append({"entidade": entidade, "tipo": "indice", "colunas": colunas,
                                  "unico": ".IsUnique()" in trecho.replace(" ", ""),
-                                 "nome": nome.group(1) if nome else None})
+                                 "nome": nome.group(1) if nome else None, **_filtro_do_indice(trecho)})
             elif comando == "HasAlternateKey" and colunas:
                 entradas.append({"entidade": entidade, "tipo": "uk", "colunas": colunas})
             elif comando == "ToTable" and colunas:
@@ -787,6 +787,43 @@ def _entidade_no_ponto(texto: str, pos: int) -> str | None:
         return anteriores[-1].group(1).split(".")[-1]
     m = re.search(r"(?:IEntityTypeConfiguration|EntityTypeBuilder)\s*<\s*([\w.]+)\s*>", texto)
     return m.group(1).split(".")[-1] if m else None
+
+
+def _literal(literal: str) -> str:
+    """Conteúdo de um literal C# (`"..."` com `\\"` ou `@"..."` com `""`)."""
+    if literal.startswith("@"):
+        return literal[2:-1].replace('""', '"')
+    return re.sub(r"\\(.)", r"\1", literal[1:-1])
+
+
+def _filtro_do_indice(trecho: str) -> dict:
+    """{"filtro": condição} do `.HasFilter("...")` do índice; vazio sem filtro (ou com HasFilter(null))."""
+    m = re.search(r"\.HasFilter\s*\(\s*(@?\"(?:[^\"\\]|\\.|\"\")*\")\s*\)", trecho)
+    return {"filtro": _literal(m.group(1))} if m else {}
+
+
+RE_PARAMETRO_DE_TIPO = re.compile(r"^T(?:[A-Z]\w*)?$")
+
+
+def _filtros_globais(rel: str, texto: str) -> list[dict]:
+    """`HasQueryFilter(x => ...)` por entidade: a condição e as colunas que ela usa (`x.Coluna`, EF.Property)."""
+    entradas = []
+    for m in re.finditer(r"\.HasQueryFilter\s*\(", texto):
+        entidade = _entidade_no_ponto(texto, m.start())
+        if not entidade or RE_PARAMETRO_DE_TIPO.match(entidade):
+            continue  # filtro montado para um T genérico: a entidade só o código em execução diz
+        argumento = re.sub(r'^\s*"[^"]*"\s*,', "", _parenteses(texto, m.end() - 1))  # EF 10: filtro nomeado
+        lambda_m = re.match(r"\s*\(?\s*(?:[\w.<>]+\s+)?(\w+)\s*\)?\s*=>(.*)$", argumento, re.S)
+        corpo = lambda_m.group(2) if lambda_m else argumento
+        colunas = []
+        if lambda_m:
+            parametro = re.escape(lambda_m.group(1))
+            colunas = re.findall(rf"\b{parametro}\s*\.\s*(\w+)", corpo) + re.findall(
+                rf"EF\s*\.\s*Property\s*<[^>]*>\s*\(\s*{parametro}\s*,\s*\"(\w+)\"", corpo)
+        entradas.append({"entidade": entidade, "tipo": "filtro-global", "condicao": RE_ESPACO.sub(" ", corpo).strip()[:200],
+                         "colunas": list(dict.fromkeys(colunas)), "fonte": "configuracao", "arquivo": rel,
+                         "linha": _linha(texto, m.start())})
+    return entradas
 
 
 def _da_configuracao(rel: str, texto: str) -> list[dict]:
@@ -819,7 +856,8 @@ def _da_configuracao(rel: str, texto: str) -> list[dict]:
         tipo = {"HasKey": "chave", "HasIndex": "indice", "HasAlternateKey": "uk"}[comando]
         nome = re.search(r"HasDatabaseName\(\s*\"([^\"]+)\"", trecho)
         entradas.append({**base, "tipo": tipo, "colunas": colunas,
-                         "unico": ".IsUnique(" in trecho.replace(" ", ""), "nome": nome.group(1) if nome else None})
+                         "unico": ".IsUnique(" in trecho.replace(" ", ""), "nome": nome.group(1) if nome else None,
+                         **_filtro_do_indice(trecho)})
     for m in re.finditer(r"\[\s*Index\s*\(([^\]]*)\)\s*\]", texto):
         classe = re.search(r"\bclass\s+(\w+)", texto[m.end():])
         colunas = re.findall(r"nameof\(\s*(?:[\w.]+\.)?(\w+)\s*\)", m.group(1)) or re.findall(r"\"(\w+)\"", m.group(1))
@@ -847,9 +885,11 @@ def _da_migracao(rel: str, texto: str) -> list[dict]:
             varias = re.search(r"\bcolumns\s*:\s*new\s*(?:\w+\s*)?\[\]\s*\{([^}]*)\}", argumento)
             colunas = re.findall(r"\"(\w+)\"", varias.group(1)) if varias else ([uma.group(1)] if uma else [])
             if colunas:
+                filtro = re.search(r"\bfilter\s*:\s*(@?\"(?:[^\"\\]|\\.|\"\")*\")", argumento)
                 entradas.append({**base, "tabela": tabela.group(1), "tipo": "indice", "colunas": colunas,
                                  "unico": bool(re.search(r"unique\s*:\s*true", argumento)),
-                                 "nome": nome.group(1) if nome else None})
+                                 "nome": nome.group(1) if nome else None,
+                                 **({"filtro": _literal(filtro.group(1))} if filtro else {})})
         elif m.group(1) == "DropIndex" and nome:
             entradas.append({**base, "tabela": tabela.group(1) if tabela else None, "tipo": "remove-indice",
                              "nome": nome.group(1)})
@@ -872,11 +912,16 @@ def _colunas_sql(lista: str) -> list[str]:
 def _do_sql(rel: str, texto: str) -> list[dict]:
     entradas = []
     base = lambda pos: {"fonte": "sql", "arquivo": rel, "linha": _linha(texto, pos)}
-    for m in re.finditer(r"(?is)CREATE\s+(UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+)?INDEX\s+([\[\]\"`\w.]+)\s+ON\s+"
-                         r"([\[\]\"`\w.]+)\s*\(([^)]*)\)", texto):
+    for m in re.finditer(r"(?is)CREATE\s+(UNIQUE\s+)?(?:CLUSTERED\s+|NONCLUSTERED\s+)?INDEX\s+(?:CONCURRENTLY\s+)?"
+                         r"(?:IF\s+NOT\s+EXISTS\s+)?([\[\]\"`\w.]+)\s+ON\s+(?:ONLY\s+)?([\[\]\"`\w.]+)\s*(?:USING\s+\w+\s*)?"
+                         r"\(([^)]*)\)(?:\s*INCLUDE\s*\([^)]*\))?"
+                         r"(?:\s*WHERE\s+(.+?)(?=\s*(?:;|\bGO\b|\bWITH\s*\(|\"\s*\)|\n\s*\n|$)))?", texto):
         entradas.append({**base(m.start()), "tabela": _limpar_nome_sql(m.group(3)), "tipo": "indice",
                          "colunas": _colunas_sql(m.group(4)), "unico": bool(m.group(1)),
-                         "nome": _limpar_nome_sql(m.group(2))})
+                         "nome": _limpar_nome_sql(m.group(2)),
+                         **({"filtro": re.sub(r"\s+", " ", m.group(5)).strip()} if m.group(5) else {})})
+    for m in re.finditer(r"(?is)DROP\s+INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?([\[\]\"`\w.]+)", texto):
+        entradas.append({**base(m.start()), "tipo": "remove-indice", "nome": _limpar_nome_sql(m.group(1))})
     for m in re.finditer(r"(?is)CREATE\s+TABLE\s+([\[\]\"`\w.]+)\s*\(", texto):
         tabela = _limpar_nome_sql(m.group(1))
         corpo = _parenteses(texto, m.end() - 1)
@@ -910,8 +955,12 @@ def indices_do_fonte(rel: str, texto: str) -> list[dict]:
     entradas = []
     if "migrationBuilder" in texto:
         entradas += _da_migracao(rel, texto)
+        if re.search(r"(?i)\b(CREATE|DROP)\s+(UNIQUE\s+)?INDEX\b", texto):  # migrationBuilder.Sql("CREATE UNIQUE INDEX ...")
+            entradas += _do_sql(rel, texto.replace('\\"', '"').replace('""', '"'))
     if re.search(r"HasKey|HasIndex|HasAlternateKey|ToTable|HasOne|\[\s*Index\s*\(|\[\s*Key\s*\]", texto):
         entradas += _da_configuracao(rel, texto)
+    if "HasQueryFilter" in texto:
+        entradas += _filtros_globais(rel, texto)
     return entradas
 
 
@@ -947,6 +996,10 @@ def consolidar_indices(entradas: list[dict], dbsets: dict[str, str]) -> dict[str
         if not entidade or e.get("tipo") == "remove-indice":
             continue
         info = resultado.setdefault(entidade, _vazio(entidade))
+        if e.get("tipo") == "filtro-global":  # condição do HasQueryFilter, não fonte de índice
+            info.setdefault("filtros_globais", []).append(
+                {campo: e[campo] for campo in ("condicao", "colunas", "arquivo", "linha")})
+            continue
         if e["fonte"] not in info["fontes"]:
             info["fontes"].append(e["fonte"])
         if e.get("tipo") == "tabela":
@@ -956,9 +1009,16 @@ def consolidar_indices(entradas: list[dict], dbsets: dict[str, str]) -> dict[str
         if e.get("tipo") == "chave":
             info["chave"] = e["colunas"]
         elif e.get("tipo") == "indice" and not (e.get("nome") and e["nome"] in removidos):
-            item = {"colunas": e["colunas"], "unico": bool(e.get("unico")), "nome": e.get("nome"), "fonte": e["fonte"]}
-            if all(i["colunas"] != item["colunas"] for i in info["indices"]):
+            item = {"colunas": e["colunas"], "unico": bool(e.get("unico")), "nome": e.get("nome"), "fonte": e["fonte"],
+                    **({"filtro": e["filtro"]} if e.get("filtro") else {})}
+            igual = next((i for i in info["indices"] if i["colunas"] == item["colunas"]), None)
+            if igual is None:
                 info["indices"].append(item)
+            else:  # a mesma coluna por duas fontes: o que uma sabe (único, filtro, nome) a outra herda
+                igual["unico"] = igual["unico"] or item["unico"]
+                for campo in ("filtro", "nome"):
+                    if item.get(campo) and not igual.get(campo):
+                        igual[campo] = item[campo]
         elif e.get("tipo") == "uk":
             if all(u["colunas"] != e["colunas"] for u in info["uks"]):
                 info["uks"].append({"colunas": e["colunas"], "fonte": e["fonte"]})
@@ -994,6 +1054,12 @@ def indices_conhecidos(catalogo: dict | None, pasta: Path | None) -> dict[str, d
                 colunas = item.get("colunas") or []
                 if colunas and all(x["colunas"] != colunas for x in alvo[campo]):
                     alvo[campo].append({**item, "fonte": "informado"})
+        for filtro in info.get("filtros_globais") or []:  # HasQueryFilter que o extrator não vê (montado em laço)
+            if isinstance(filtro, dict) and filtro.get("condicao"):
+                alvo.setdefault("filtros_globais", []).append({"condicao": filtro["condicao"],
+                                                               "colunas": list(filtro.get("colunas") or []),
+                                                               "arquivo": filtro.get("arquivo") or ARQUIVO_INFORMADOS,
+                                                               "linha": filtro.get("linha") or 0})
         alvo["fontes"] = list(dict.fromkeys(alvo.get("fontes", []) + [f"informado: {info.get('fonte', '?')}"]))
     return conhecidos
 
@@ -1007,8 +1073,13 @@ def lideres(entidade: str, info: dict) -> list[str]:
     return list(dict.fromkeys(colunas))
 
 
+def _sem_indice(info: dict | None) -> bool:
+    """Nada sabido dos índices (a entidade pode estar no catálogo só pelo HasQueryFilter)."""
+    return not info or not any(info.get(campo) for campo in ("chave", "indices", "uks", "fks"))
+
+
 def hash_indices(info: dict | None) -> str:
-    if not info:
+    if _sem_indice(info):
         return ""
     forma = {"chave": info.get("chave") or [], "indices": sorted(tuple(i["colunas"]) for i in info.get("indices") or []),
              "uks": sorted(tuple(u["colunas"]) for u in info.get("uks") or []),
@@ -1035,7 +1106,7 @@ def avaliar_indices(consulta: dict, conhecidos: dict[str, dict]) -> dict | None:
         return None
     entidade = consulta["entidade"]
     info = conhecidos.get(entidade)
-    if info is None:
+    if _sem_indice(info):
         return {"tipo": "indices-desconhecidos",
                 "mensagem": f"índices de {entidade} desconhecidos (FK, UK, índices): pergunte ao humano e grave a "
                             f"resposta em .harness/{ARQUIVO_INFORMADOS} antes de tunar — filtro em "
@@ -1055,6 +1126,63 @@ def avaliar_indices(consulta: dict, conhecidos: dict[str, dict]) -> dict | None:
         return {"tipo": "sem-indice",
                 "mensagem": f"ordenação paginada em {entidade}.{ordem[0]} sem índice que comece por essa coluna"}
     return None
+
+
+# ---------------------------------------------------------------- chave única sob filtro global
+# Terminais que leem ou gravam "a linha da chave": o que decide INSERT/UPSERT (existe? qual é?) e a gravação em lote
+# que desativa a anterior. ToList fica de fora: listar pela chave sob o filtro de acesso é o comportamento pedido.
+TERMINAIS_DE_CHAVE = {nome for base in ("First", "FirstOrDefault", "Single", "SingleOrDefault", "Last", "LastOrDefault",
+                                        "Any", "Count", "LongCount", "ExecuteUpdate", "ExecuteDelete")
+                      for nome in (base, base + "Async")}
+PALAVRAS_SQL = {"and", "or", "not", "is", "null", "true", "false", "in", "like", "between", "exists", "select", "from",
+                "where", "coalesce", "isnull", "lower", "upper", "cast", "as", "bit", "boolean", "int", "integer", "text",
+                "varchar", "nvarchar"}
+
+
+def _coluna(nome: str) -> str:
+    """`EstaAtivo`, `"EstaAtivo"`, `[esta_ativo]` → `estaativo`: propriedade e coluna (snake_case) se comparam."""
+    return re.sub(r"[^a-z0-9]", "", nome.lower())
+
+
+def colunas_do_filtro_sql(filtro: str | None) -> set[str]:
+    nomes = re.findall(r"[A-Za-z_]\w*", re.sub(r"'[^']*'", "", filtro or ""))
+    return {_coluna(n) for n in nomes if n.lower() not in PALAVRAS_SQL}
+
+
+def chave_sob_filtro(consulta: dict, conhecidos: dict[str, dict]) -> str | None:
+    """Mensagem quando a consulta busca pela chave de um índice único (ou UK) de entidade cujo HasQueryFilter restringe
+    colunas que o escopo do índice não restringe, sem IgnoreQueryFilters(); None quando não é o caso."""
+    if consulta.get("ignora_filtros") or consulta.get("sql_bruto") or not consulta.get("entidade") or \
+            consulta.get("terminal") not in TERMINAIS_DE_CHAVE:
+        return None
+    info = conhecidos.get(consulta["entidade"]) or {}
+    globais = info.get("filtros_globais") or []
+    if not globais:
+        return None
+    filtradas = {_coluna(c) for c in consulta.get("filtros") or []}
+    unicos = [i for i in info.get("indices") or [] if i.get("unico")] + list(info.get("uks") or [])
+    for indice in unicos:
+        colunas = {_coluna(c) for c in indice.get("colunas") or []}
+        if not colunas or not colunas <= filtradas:
+            continue
+        escopo = colunas | colunas_do_filtro_sql(indice.get("filtro"))
+        alem = list(dict.fromkeys(c for g in globais for c in g.get("colunas") or [] if _coluna(c) not in escopo))
+        if not alem and any(not g.get("colunas") for g in globais):
+            alem = ["condição sem coluna reconhecida"]
+        if not alem:
+            continue
+        nome = indice.get("nome") or f"({', '.join(indice['colunas'])})"
+        onde = ", ".join(f"{Path(g['arquivo']).name}:{g['linha']}" for g in globais[:2])
+        escopo_indice = f"só vale onde {indice['filtro']}" if indice.get("filtro") else "vale na tabela inteira"
+        return (f"{consulta['entidade']} por {consulta['terminal']} na chave única {nome} sob HasQueryFilter ({onde}) "
+                f"que restringe também {', '.join(alem)}; o índice {escopo_indice} — a linha que bloqueia a "
+                "unicidade fica invisível")
+    return None
+
+
+CONSERTO_CHAVE_SOB_FILTRO = ("leitura que decide INSERT/UPSERT (ou a gravação em lote que desativa a anterior) usa "
+                             "IgnoreQueryFilters() e repete na mão só o escopo do índice (ex.: EstaAtivo); listagem para o "
+                             "usuário continua sob o filtro")
 
 
 # ---------------------------------------------------------------- registro das verificadas

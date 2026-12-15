@@ -7,7 +7,9 @@ de cada um, extrai e imprime as contagens; com `--antigo <pasta do núcleo>` com
 
 Com `--consultas`, mede também o que a 2.12 acrescentou, tratando todo arquivo de produção como novo: catálogo de
 índices, consultas ao banco, N+1, filtro não-sargável, pendência de índice e os detectores de cancelamento e de
-consistência — com amostras de cada achado para conferir à mão (falso positivo custa mais que silêncio).
+consistência — com amostras de cada achado para conferir à mão (falso positivo custa mais que silêncio). Desde a 2.15,
+também os do CL-573 (catch morto em agregado, chave única sob filtro global e, nos testes, mock de agregado que lança)
+e, na extração, quantos transversais saem "NÃO REGISTRADO".
 
 Uso:
   python ferramentas/medir_corpus.py --pasta /tmp/corpus
@@ -51,7 +53,9 @@ def medir(repo: Path, nucleo: Path) -> dict:
     return {"despacha": len(despachos), "com_handler": sum(a["para"] in tratados for a in despachos),
             "evento_de_dominio": sum(a.get("origem") == "evento-de-dominio" for a in despachos),
             "sem_handler": Counter(a["para"] for a in despachos if a["para"] not in tratados).most_common(5),
-            "armadilhas": Counter(a["tipo"] for a in cat.get("armadilhas", [])).most_common()}
+            "armadilhas": Counter(a["tipo"] for a in cat.get("armadilhas", [])).most_common(),
+            "nao_registrado": Counter(n.get("transversal") for n in cat["nos"] if n.get("nao_registrado")).most_common(),
+            "trata_cadeia_generica": sum(a.get("origem") == "cadeia-generica" for a in arestas)}
 
 
 def medir_consultas(repo: Path, amostras: int = 3) -> dict:
@@ -87,13 +91,24 @@ def medir_consultas(repo: Path, amostras: int = 3) -> dict:
         for linha, mensagem in cc.n_mais_um(texto, None, dbsets):
             anotar("n+1", rel, linha, mensagem)
         for detector in ("token-de-cancelamento", "token-descartado", "sql-concatenado", "escrita-dupla",
-                         "transacao-com-retry"):
+                         "transacao-com-retry", "catch-morto-em-agregado", "chave-unica-sob-filtro"):
             for linha, trecho in rc.detectar(texto, rel, detector, cfg):
                 chave = detector if detector not in ("token-de-cancelamento",) else (
                     "token:sem" if "sem CancellationToken" in trecho else "token:nao-repassado" if "não repassado" in trecho
                     else "token:descartado" if "descartado" in trecho else "token:campo")
                 anotar(chave, rel, linha, trecho)
+    testes = [l for l in subprocess.run(["git", "ls-files", "*.cs"], cwd=repo, capture_output=True, text=True).stdout.splitlines()
+              if rc.RE_TESTE_ARQUIVO.search(l)]
+    for rel in testes:
+        try:
+            texto = (repo / rel).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for linha, trecho in rc.detectar(texto, rel, "mock-agregado-lanca", cfg):
+            anotar("mock-agregado-lanca", rel, linha, trecho)
     return {"indices": {"entidades": len(cat.get("indices") or {}), "dbsets": len(dbsets),
+                        "com_filtro_global": sum(bool(i.get("filtros_globais")) for i in conhecidos.values()),
+                        "unicos_parciais": sum(bool(x.get("filtro")) for i in conhecidos.values() for x in i.get("indices") or []),
                         "fontes": Counter(f for i in (cat.get("indices") or {}).values() for f in i.get("fontes", [])).most_common()},
             "fatos": cfg.get("_fatos"), "contagem": dict(contagem), "exemplos": exemplos}
 

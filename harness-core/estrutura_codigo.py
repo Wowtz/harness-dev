@@ -771,7 +771,8 @@ def violacoes_de_regras(pasta: Path, config: dict, rel: str, texto: str, ativas:
 
 
 def inventario_de_regras(raiz: Path) -> list[str]:
-    """Por regra ativa, os arquivos de produção que a violam hoje. Só relatório: não reprova nada."""
+    """Por regra ativa, os arquivos que a violam hoje — de produção; os de teste só para detector de teste. Só
+    relatório: não reprova nada."""
     import subprocess
     import regras_codigo as rc
     from validar_entrega import RE_TESTE, e_gerado
@@ -787,10 +788,16 @@ def inventario_de_regras(raiz: Path) -> list[str]:
             f"cobrada no plano, sem medição: {r['id']} — {r['titulo']}" for r in do_plano]
     saida = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.cs"],
                            cwd=raiz, capture_output=True).stdout.decode("utf-8", errors="replace")
-    arquivos = sorted(c for c in saida.split("\0") if c and not c.startswith(".harness/") and not RE_TESTE.search(c)
-                      and not e_gerado(raiz, c, config))
-    achado = rc.inventario(raiz, arquivos, ativas, rc.config_regras(config, raiz), rc.tipos_do_catalogo(pasta))
-    linhas = [f"# inventário das regras de arquitetura · {len(arquivos)} arquivo(s) de produção .cs"]
+    todos = sorted(c for c in saida.split("\0") if c and not c.startswith(".harness/") and not e_gerado(raiz, c, config))
+    arquivos = [c for c in todos if not RE_TESTE.search(c)]
+    de_teste = set(getattr(rc, "DETECTORES_DE_TESTE", ()))
+    regras_de_teste = [r for r in ativas if r.get("detector") in de_teste]
+    testes = [c for c in todos if RE_TESTE.search(c)] if regras_de_teste else []
+    cfg, tipos = rc.config_regras(config, raiz), rc.tipos_do_catalogo(pasta)
+    achado = rc.inventario(raiz, arquivos, [r for r in ativas if r not in regras_de_teste], cfg, tipos)
+    achado.update(rc.inventario(raiz, testes, regras_de_teste, cfg, tipos) if regras_de_teste else {})
+    linhas = [f"# inventário das regras de arquitetura · {len(arquivos)} arquivo(s) de produção .cs"
+              + (f" e {len(testes)} de teste (só os detectores de teste)" if regras_de_teste else "")]
     for regra in ativas:
         violadores = achado[regra["id"]]
         linhas.append(f"\n## {regra['id']} — {regra['titulo']} · {len(violadores)} arquivo(s) · detector {regra['detector']}"

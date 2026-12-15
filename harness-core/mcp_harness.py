@@ -478,7 +478,8 @@ def harness_no(simbolo: str, raiz: Optional[str] = None, formato: str = "detalha
     if n.get("literais"): L.append(f"literais (tópico/fila): {', '.join(n['literais'])}")
     if n.get("transversal"): L.append(f"TRANSVERSAL: {n['transversal']} (grau {n.get('grau_entrada', 0)}) — não abrir ao trabalhar em quem o atravessa")
     for rg in n.get("registros", []) or []: L.append(f"registrado em {rg.get('arquivo')}:{rg.get('linha')} · {rg.get('escopo')}")
-    if n.get("nao_registrado"): L.append("NÃO REGISTRADO (implementa interface de transversal mas ninguém liga)")
+    if n.get("nao_registrado"): L.append("NÃO REGISTRADO — o extrator não achou Use*/Add*/atributo/varredura que o ligue: "
+                                          "código morto, reflexão ou padrão que ele não conhece; confirme lendo antes de concluir")
     ov = overlay(h).get(n["id"])
     if n["id"] in anot: L.append(f"anotação: {anot[n['id']]}")
     elif not ov: L.append("anotação: (nenhuma — sem anotação e sem mapeamento, não afirme o que faz sem ler)")
@@ -1200,7 +1201,11 @@ def _descrever_indices(entidade: str, info: dict, cc) -> list[str]:
     if info.get("chave"):
         L.append(f"- chave: {', '.join(info['chave'])}")
     if info.get("indices"):
-        L.append("- índices: " + " · ".join(", ".join(i["colunas"]) + (" (único)" if i.get("unico") else "") for i in info["indices"]))
+        L.append("- índices: " + " · ".join(", ".join(i["colunas"]) + (" (único)" if i.get("unico") else "")
+                                           + (f" [filtro: {i['filtro']}]" if i.get("filtro") else "") for i in info["indices"]))
+    for filtro in info.get("filtros_globais") or []:
+        L.append(f"- filtro global (HasQueryFilter, vale em toda leitura sem IgnoreQueryFilters): `{filtro['condicao']}` "
+                 f"({filtro['arquivo']}:{filtro['linha']})")
     if info.get("uks"):
         L.append("- UK: " + " · ".join(", ".join(u["colunas"]) for u in info["uks"]))
     if info.get("fks"):
@@ -1238,14 +1243,17 @@ def harness_indices(entidade: str = "", raiz: Optional[str] = None) -> str:
                           f"a resposta em .harness/{cc.ARQUIVO_INFORMADOS} no formato "
                           '{"Entidade": {"tabela": "...", "chave": ["Id"], "indices": [{"colunas": ["A", "B"], "unico": false}], '
                           '"uks": [{"colunas": ["X"]}], "fks": [{"colunas": ["ClienteId"], "para": "Cliente", "indexado": true}], '
-                          '"fonte": "quem e quando"}}.\nPara o humano obter os índices no banco:\n' + SQL_LISTAR_INDICES)
+                          '"filtros_globais": [{"condicao": "x => x.Ativo && acesso", "colunas": ["Ativo", "EmpresaId"]}], '
+                          '"fonte": "quem e quando"}} (índice parcial: "filtro" no item do índice).\n'
+                          'Para o humano obter os índices no banco:\n' + SQL_LISTAR_INDICES)
         return cortar("\n".join(_descrever_indices(chave, conhecidos[chave], cc)))
     L = [f"{len(conhecidos)} entidade(s) com índice conhecido"]
     for nome in sorted(conhecidos):
         info = conhecidos[nome]
         L.append(f"- {nome}" + (f" ({info['tabela']})" if info.get("tabela") else "") +
                  f": {len(info.get('indices') or [])} índice(s), chave {', '.join(info.get('chave') or ['?'])} · "
-                 f"{', '.join(info.get('fontes') or [])}" + ("" if cc.confiavel(info) else " · só o modelo"))
+                 f"{', '.join(info.get('fontes') or [])}" + ("" if cc.confiavel(info) else " · só o modelo")
+                 + (" · com filtro global (HasQueryFilter)" if info.get("filtros_globais") else ""))
     sem = sorted({e for e in dbsets.values() if e not in conhecidos})
     if sem:
         L.append(f"sem nenhuma informação de índice ({len(sem)}): {', '.join(sem[:30])} — pergunte antes de tunar consulta nelas")

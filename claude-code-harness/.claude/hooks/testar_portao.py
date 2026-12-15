@@ -523,6 +523,99 @@ def testar_arvore() -> int:
     return falhas
 
 
+def testar_requisitos() -> int:
+    """CL-573: bugfix com diff colado chegou a `aprovado` sem causa raiz nem fluxo da porta. Entrar em pendente/aprovado
+    exige o atestado do requisitos_trabalho.py; bugfix aprovado sem causa não autoriza escrita."""
+    import importlib.util
+    import os
+    import shutil
+    falhas = 0
+
+    def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
+        nonlocal falhas
+        falhas += not condicao
+        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
+
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+
+    def hook(ferramenta: str, argumentos: dict, cwd: Path):
+        payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(cwd)})
+        return subprocess.run([sys.executable, str(HOOK)], input=payload, env=env, **UTF8)
+
+    print("\n=== requisitos de estado do trabalho (causa raiz, porta e atestado)")
+    nucleo = Path(__file__).resolve().parents[3] / "harness-core"
+    with tempfile.TemporaryDirectory() as tmp:
+        raiz = Path(tmp)
+        (raiz / "src").mkdir()
+        (raiz / "src" / "CacheInfoService.cs").write_text("// x\n", encoding="utf-8")
+        h = raiz / ".harness"
+        t = h / "trabalhos"
+        t.mkdir(parents=True)
+        shutil.copy2(nucleo / "arvore_trabalhos.py", h / "arvore_trabalhos.py")
+        (h / "catalogo.json").write_text("{}", encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("arvore_requisitos_teste", h / "arvore_trabalhos.py")
+        arvore = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = arvore
+        spec.loader.exec_module(arvore)
+
+        diff_colado =("veredito: elaboracao\ntipo: bugfix\n\n## Tarefa\naplica o diff colado:\n```diff\n"
+                       "+ catch (DbUpdateException) { await RetentarAsync(); }\n```\n\n"
+                       "## Arquivos autorizados\n- `src/CacheInfoService.cs`\n")
+        alvo = t / "fix-cacheinfo.md"
+        alvo.write_text(diff_colado, encoding="utf-8")
+        r = hook("Write", {"file_path": str(alvo), "content": diff_colado.replace("elaboracao", "pendente")}, raiz)
+        checar("bugfix com diff colado e sem causa raiz não entra em pendente", r.returncode == 2
+               and "Causa raiz" in r.stderr and "porta:" in r.stderr, r.stderr[-300:])
+
+        com_causa = diff_colado + ("\n## Causa raiz\n- sintoma: 23505 em IX_CacheInfos_Chave_Ativa\n"
+                                   "- `Cadastro.CacheInfos.CacheInfoQuery.GetAtivoPorChave@3f2a9c1b7d4e` — "
+                                   "CacheInfoQuery.cs:42\n- porta: POST /api/cadastros\n")
+        alvo.write_text(com_causa, encoding="utf-8")
+        pendente = com_causa.replace("veredito: elaboracao", "veredito: pendente")
+        r = hook("Write", {"file_path": str(alvo), "content": pendente}, raiz)
+        checar("com causa e porta, mas sem atestado do mapa, não entra em pendente",
+               r.returncode == 2 and "requisitos_trabalho.py fix-cacheinfo" in r.stderr, r.stderr[-300:])
+
+        arvore.gravar_atestado(h, "fix-cacheinfo", pendente, {"tipo": "bugfix"})
+        r = hook("Write", {"file_path": str(alvo), "content": pendente}, raiz)
+        checar("com atestado da mesma versão, entra em pendente", r.returncode == 0, r.stderr[-300:])
+        r = hook("Edit", {"file_path": str(alvo), "old_string": "veredito: elaboracao", "new_string": "veredito: pendente"}, raiz)
+        checar("Edit que leva a pendente é julgado pelo texto resultante", r.returncode == 0, r.stderr[-300:])
+
+        outra_causa = pendente.replace("GetAtivoPorChave@3f2a9c1b7d4e", "GetPorChave@99aa88bb77cc")
+        r = hook("Write", {"file_path": str(alvo), "content": outra_causa}, raiz)
+        checar("causa raiz mudada depois do atestado pede conferir de novo", r.returncode == 2
+               and "outra versão" in r.stderr, r.stderr[-300:])
+
+        (h / "catalogo.json").write_text('{"nos": []}', encoding="utf-8")
+        r = hook("Write", {"file_path": str(alvo), "content": pendente}, raiz)
+        checar("catálogo regenerado depois do atestado pede conferir de novo", r.returncode == 2
+               and "catálogo mudou" in r.stderr, r.stderr[-300:])
+
+        alvo.write_text(pendente.replace("veredito: pendente", "veredito: aprovado"), encoding="utf-8")
+        r = hook("Edit", {"file_path": str(alvo), "old_string": "## Tarefa", "new_string": "## Tarefa\n- decisão: respondida"}, raiz)
+        checar("editar trabalho já aprovado sem mudar o veredito não pede atestado", r.returncode == 0, r.stderr[-300:])
+        r = hook("Write", {"file_path": str(raiz / "src" / "CacheInfoService.cs")}, raiz)
+        checar("bugfix aprovado com causa e porta autoriza o arquivo da lista", r.returncode == 0, r.stderr[-300:])
+
+        alvo.write_text(diff_colado.replace("elaboracao", "aprovado"), encoding="utf-8")
+        r = hook("Write", {"file_path": str(raiz / "src" / "CacheInfoService.cs")}, raiz)
+        checar("bugfix aprovado à mão, só com o diff colado, não autoriza escrita", r.returncode == 2
+               and "fix-cacheinfo" in r.stderr and "Causa raiz" in r.stderr, r.stderr[-400:])
+
+        r = hook("Write", {"file_path": str(t / "fix-cacheinfo.requisitos.json"), "content": "{}"}, raiz)
+        checar("atestado não se escreve à mão", r.returncode == 2 and "requisitos_trabalho.py" in r.stderr, r.stderr[-300:])
+
+        feature = "veredito: elaboracao\ntipo: feature\n\n## Arquivos autorizados\n- `src/CacheInfoService.cs`\n"
+        (t / "nova.md").write_text(feature, encoding="utf-8")
+        r = hook("Write", {"file_path": str(t / "nova.md"), "content": feature.replace("elaboracao", "pendente")}, raiz)
+        checar("feature também confere o mapa antes de pendente (transversal crítico sem anotação)",
+               r.returncode == 2 and "requisitos_trabalho.py nova" in r.stderr, r.stderr[-300:])
+        r = hook("Write", {"file_path": str(t / "nova.md"), "content": feature.replace("elaboracao", "cancelado")}, raiz)
+        checar("cancelar não pede atestado", r.returncode == 0, r.stderr[-300:])
+    return falhas
+
+
 def main() -> int:
     falhas = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -556,6 +649,7 @@ def main() -> int:
 
     falhas += testar_extras()
     falhas += testar_arvore()
+    falhas += testar_requisitos()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

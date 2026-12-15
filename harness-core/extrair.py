@@ -424,6 +424,47 @@ def tratados_por_base(nome_classe: str, base: str) -> list[tuple[str, str]]:
     return []
 
 
+RE_INTERFACE_TRATADORA = re.compile(r"^(IRequestHandler|INotificationHandler|IStreamRequestHandler|IConsumer|IHandleMessages)$")
+
+
+def _nome_simples(tipo: str) -> str:
+    return re.sub(r"<.*", "", tipo).split(".")[-1].strip()
+
+
+def tratados_pela_cadeia_generica(nos: list, arestas: list) -> list:
+    """`X : AggregateHandlerBase<GravarAggregate, R>` com `AggregateHandlerBase<TA, TR> : IRequestHandler<TA, TR>` no
+    catálogo: X trata GravarAggregate, qualquer que seja o sufixo da mensagem. A posição do parâmetro genérico é
+    seguida pela cadeia de bases do próprio repositório; o que o sufixo (Command, Query…) não reconhece fica ligado."""
+    genericas = {nome_no_catalogo(n): n for n in nos if n.get("parametros_genericos") and n.get("bases")}
+
+    def posicao(base: dict, vistos: frozenset) -> int | None:
+        parametros = base["parametros_genericos"]
+        for b in base.get("bases") or []:
+            nome, args = _nome_simples(b), [_nome_simples(a) for a in argumentos_genericos(b)]
+            if RE_INTERFACE_TRATADORA.match(nome):
+                return parametros.index(args[0]) if args and args[0] in parametros else None
+            if nome in genericas and nome not in vistos:
+                i = posicao(genericas[nome], vistos | {nome})
+                if i is not None and i < len(args) and args[i] in parametros:
+                    return parametros.index(args[i])
+        return None
+
+    ja = {(a["de"], a["para"]) for a in arestas if a["tipo"] == "trata"}
+    novas = []
+    for n in nos:
+        for b in n.get("bases") or []:
+            base = genericas.get(_nome_simples(b))
+            args = argumentos_genericos(b)
+            i = posicao(base, frozenset({_nome_simples(b)})) if base and args else None
+            if i is None or i >= len(args) or args[i] in (n.get("parametros_genericos") or []):
+                continue
+            tratado = _nome_simples(args[i])
+            if (n["id"], tratado) not in ja:
+                ja.add((n["id"], tratado))
+                novas.append({"de": n["id"], "para": tratado, "tipo": "trata", "origem": "cadeia-generica"})
+    return novas
+
+
 TIPOS_ARESTA_CURADA = {"chama", "trata-casada", "injeta", "http-casada", "publica-em", "consome-de"}
 RE_METODO_TRATADOR = re.compile(r"^(Handle|HandleRequest|HandleAsync|HandleRequestAsync|Consume|ConsumeAsync|"
                                 r"Execute|ExecuteAsync|Process|ProcessAsync)(__|$)")
@@ -623,6 +664,8 @@ def extrair_cs(caminho: Path, rel: str, src: bytes, nos: list, arestas: list, tr
                  **_metadados_ast(no, src, "cs", tem_corpo=tem_corpo_tipo,
                                   declarativo=declarativo_tipo),
                  "_corpo": corpo}
+            if nomes_genericos_tipo:
+                n["parametros_genericos"] = list(nomes_genericos_tipo)
             if re.search(r"\b(Invoke|InvokeAsync)\s*\(\s*HttpContext\b", corpo):
                 n["transversal"] = "middleware"
             for b in bases:
@@ -633,12 +676,13 @@ def extrair_cs(caminho: Path, rel: str, src: bytes, nos: list, arestas: list, tr
                 else:
                     for tratado, origem in tratados_por_base(nome_bruto, b):
                         arestas.append({"de": sym, "para": tratado, "tipo": "trata", "origem": origem})
-            transversais = {r"IPipelineBehavior": "pipeline", r"IMiddleware": "middleware",
+            transversais = {r"I(Stream)?PipelineBehavior|IRequest(Pre|Post)Processor|IRequestException(Handler|Action)\b": "pipeline",
+                            r"IMiddleware": "middleware",
                             r"I(Async)?(Action|Result|Resource|Exception|Authorization)Filter": "filtro",
                             r"(Action|Result|Exception|Authorization)FilterAttribute": "filtro",
                             r"IExceptionHandler": "excecao", r"DelegatingHandler": "http-handler",
                             r"AuthorizationHandler": "autorizacao", r"IInterceptor": "interceptor",
-                            r"ValueConverter": "conversor", r"JsonConverter": "conversor",
+                            r"(^|\.)ValueConverter\b": "conversor", r"(^|\.)JsonConverter(Factory)?\b": "conversor",
                             r"IHostedService|BackgroundService": "job", r"Profile$": "mapeamento",
                             r"AbstractValidator": "validacao",
                             r"I?(SaveChanges|DbCommand|DbConnection|DbTransaction|Materialization|QueryExpression)Interceptor":
@@ -1158,35 +1202,73 @@ def extrair_hosts(rel: str, src: bytes, hosts: list):
             hosts.append({"host": "(url em configuração)", "caminho": "", "arquivo": rel, "linha": i,
                           "cliente": m.group(1) or m.group(2), "trecho": linha.strip()[:120]})
 
+def _registro_por_contrato(contrato: str) -> str:
+    """Registro de DI pela interface do transversal: `Add*<IContrato, Impl>`, `Add*<IContrato>(new Impl(...))`
+    e a fábrica `Add*<IContrato>(sp => new Impl | (Impl)sp... | sp.GetRequiredService<Impl>())`."""
+    fabrica = r"(?:new\s+([\w.]+)|\(\s*([\w.]+)\s*\)\s*\w|\w+\.GetRequiredService\s*<\s*([\w.]+))"
+    return rf"\b{contrato}\s*(?:,\s*([\w.]+)\s*>|>\s*\(\s*(?:new\s+([\w.]+)|\w+\s*=>\s*{fabrica}))"
+
+
+# Fábrica de lambda usada por AddHostedService/AddHttpMessageHandler: `x => new Impl`, `() => new Impl`, `(Impl)sp...`, GetRequiredService<Impl>.
+_FABRICA_REG = r"\(\s*(?:\(\s*\)|\w+)\s*=>\s*(?:new\s+([\w.]+)|\(\s*([\w.]+)\s*\)\s*\w|\w+\.GetRequiredService\s*<\s*([\w.]+))"
+
 RE_REG = [
     # (regex, tipo, escopo)  — grupo 1 = alvo (nome de tipo) quando houver
     (r"\.UseMiddleware\s*<\s*([\w.]+)", "middleware", "global"),
     (r"\.UseMiddleware\s*\(\s*typeof\s*\(\s*([\w.]+)", "middleware", "global"),
     (r"\.Use\s*\(\s*(?:async\s*)?\(", "middleware-inline", "global"),
-    (r"\.Filters\.Add\s*<\s*([\w.]+)", "filtro", "global"),
-    (r"\.Filters\.Add\s*\(\s*(?:new\s+|typeof\s*\(\s*)([\w.]+)", "filtro", "global"),
-    (r"Add(?:Transient|Scoped|Singleton)\s*\(\s*typeof\s*\(\s*IPipelineBehavior\s*<[^)]*\)\s*,\s*typeof\s*\(\s*([\w.]+)", "pipeline", "global"),
-    (r"\.Add(?:Open)?Behavior\s*(?:<\s*([\w.]+)|\(\s*typeof\s*\(\s*([\w.]+))", "pipeline", "global"),
-    (r"\.AddHostedService\s*<\s*([\w.]+)", "job", "global"),
+    (r"\.Filters\.Add(?:Service)?\s*<\s*([\w.]+)", "filtro", "global"),
+    (r"\.Filters\.Add(?:Service)?\s*\(\s*(?:new\s+|typeof\s*\(\s*)([\w.]+)", "filtro", "global"),
+    (r"\[\s*(?:ServiceFilter|TypeFilter)(?:Attribute)?\s*\(\s*typeof\s*\(\s*([\w.]+)", "filtro", "atributo"),
+    (r"Add(?:Transient|Scoped|Singleton)\s*\(\s*typeof\s*\(\s*I(?:Stream)?PipelineBehavior\s*<[^)]*\)\s*,\s*typeof\s*\(\s*([\w.]+)", "pipeline", "global"),
+    (_registro_por_contrato(r"I(?:Stream)?PipelineBehavior\s*<.*>"), "pipeline", "global"),
+    (r"\.Add(?:Open)?(?:Stream)?Behavior\s*(?:<\s*([\w.]+)|\(\s*typeof\s*\(\s*([\w.]+))", "pipeline", "global"),
+    (r"\.Add(?:Open)?Request(?:Pre|Post)Processor\s*(?:<\s*([\w.]+)|\(\s*typeof\s*\(\s*([\w.]+))", "pipeline", "global"),
+    (r"\.AddHostedService\s*(?:<\s*([\w.]+)|" + _FABRICA_REG + ")", "job", "global"),
+    (_registro_por_contrato("IHostedService"), "job", "global"),
     (r"\.AddExceptionHandler\s*<\s*([\w.]+)", "excecao", "global"),
+    (_registro_por_contrato("IExceptionHandler"), "excecao", "global"),
     (r"\.UseExceptionHandler\s*\(", "excecao-inline", "global"),
-    (r"\.AddHttpMessageHandler\s*<\s*([\w.]+)", "http-handler", "cliente-http"),
+    (r"\.AddHttpMessageHandler\s*(?:<\s*([\w.]+)|" + _FABRICA_REG + ")", "http-handler", "cliente-http"),
     (r"\.AddMediatR\s*\(", "varredura:mediatr", "assembly"),
     (r"\.AddValidatorsFromAssembly", "varredura:validadores", "assembly"),
-    (r"\.AddAutoMapper\s*\(", "varredura:automapper", "assembly"),
-    (r"\.AddAuthorization\s*\(|\.AddSingleton\s*<\s*IAuthorizationHandler\s*,\s*([\w.]+)", "autorizacao", "global"),
-    (r"\.AddEndpointFilter\s*<\s*([\w.]+)", "filtro-endpoint", "global"),
+    (_registro_por_contrato(r"IValidator\s*<.*>"), "validacao", "di"),
+    (r"\.AddAutoMapper\s*\(|\.AddMaps\s*\(", "varredura:automapper", "assembly"),
+    (r"\.AddProfile\s*(?:<\s*([\w.]+)|\(\s*(?:new\s+|typeof\s*\(\s*)([\w.]+))", "mapeamento", "di"),
+    (r"\.AddAuthorization\s*\(", "autorizacao", "global"),
+    (_registro_por_contrato("IAuthorizationHandler"), "autorizacao", "global"),
+    (r"\.AddEndpointFilter\s*(?:<\s*([\w.]+)|\(\s*new\s+([\w.]+))", "filtro-endpoint", "global"),
     (r"\.AddInterceptors\s*\(\s*(?:new\s+([\w.]+)|[^)]*?GetRequiredService\s*<\s*([\w.]+))", "interceptor-ef", "global"),
-    (r"IStartupFilter\s*,\s*([\w.]+)", "startup", "global"),
-    (r"ModelBinderProviders\.Insert\s*\(\s*\d+\s*,\s*new\s+([\w.]+)", "model-binder", "global"),
+    (_registro_por_contrato(r"I(?:SaveChanges|DbCommand|DbConnection|DbTransaction|Materialization|QueryExpression|IdentityResolution)Interceptor"),
+     "interceptor-ef", "global"),
+    (r"\.InterceptedBy\s*\(\s*typeof\s*\(\s*([\w.]+)|\[\s*Intercept(?:Attribute)?\s*\(\s*typeof\s*\(\s*([\w.]+)", "interceptor", "di"),
+    (_registro_por_contrato("IStartupFilter"), "startup", "global"),
+    (r"ModelBinderProviders\.(?:Insert\s*\(\s*\d+\s*,|Add\s*\()\s*new\s+([\w.]+)", "model-binder", "global"),
+    (r"\[\s*ModelBinder(?:Attribute)?\s*\(\s*(?:BinderType\s*=\s*)?typeof\s*\(\s*([\w.]+)|new\s+BinderTypeModelBinder\s*\(\s*typeof\s*\(\s*([\w.]+)",
+     "model-binder", "atributo"),
+    (r"\.Ha(?:s|ve)Conversion\s*(?:<\s*([A-Z][\w.]*)|\(\s*(?:new\s+|typeof\s*\(\s*)([\w.]+))", "conversor", "propriedade"),
+    (r"\[\s*JsonConverter(?:Attribute)?\s*\(\s*typeof\s*\(\s*([\w.]+)", "conversor", "atributo"),
+    (r"\.Converters\.Add\s*\(\s*new\s+([\w.]+)", "conversor", "global"),
 ]
+
+# Uso direto: `new X(` ou `typeof(X)` fora do arquivo do próprio tipo prova que o transversal vive mesmo sem
+# `Add*/Use*` — conversor passado por argumento ou em coleção, `ItemConverterType = typeof(X)`, binder instanciado.
+RE_USO_DIRETO = re.compile(r"\bnew\s+(?:\w+\.)*([A-Z]\w*)\s*[({<]|\btypeof\s*\(\s*(?:\w+\.)*([A-Z]\w*)\s*[)<]")
+RE_ARQUIVO_TESTE = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)[^/]*\.Tests?/|(?-i:Tests?\.cs)$", re.I)
+
+# MediatR registra por varredura (AddMediatR → RegisterServicesFromAssembly…) tudo que implementa estas
+# interfaces — direto ou por uma base do próprio repositório (AggregateHandlerBase<T> : IRequestHandler<T, R>).
+INTERFACES_MEDIATR = frozenset({
+    "IRequestHandler", "INotificationHandler", "IStreamRequestHandler", "IPipelineBehavior", "IStreamPipelineBehavior",
+    "IRequestPreProcessor", "IRequestPostProcessor", "IRequestExceptionHandler", "IRequestExceptionAction",
+})
 
 # O que o MECANISMO faz, independentemente de quem o escreveu. A presença do transversal sozinha não
 # avisa que um ValidationBehavior interrompe o fluxo com 400 antes do handler: o efeito sim. O efeito
 # específico daquele código (que regra valida, o que o filtro filtra) continua sendo anotação (§5).
 EFEITO_TRANSVERSAL = {
     "pipeline": "roda em todo Send/Publish, antes e depois do handler: pode validar e interromper (400) antes dele, "
-                "abrir transação, logar ou repetir",
+                "abrir transação, logar, repetir ou engolir a exceção e devolver resposta (IRequestExceptionHandler)",
     "middleware": "roda em toda requisição, na ordem de registro: pode responder sozinho e o endpoint nem roda",
     "filtro": "envolve a ação do controller: pode curto-circuitar, trocar a resposta ou engolir a exceção",
     "filtro-endpoint": "envolve o endpoint mínimo: pode validar, curto-circuitar ou trocar a resposta",
@@ -1286,8 +1368,9 @@ def _consultas_codigo():
 
 
 def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[dict, dict, list]:
-    """(índices por entidade, DbSets, navegações de coleção) lidos do snapshot do EF, da configuração, de atributos,
-    de migrações, dos .sql e das propriedades `ICollection<Item> Itens` das classes."""
+    """(índices por entidade — com o filtro de cada índice e os HasQueryFilter —, DbSets, navegações de coleção) lidos do
+    snapshot do EF, da configuração, de atributos, de migrações (inclusive o SQL bruto delas), dos .sql e das
+    propriedades `ICollection<Item> Itens` das classes."""
     modulo = _consultas_codigo()
     if modulo is None:
         return {}, {}, []
@@ -1300,8 +1383,8 @@ def catalogo_de_indices(raiz: Path, mapeaveis: list, inventario: list) -> tuple[
             dbsets.update(modulo.dbsets_do_fonte(texto))
         if "<" in texto and hasattr(modulo, "colecoes_do_fonte"):
             colecoes |= modulo.colecoes_do_fonte(texto)
-        if re.search(r"HasKey|HasIndex|HasAlternateKey|ToTable|HasOne|\[\s*Index\s*\(|\[\s*Key\s*\]|migrationBuilder|BuildModel",
-                     texto):
+        if re.search(r"HasKey|HasIndex|HasAlternateKey|ToTable|HasOne|\[\s*Index\s*\(|\[\s*Key\s*\]|migrationBuilder|BuildModel|"
+                     r"HasQueryFilter", texto):
             entradas += modulo.indices_do_fonte(rel, texto)
     for item in inventario:
         if item["caminho"].lower().endswith(".sql"):
@@ -1351,10 +1434,63 @@ def extrair_registros(rel: str, src: bytes, registros: list):
                                   "trecho": linha.strip()[:140]})
 
 
+def extrair_usos_diretos(rel: str, src: bytes, usos: dict):
+    """Até dois arquivos de produção e dois de teste por tipo, com a primeira linha em que ele é instanciado ou citado por typeof."""
+    lado = "teste" if RE_ARQUIVO_TESTE.search(rel.replace("\\", "/")) else "producao"
+    vistos = set()
+    for i, linha in enumerate(src.decode("utf-8", errors="replace").splitlines(), 1):
+        for m in RE_USO_DIRETO.finditer(linha):
+            nome = m.group(1) or m.group(2)
+            if nome not in vistos:
+                vistos.add(nome)
+                lista = usos.setdefault(nome, {"producao": [], "teste": []})[lado]
+                if len(lista) < 2:
+                    lista.append({"arquivo": rel, "linha": i, "trecho": linha.strip()[:140]})
+
+
+def _uso_direto(n: dict, usos: dict, filhos: dict) -> dict | None:
+    """Prova de uso de um transversal sem registro: herdado por outro tipo, ou `new`/`typeof` fora do próprio corpo
+    (em outro arquivo, ou no mesmo arquivo antes da declaração — o que vem depois pode ser o próprio singleton)."""
+    nome = nome_no_catalogo(n)
+    herdeiros = [f for f in filhos.get(nome, []) if f is not n]
+    if herdeiros:
+        f = herdeiros[0]
+        return {"tipo": "base", "arquivo": f["arquivo"], "linha": f["linha"], "trecho": f"{nome_no_catalogo(f)} : {nome}",
+                "escopo": f"base de {len(herdeiros)} tipo(s) do repositório: a herança é o uso"}
+    achados = usos.get(nome) or {}
+    so_teste = "uso direto SÓ EM TESTE (new/typeof): em produção ninguém registra nem instancia"
+    if RE_ARQUIVO_TESTE.search(n["arquivo"].replace("\\", "/")):
+        so_teste = "uso direto no teste (new/typeof)"
+    for lado, escopo in (("producao", "uso direto (new/typeof), sem registro global"), ("teste", so_teste)):
+        for u in achados.get(lado, []):
+            if u["arquivo"] != n["arquivo"] or u["linha"] < n["linha"]:
+                return {"tipo": "uso-direto", "escopo": escopo, **u}
+    return None
+
+
+def _nomes_das_bases(n: dict) -> set:
+    return {re.sub(r"<.*>", "", str(b)).strip().split(".")[-1] for b in n.get("bases") or []}
+
+
+def _implementadores(nos: list, interfaces: frozenset) -> set:
+    """ids dos tipos que implementam uma das interfaces, direto ou por uma cadeia de bases do catálogo (ponto fixo por nome)."""
+    com_bases = [(n, _nomes_das_bases(n)) for n in nos if n.get("bases")]
+    alcancados = set(interfaces)
+    mudou = True
+    while mudou:
+        mudou = False
+        for n, bases in com_bases:
+            if nome_no_catalogo(n) not in alcancados and bases & alcancados:
+                alcancados.add(nome_no_catalogo(n))
+                mudou = True
+    return {n["id"] for n, bases in com_bases if bases & alcancados}
+
+
 def ligar_registros(cat: dict):
     """liga cada transversal ao(s) ponto(s) onde é registrado; marca os não registrados; ordem = ordem de execução na pipeline.
-    Filtros por atributo em controller/endpoint viram escopo local."""
-    nos = cat["nos"]; regs = cat.get("registros", [])
+    Filtros por atributo em controller/endpoint viram escopo local. Handler do MediatR (direto ou por base) fica ligado à
+    varredura do AddMediatR; hub (achado por grau) nunca é "não registrado"; `new X(`/`typeof(X)` em outro arquivo é uso direto."""
+    nos = cat["nos"]; regs = cat.get("registros", []); usos = cat.pop("usos_diretos", None) or {}
     por_nome = defaultdict(list)
     for n in nos:
         por_nome[nome_no_catalogo(n)].append(n)
@@ -1392,12 +1528,27 @@ def ligar_registros(cat: dict):
             })
     varreduras = [r for r in regs if r["tipo"].startswith("varredura")]
     cat["varreduras"] = varreduras
+    mediatr = [r for r in varreduras if r["tipo"] == "varredura:mediatr"][:1]
+    if mediatr:
+        tratadores = _implementadores(nos, INTERFACES_MEDIATR)
+        for n in nos:
+            if not n.get("registros") and n["id"] in tratadores:
+                n["registros"] = [{"tipo": "varredura:mediatr", "arquivo": mediatr[0]["arquivo"], "linha": mediatr[0]["linha"],
+                                   "escopo": "assembly (varredura)", "trecho": mediatr[0]["trecho"]}]
+    filhos = defaultdict(list)
     for n in nos:
+        for b in _nomes_das_bases(n):
+            filhos[b].append(n)
+    for n in nos:
+        if n.get("transversal") == "hub":
+            continue        # achado por grau: muitos chegam nele, e isso prova uso — "não registrado" seria falso
         if n.get("transversal") and not n.get("registros"):
             v = {"pipeline": "varredura:mediatr", "validacao": "varredura:validadores", "mapeamento": "varredura:automapper"}.get(n["transversal"])
             if v and any(r["tipo"] == v for r in varreduras):
                 n["registros"] = [{"tipo": v, "arquivo": r["arquivo"], "linha": r["linha"], "escopo": "assembly (varredura)", "trecho": r["trecho"]}
                                   for r in varreduras if r["tipo"] == v][:1]
+            elif uso := _uso_direto(n, usos, filhos):
+                n["registros"] = [uso]
             else:
                 n["nao_registrado"] = True
 
@@ -1902,6 +2053,94 @@ def resolver_entrada(cat: dict, termo: str):
         achados = [n["id"] for n in nos
                    if t in chaves_no_catalogo(n) or id_base_no_catalogo(n).endswith("." + t)]
     return sorted(set(achados))
+
+
+GRAU_TRANSVERSAL_CRITICO = 50
+KINDS_MEMBRO = frozenset({"metodo", "construtor", "funcao", "endpoint", "propriedade", "campo", "chamada-http"})
+RE_EVIDENCIA_ANOTACAO = re.compile(r"[\w./\\-]+\.\w{1,6}:\d+")
+
+
+def anotacao_curada(texto: str | None) -> bool:
+    """Anotação que vale como resposta para transversal crítico: cita onde o efeito está (arquivo:linha)."""
+    return bool(texto and RE_EVIDENCIA_ANOTACAO.search(texto))
+
+
+def tipos_e_bases(cat: dict, inicio: list) -> tuple[set, list]:
+    """(ids dos tipos alcançados, transversais entre eles): os tipos de `inicio` (nós; membro conta pelo dono) e as
+    bases de cada um, direto ou herdadas — é na base que mora o try/catch, a transação ou o retry que envolve o fluxo."""
+    ids = {n["id"]: n for n in cat["nos"]}
+    tipos_por_nome = defaultdict(list)
+    for n in cat["nos"]:
+        if n.get("kind") not in KINDS_MEMBRO:
+            tipos_por_nome[nome_no_catalogo(n)].append(n)
+    vistos, achados, pilha = set(), {}, []
+    for n in inicio:
+        if n.get("transversal"):
+            achados[n["id"]] = n
+        tipo = ids.get(dono_no_catalogo(n) or "") if n.get("kind") in KINDS_MEMBRO else n
+        if tipo:
+            pilha.append(tipo)
+    while pilha:
+        tipo = pilha.pop()
+        if tipo["id"] in vistos:
+            continue
+        vistos.add(tipo["id"])
+        if tipo.get("transversal"):
+            achados[tipo["id"]] = tipo
+        for nome in _nomes_das_bases(tipo):
+            pilha += [b for b in tipos_por_nome.get(nome, []) if b["id"] not in vistos]
+    return vistos, sorted(achados.values(), key=lambda n: (-n.get("grau_entrada", 0), n["id"]))
+
+
+def transversais_no_fluxo(cat: dict, passos: list) -> tuple[set, list]:
+    """(tipos alcançados, transversais atravessados): os passos, as bases dos tipos do caminho e, quando o fluxo
+    despacha, os behaviors do pipeline — tudo que roda no caminho sem aparecer como passo."""
+    ids = {n["id"]: n for n in cat["nos"]}
+    por_nome = defaultdict(list)
+    for n in cat["nos"]:
+        if n.get("kind") not in KINDS_MEMBRO:
+            por_nome[nome_no_catalogo(n)].append(n)
+    inicio = []
+    for _, no_id, via, *_ in passos:
+        if no_id in ids:
+            inicio.append(ids[no_id])
+        elif via.startswith("herda"):
+            inicio += por_nome.get(no_id.split(".")[-1], [])
+    tipos, transversais = tipos_e_bases(cat, inicio)
+    if any(via.startswith(("trata", "despacha")) for _, _, via, *_ in passos):
+        ja = {n["id"] for n in transversais}
+        transversais += [n for n in cat["nos"] if n.get("transversal") == "pipeline" and n["id"] not in ja]
+    return tipos, transversais
+
+
+def lacunas_de_transversal(transversais: list, anot: dict) -> list:
+    """Transversais críticos (grau ≥ 50) sem anotação curada: lacuna bloqueante do /reuso que passe por eles."""
+    return [n for n in transversais
+            if n.get("grau_entrada", 0) >= GRAU_TRANSVERSAL_CRITICO and not anotacao_curada(anot.get(n["id"]))]
+
+
+def linhas_transversais_no_fluxo(cat: dict, passos: list, pasta: Path, limite: int = 25) -> list:
+    _, transversais = transversais_no_fluxo(cat, passos)
+    if not transversais:
+        return []
+    anot = anotacoes_por_simbolo(pasta / "anotacoes.md")
+    L = ["", "## Transversais no caminho (rodam sem aparecer como passo; a anotação é a resposta — sem ela, leia o arquivo:linha)"]
+    for t in transversais[:limite]:
+        a = anot.get(t["id"])
+        L.append(f"- `{t['id']}` [{t['transversal']} · grau {t.get('grau_entrada', 0)}] — {t.get('arquivo')}:{t.get('linha')} — "
+                 + (f"anotação: {a}" if a else "**sem anotação**"))
+    if len(transversais) > limite:
+        L.append(f"- … mais {len(transversais) - limite} (harness_transversais)")
+    criticas = lacunas_de_transversal(transversais, anot)
+    if criticas:
+        L += ["", f"## LACUNA BLOQUEANTE — transversal de grau ≥ {GRAU_TRANSVERSAL_CRITICO} sem anotação curada"]
+        L += [f"- `{t['id']}` ({t['transversal']}, grau {t.get('grau_entrada', 0)}) — leia {t.get('arquivo')}:{t.get('linha')} "
+              "(o tipo inteiro: ele envolve todo fluxo que passa por aqui) e grave em `anotacoes.md`: "
+              f"- `{t['id']}` — [transversal] <efeito: o que captura, engole, transaciona, repete ou devolve> "
+              "(<arquivo>:<linha>)" for t in criticas]
+        L.append("Sem essa anotação, o /reuso que passe por aqui não sai de `elaboracao` "
+                 "(`python .harness/requisitos_trabalho.py <slug>` recusa e o portão não deixa gravar `pendente`).")
+    return L
 
 
 def fluxo(cat: dict, origem: str, profundidade: int):
@@ -5656,6 +5895,8 @@ def _main_impl():
             print("\n## Armadilhas no caminho (efeito do mecanismo; não aparecem nos passos acima)")
             for a in armadilhas_fluxo:
                 print(f"- **{a['tipo']}** — {a['arquivo']}:{a['linha']}: {a['efeito']}")
+        for linha in linhas_transversais_no_fluxo(cat, passos_fluxo, pasta):
+            print(linha)
         print("\nO fluxo termina onde o grafo termina: consumidor de tópico em outro repo, reflexão, configuração e SQL não aparecem aqui.")
         return
 
@@ -5765,6 +6006,7 @@ def _main_impl():
         raise RuntimeError(f"estado anterior inválido; nada foi escrito: {exc}") from exc
 
     nos, arestas, registros, hosts, armadilhas = [], [], [], [], []
+    usos_diretos: dict = {}
     inventario, mapeaveis = inventariar_arquivos(raiz)
     total_inventario = len(inventario)
     fontes_mapeadas = sum(item["estado"] == "mapeado" for item in inventario)
@@ -5781,6 +6023,7 @@ def _main_impl():
             extrair_cs(p, rel, src, nos, arestas, tree=tree)
             faixas_por_arquivo[rel] = (inicio_nos, len(nos), inicio_arestas, len(arestas))
             extrair_registros(rel, src, registros)
+            extrair_usos_diretos(rel, src, usos_diretos)
             extrair_armadilhas(rel, src, armadilhas)
         elif lang == "py":
             extrair_python(p, rel, src, nos, arestas, tree=tree)
@@ -5814,7 +6057,8 @@ def _main_impl():
                item["metricas_ast"] for item in inventario
                if item["estado"] in {"mapeado", "suspeito"}
            ]),
-           "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts, "armadilhas": armadilhas}
+           "nos": nos, "arestas": arestas, "registros": registros, "hosts": hosts, "armadilhas": armadilhas,
+           "usos_diretos": usos_diretos}
     cat["indices"], cat["dbsets"], cat["colecoes"] = catalogo_de_indices(raiz, mapeaveis, inventario)
     _registrar_progresso("casando chamadas HTTP com endpoints", forcar=True)
     cat["http_casadas"] = juntar_http(nos, arestas)
@@ -5834,6 +6078,7 @@ def _main_impl():
                    for t in declarados)
 
     arestas[:] = [a for a in arestas if not (a["tipo"] == "despacha" and polimorfico(a["para"]))]
+    arestas += tratados_pela_cadeia_generica(nos, arestas)
     tratadores = defaultdict(list)
     for a in arestas:
         if a["tipo"] == "trata":

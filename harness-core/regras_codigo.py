@@ -75,7 +75,19 @@ DETECTORES = {
                      "os dois deixa o banco e a mensagem divergentes",
     "transacao-com-retry": "BeginTransaction manual com EnableRetryOnFailure, fora de CreateExecutionStrategy().Execute: "
                            "o EF lança InvalidOperationException",
+    "catch-morto-em-agregado": "catch de exceção de persistência (DbUpdateException, DbUpdateConcurrencyException, exceção "
+                               "do provedor) cujo try só despacha um agregado (`_mediator.Send(<X>Aggregate…)`): o handler "
+                               "base que captura a exceção e devolve nulo faz o catch — e o retry dentro dele — nunca rodar",
+    "mock-agregado-lanca": "teste que faz o mediator lançar ao receber um agregado (Moq Setup/SetupSequence com Throws/"
+                           "ThrowsAsync, NSubstitute Arg.Any com Throws ou When…Do(throw), FakeItEasy A<…>._ com Throws, "
+                           "Returns(Task.FromException…)): prova um caminho que a implementação real nunca toma",
+    "chave-unica-sob-filtro": "leitura ou gravação em lote pela chave de um índice único (First/Single/Any/Count/"
+                              "ExecuteUpdate/ExecuteDelete…) de entidade cujo HasQueryFilter restringe além do escopo do "
+                              "índice, sem IgnoreQueryFilters(): a linha que bloqueia a unicidade fica invisível e o INSERT "
+                              "estoura o índice (23505, 2601/2627)",
 }
+# Detectores que só leem arquivo de teste (o validador os mede nos testes da lista; os outros, só na produção).
+DETECTORES_DE_TESTE = ("mock-agregado-lanca",)
 # Sufixos de papel que a inferência agrupa; o mais longo que casar decide (CommandHandler antes de Handler).
 SUFIXOS_PAPEL = ["CommandHandler", "QueryHandler", "DomainEventHandler", "IntegrationEventHandler", "EventHandler",
                  "NotificationHandler", "Handler", "Command", "Query", "DomainEvent", "IntegrationEvent", "Event",
@@ -100,6 +112,9 @@ CONFIG_PADRAO = {
     "broker_receptores": ["bus", "publishendpoint", "sendendpoint", "producer", "produtor", "topic", "topico", "queue",
                           "fila", "sns", "sqs", "servicebus", "kafka", "rabbit", "channel", "canal", "cappublisher",
                           "eventbus", "mensageria", "broker"],
+    "agregado_sufixos": ["Aggregate", "Agregado"],
+    "persistencia_excecoes": ["DbUpdateException", "DbUpdateConcurrencyException", "DbException", "PostgresException",
+                              "NpgsqlException", "SqlException", "MySqlException", "OracleException", "SqliteException"],
 }
 BROKER_METODOS = {"Publish", "PublishAsync", "Send", "SendAsync", "Produce", "ProduceAsync", "BasicPublish",
                   "BasicPublishAsync", "SendMessageAsync", "SendMessagesAsync", "PublishBatch", "PublishBatchAsync",
@@ -334,6 +349,7 @@ def config_regras(config: dict | None, raiz: Path | None = None) -> dict:
     cfg = {chave: list(proprio.get(chave, padrao)) for chave, padrao in CONFIG_PADRAO.items()}
     if raiz is not None:
         cfg["_fatos"] = fatos_do_repositorio(raiz)
+        cfg["_raiz"] = str(Path(raiz).resolve())
     return cfg
 
 
@@ -730,11 +746,225 @@ def _sql_montado(no, src: bytes, ef6: bool) -> str | None:
     return f"{nome} com SQL montado por {forma}: {conserto}" if forma else None
 
 
+# ---------------------------------------------------------------- despacho de agregado (catch morto, mock que lança)
+LANCADORES_DE_MOCK = {"Throws", "ThrowsAsync", "ThrowsForAnyArgs", "ThrowsAsyncForAnyArgs"}
+DEVOLVEDORES_DE_MOCK = {"Returns", "ReturnsAsync", "ReturnsLazily", "ReturnsForAnyArgs", "Do"}
+RE_DEVOLVE_FALHA = re.compile(r"\bFromException\b|\bthrow\b")
+RE_LOG = re.compile(r"(?i)(^|[._])log")
+
+
+def _desembrulhar(no):
+    """`await x`, `(x)` e `r = x` → x."""
+    while no is not None and no.type in ("await_expression", "parenthesized_expression", "assignment_expression"):
+        no = no.child_by_field_name("right") if no.type == "assignment_expression" else \
+            (no.named_children[-1] if no.named_children else None)
+    return no
+
+
+def _sem_configure_await(no, src: bytes):
+    while no is not None and no.type == "invocation_expression":
+        funcao = no.child_by_field_name("function")
+        if funcao is None or funcao.type != "member_access_expression" or \
+                _texto(funcao.child_by_field_name("name"), src) != "ConfigureAwait":
+            return no
+        no = _desembrulhar(funcao.child_by_field_name("expression"))
+    return no
+
+
+def _tipo_da_variavel(metodo, nome: str, src: bytes) -> str:
+    """Tipo que a sintaxe prova para a variável local ou o parâmetro `nome` (declarado ou `= new T(...)`)."""
+    if metodo is None:
+        return ""
+    for no in _nos(metodo):
+        if no.type == "parameter" and _texto(no.child_by_field_name("name"), src) == nome:
+            return _texto(no.child_by_field_name("type"), src)
+        if no.type == "variable_declaration":
+            for decl in (c for c in no.children if c.type == "variable_declarator"):
+                if _texto(decl.child_by_field_name("name"), src) != nome:
+                    continue
+                tipo = _texto(no.child_by_field_name("type"), src)
+                if tipo != "var":
+                    return tipo
+                valor = next((c for c in decl.children if c.type == "object_creation_expression"), None)
+                return _texto(valor.child_by_field_name("type"), src) if valor is not None else ""
+    return ""
+
+
+def _e_agregado(tipo: str, sufixos: list[str]) -> bool:
+    nome = _nome_simples(tipo)
+    return bool(nome) and any(nome.endswith(s) and nome != s for s in sufixos)
+
+
+def _despacho_de_agregado(expressao, src: bytes, cfg: dict, metodo) -> str | None:
+    """`await _mediator.Send(new XAggregate…, ct)` (com ConfigureAwait, atribuição ou return) → 'Send(XAggregate)'."""
+    no = _sem_configure_await(_desembrulhar(expressao), src)
+    if no is None or no.type != "invocation_expression":
+        return None
+    funcao = no.child_by_field_name("function")
+    if funcao is None or funcao.type != "member_access_expression":
+        return None
+    nome_no = funcao.child_by_field_name("name")
+    nome = re.sub(r"<.*$", "", _texto(nome_no, src))
+    receptor = _texto(funcao.child_by_field_name("expression"), src).split(".")[-1]
+    if nome not in ("Send", "SendAsync") or not RE_MENSAGEIRO.search(receptor):
+        return None
+    genericos = re.findall(r"<\s*([\w.]+)\s*>", _texto(nome_no, src))
+    lista = no.child_by_field_name("arguments")
+    argumento = next((c for c in (lista.named_children if lista is not None else []) if c.type == "argument"), None)
+    valor = argumento.named_children[-1] if argumento is not None and argumento.named_children else None
+    tipo = ""
+    if valor is not None and valor.type == "object_creation_expression":
+        tipo = _texto(valor.child_by_field_name("type"), src)
+    elif valor is not None and valor.type == "identifier":
+        tipo = _tipo_da_variavel(metodo, _texto(valor, src), src)
+    elif valor is not None and valor.type == "cast_expression":
+        tipo = _texto(valor.child_by_field_name("type"), src)
+    candidatos = [tipo] + genericos
+    achado = next((t for t in candidatos if _e_agregado(t, cfg.get("agregado_sufixos") or [])), None)
+    return f"{nome}({_nome_simples(achado)})" if achado else None
+
+
+def _neutro(instrucao, src: bytes, cfg: dict) -> bool:
+    """Instrução que não lança exceção de persistência: log, return/break/continue vazios, flag com literal,
+    montagem do próprio agregado."""
+    t = instrucao.type
+    if t in ("break_statement", "continue_statement", "empty_statement"):
+        return True
+    if t == "return_statement":
+        return not instrucao.named_children
+    if t == "expression_statement" and instrucao.named_children:
+        expressao = instrucao.named_children[0]
+        if expressao.type == "assignment_expression":
+            direita = expressao.child_by_field_name("right")
+            return direita is not None and direita.type.endswith("literal")
+        if expressao.type == "invocation_expression":
+            funcao = expressao.child_by_field_name("function")
+            alvo = funcao.child_by_field_name("expression") if funcao is not None and \
+                funcao.type == "member_access_expression" else None
+            return alvo is not None and bool(RE_LOG.search(_texto(alvo, src)))
+    if t == "local_declaration_statement":
+        valores = [c for d in _nos(instrucao) if d.type == "variable_declarator" for c in d.children
+                   if c.type.endswith("expression")]
+        return bool(valores) and all(v.type == "object_creation_expression" and not any(
+            n.type == "invocation_expression" for n in _nos(v)) and _e_agregado(
+            _texto(v.child_by_field_name("type"), src), cfg.get("agregado_sufixos") or []) for v in valores)
+    return False
+
+
+def _so_despacha_agregado(bloco, src: bytes, cfg: dict, metodo) -> str | None:
+    """O despacho, quando o bloco do try só despacha agregado (e faz o que não lança: log, montar o agregado)."""
+    despachos = []
+    for instrucao in (c for c in bloco.named_children if c.type != "comment"):
+        expressao = None
+        if instrucao.type in ("expression_statement", "return_statement") and instrucao.named_children:
+            expressao = instrucao.named_children[0]
+        elif instrucao.type == "local_declaration_statement":
+            declaradores = [d for d in _nos(instrucao) if d.type == "variable_declarator"]
+            valores = [c for c in (declaradores[0].children if len(declaradores) == 1 else [])
+                       if c.type.endswith("expression")]
+            expressao = valores[0] if valores else None
+        despacho = _despacho_de_agregado(expressao, src, cfg, metodo) if expressao is not None else None
+        if despacho:
+            despachos.append(despacho)
+        elif not _neutro(instrucao, src, cfg):
+            return None
+    return despachos[0] if despachos else None
+
+
+def _excecao_de_persistencia(clausula, src: bytes, cfg: dict) -> str | None:
+    """A exceção de persistência que o catch captura (pelo tipo ou pelo `when … is X`); None se não for dessas."""
+    nomes = cfg.get("persistencia_excecoes") or []
+    declaracao = next((c for c in clausula.children if c.type == "catch_declaration"), None)
+    tipo = _nome_simples(_texto(declaracao.child_by_field_name("type"), src)) if declaracao is not None else ""
+    if tipo in nomes:
+        return tipo
+    filtro = next((c for c in clausula.children if c.type == "catch_filter_clause"), None)
+    if tipo in ("", "Exception") and filtro is not None:
+        citada = next((n for n in nomes if re.search(rf"\b{n}\b", _texto(filtro, src))), None)
+        if citada:
+            return f"{tipo or 'Exception'} when … {citada}"
+    return None
+
+
+def _re_send_de_agregado_no_mock(sufixos: list[str]):
+    alternativas = "|".join(re.escape(s) for s in sufixos) or "Aggregate"
+    casador = (r"(?:It\s*\.\s*(?:IsAny|Is)|Arg\s*\.\s*(?:Compat\s*\.\s*)?(?:Any|Is)|A)\s*<\s*"
+               rf"(?P<tipo>[\w.]*(?:{alternativas}))\s*>")
+    return re.compile(r"\.\s*Send(?:Async)?\s*(?:<[^>()]*>)?\s*\(\s*" + casador)
+
+
+def _mock_de_agregado_que_lanca(no, src: bytes, cfg: dict) -> str | None:
+    funcao = no.child_by_field_name("function")
+    if funcao is None or funcao.type != "member_access_expression":
+        return None
+    nome = re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src))
+    argumentos = _texto(no.child_by_field_name("arguments"), src)
+    if nome not in LANCADORES_DE_MOCK and not (nome in DEVOLVEDORES_DE_MOCK and RE_DEVOLVE_FALHA.search(argumentos)):
+        return None
+    receptor = _texto(funcao.child_by_field_name("expression"), src)
+    if nome == "Do" and not re.search(r"\bWhen\s*\(", receptor):
+        return None
+    sufixos = cfg.get("agregado_sufixos") or []
+    casou = _re_send_de_agregado_no_mock(sufixos).search(receptor)
+    tipo = casou.group("tipo") if casou else None
+    if tipo is None:  # Send(agregado, …) com a variável declarada no teste
+        variavel = re.search(r"\.\s*Send(?:Async)?\s*(?:<[^>()]*>)?\s*\(\s*(\w+)\s*[,)]", receptor)
+        declarado = _tipo_da_variavel(_metodo_que_contem(no), variavel.group(1), src) if variavel else ""
+        tipo = declarado if _e_agregado(declarado, sufixos) else None
+    if tipo is None:
+        return None
+    return f"mediator lança ao receber {_nome_simples(tipo)} ({nome}): o handler real engole a exceção e nunca lança"
+
+
+# ---------------------------------------------------------------- chave única sob filtro global
+_INDICES: dict[tuple, tuple[dict, dict]] = {}
+
+
+def _indices_do_repositorio(cfg: dict) -> tuple[dict, dict]:
+    """(DbSets, índices conhecidos com o filtro de cada índice e os HasQueryFilter) do catálogo + informados.
+
+    Lido uma vez por geração do catálogo e dos informados (o servidor MCP vive mais que uma extração)."""
+    if "_indices" in cfg:
+        return cfg["_indices"]
+    raiz = cfg.get("_raiz")
+    if not raiz:
+        return {}, {}
+    import consultas_codigo
+    pasta = Path(raiz) / ".harness"
+    marca = tuple((pasta / nome).stat().st_mtime_ns if (pasta / nome).exists() else 0
+                  for nome in ("catalogo.json", consultas_codigo.ARQUIVO_INFORMADOS))
+    if (raiz, marca) not in _INDICES:
+        try:
+            catalogo = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            catalogo = {}
+        _INDICES[(raiz, marca)] = (catalogo.get("dbsets") or {}, consultas_codigo.indices_conhecidos(catalogo, pasta))
+    return _INDICES[(raiz, marca)]
+
+
+def _chaves_sob_filtro(texto: str, cfg: dict) -> list[tuple[int, str]]:
+    import consultas_codigo
+    dbsets, conhecidos = _indices_do_repositorio(cfg)
+    if not any(info.get("filtros_globais") for info in conhecidos.values()):
+        return []
+    achados = {}
+    for consulta in consultas_codigo.consultas(texto, dbsets):
+        mensagem = consultas_codigo.chave_sob_filtro(consulta, conhecidos)
+        if mensagem:
+            achados.setdefault(consulta["linha"], mensagem)
+    return sorted(achados.items())
+
+
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
              tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
     from estrutura_codigo import _parser
     cfg = cfg or config_regras(None)
+    teste = bool(RE_TESTE_ARQUIVO.search(caminho.replace("\\", "/")))
+    if (detector in DETECTORES_DE_TESTE) != teste:
+        return []  # mock só existe no teste; o resto da régua é da produção
+    if detector == "chave-unica-sob-filtro":
+        return [(linha, trecho[:240]) for linha, trecho in _chaves_sob_filtro(texto, cfg)]
     src = texto.encode("utf-8")
     raiz = _parser("cs").parse(src).root_node
     composicao = bool(RE_COMPOSICAO.search(caminho.replace("\\", "/")))
@@ -743,7 +973,6 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
     def achar(no, trecho: str | None = None):
         achados.setdefault(no.start_point, (trecho or _texto(no, src)).replace("\n", " ")[:120])
 
-    teste = bool(RE_TESTE_ARQUIVO.search(caminho.replace("\\", "/")))
     fatos = cfg.get("_fatos") or {}
     if detector in DETECTORES_DE_TOKEN and (teste or composicao):
         return []
@@ -905,6 +1134,18 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         elif detector == "sql-concatenado" and t in ("invocation_expression", "object_creation_expression",
                                                      "assignment_expression"):
             problema = _sql_montado(no, src, ef6)
+            if problema:
+                achar(no, problema)
+        elif detector == "catch-morto-em-agregado" and t == "try_statement":
+            corpo = no.child_by_field_name("body")
+            despacho = _so_despacha_agregado(corpo, src, cfg, _metodo_que_contem(no)) if corpo is not None else None
+            for clausula in (c for c in no.children if c.type == "catch_clause") if despacho else ():
+                capturada = _excecao_de_persistencia(clausula, src, cfg)
+                if capturada:
+                    achar(clausula, f"catch ({capturada}) em volta de {despacho}: o handler base engole a exceção — "
+                                    "nunca roda")
+        elif detector == "mock-agregado-lanca" and t == "invocation_expression":
+            problema = _mock_de_agregado_que_lanca(no, src, cfg)
             if problema:
                 achar(no, problema)
         elif detector == "region" and t == "preproc_region":

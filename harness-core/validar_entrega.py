@@ -187,6 +187,16 @@ EXCECOES = ("reforma-adiada", "dry-coincidente", "consulta-aceita")
 RE_REGRA_ADIADA = re.compile(r"regra-adiada:([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
 
 
+def requisitos_de_estado(pasta: Path, slug: str) -> list[str]:
+    """Bugfix sem `## Causa raiz` com `símbolo@hash` e sem `porta:` não se implementa (o portão já não o deixa ser
+    aprovado; aqui vale para quem aprovou à mão ou antes da regra, e para o Kiro, que não tem o portão)."""
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    if not caminho.is_file():
+        return []
+    conferir = getattr(_arvore(), "lacunas_estruturais", None)
+    return conferir(caminho.read_text(encoding="utf-8", errors="replace")) if conferir else []
+
+
 def arquivos_autorizados(pasta: Path, slug: str) -> list[str]:
     """Lista fechada do dossiê, a mesma seção que o portão de escrita usa.
 
@@ -539,6 +549,107 @@ def rastreio_criterios(raiz: Path, pasta: Path, slug: str, testes: list[str]) ->
     if fora_ears:
         notas.append(f"rastreio: critério(s) fora do formato EARS (QUANDO … O SISTEMA DEVE …): {', '.join(fora_ears)}")
     return sem_teste, notas
+
+
+# ---------------------------------------------------------------- bugfix de persistência: banco real ou NÃO EXECUTADO
+# Mock não prova índice único, filtro global, transação nem concorrência: o banco é quem decide. Sinal no código que o
+# bugfix muda (linhas do diff) ou na causa raiz / nos critérios do trabalho.
+RE_PERSISTENCIA_CODIGO = re.compile(
+    r"\b(?:DbUpdateException|DbUpdateConcurrencyException|PostgresException|NpgsqlException|SqlException|MySqlException|"
+    r"HasQueryFilter|IgnoreQueryFilters|IsUnique|HasAlternateKey|HasFilter|IsConcurrencyToken|IsRowVersion|RowVersion|"
+    r"ConcurrencyCheck|BeginTransaction(?:Async)?|TransactionScope|IDbContextTransaction|UseTransaction|"
+    r"CreateExecutionStrategy|EnableRetryOnFailure)\b")
+RE_PERSISTENCIA_TEXTO = re.compile(
+    RE_PERSISTENCIA_CODIGO.pattern + r"|\b(?:23505|23503|23P01|40001|40P01|2601|2627|1205)\b|\b(?:IX|UX|UK|AK)_\w+|"
+    r"(?i:[íi]ndices?\s+[úu]nicos?|unique\s+(?:index|constraint|key|violation)|unicidade|filtros?\s+globa(?:l|is)|"
+    r"query\s+filter|concorr[êe]ncia|concurrency|deadlock|transa[çc](?:[ãa]o|[õo]es)\s+(?:de|do|no|com\s+o)\s+banco|"
+    r"database\s+transaction)")
+RE_BANCO_REAL = re.compile(
+    r"Testcontainers|\b(?:PostgreSql|MsSql|MySql|MariaDb|Oracle)(?:Container|Builder)\b|"
+    r"\.Use(?:Npgsql|SqlServer|MySql|Sqlite|Oracle)\s*\(|\bNpgsqlConnection\b|\bnew\s+SqlConnection\b|\bRespawn(?:er)?\b|"
+    r"\b(?:IClassFixture|ICollectionFixture)\s*<\s*\w*(?:Db|Database|Banco|Postgres|Sql|Container|Integra)\w*\s*>|"
+    r"\[Collection\(\s*\"[^\"]*(?:Db|Database|Banco|Postgres|Sql|Integra)[^\"]*\"\s*\)\]|"
+    r":\s*\w*(?:Integration|Integracao|Database|Banco)\w*(?:Base|Test|Tests|Fixture)\b")
+RE_PROVEDOR_EXPLICITO = re.compile(r"Testcontainers|Container\b|\.Use(?:Npgsql|SqlServer|MySql|Sqlite|Oracle)\s*\(")
+RE_CAMINHO_INTEGRACAO = re.compile(r"(?i)integra(?:tion|cao|ção)")
+RE_NAO_EXECUTADO = re.compile(r"N[ÃA]O\s+EXECUTADO", re.IGNORECASE)
+
+
+def _linhas_mudadas(anterior: str | None, atual: str) -> str:
+    import difflib
+    if anterior is None:
+        return atual
+    return "\n".join(l[1:] for l in difflib.unified_diff(anterior.splitlines(), atual.splitlines(), lineterm="", n=0)
+                     if l[:1] in "+-" and not l.startswith(("+++", "---")))
+
+
+def persistencia_do_bugfix(raiz: Path, pasta: Path, slug: str, producao: list[str]) -> list[str]:
+    """Sinais de que o bugfix toca persistência (índice único, filtro global, transação, concorrência) na causa raiz,
+    nos critérios ou nas linhas que ele muda na produção autorizada; vazio quando não toca ou não é bugfix."""
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho.is_file() else ""
+    arvore = _arvore()
+    if not texto or arvore.tipo_do_trabalho(texto) != "bugfix":
+        return []
+    sinais = [m.group(0) for m in RE_PERSISTENCIA_TEXTO.finditer(arvore.secao_inteira(texto, "Causa raiz"))]
+    sinais += [m.group(0) for _, t in criterios_de_aceite(pasta, slug) for m in RE_PERSISTENCIA_TEXTO.finditer(t)]
+    for rel in producao:
+        alvo = resolver(rel, raiz)
+        if rel.endswith(".cs") and alvo.exists():
+            mudou = _linhas_mudadas(versao_no_head(raiz, rel), alvo.read_text(encoding="utf-8-sig", errors="replace"))
+            sinais += [m.group(0) for m in RE_PERSISTENCIA_CODIGO.finditer(mudou)]
+    return list(dict.fromkeys(sinais))
+
+
+def teste_com_banco_real(rel: str, texto: str) -> bool:
+    """O arquivo de teste fala com um banco de verdade: contêiner, provedor relacional, fixture ou base de integração.
+    O provedor em memória do EF não conta (não tem índice único, filtro parcial nem transação)."""
+    real = bool(RE_BANCO_REAL.search(texto)) or bool(RE_CAMINHO_INTEGRACAO.search(rel))
+    return real and ("UseInMemoryDatabase" not in texto or bool(RE_PROVEDOR_EXPLICITO.search(texto)))
+
+
+def criterios_sem_banco_real(raiz: Path, pasta: Path, slug: str, testes: list[str],
+                             sinais: list[str]) -> tuple[list[str], list[str]]:
+    """(critérios de persistência fechados só por mock, notas). Critério de persistência: o que fala de índice único,
+    filtro global, transação ou concorrência; se nenhum fala, ao menos um critério precisa do banco real."""
+    criterios = list({i: (i, t) for atual in _GRUPO.get(slug, [slug]) for i, t in criterios_de_aceite(pasta, atual)}.values())
+    if not criterios:
+        return [], []
+    cita = lambda i, t: re.search(rf"(?<![\w-]){re.escape(i)}(?![\w])", t) is not None
+    literais_reais = []
+    for rel in testes:
+        try:
+            texto = resolver(rel, raiz).read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if teste_com_banco_real(rel, texto):
+            literais_reais.append(" ".join(m.group(0) for m in re.finditer(r"\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`", texto)))
+    reais = " ".join(literais_reais)
+    caminho = pasta / "trabalhos" / f"{slug}.md"
+    linhas = caminho.read_text(encoding="utf-8", errors="replace").splitlines() if caminho.is_file() else []
+    declarados = [l.strip() for l in linhas if RE_NAO_EXECUTADO.search(l)]
+    notas = [f"banco real: bugfix de persistência ({', '.join(sinais[:6])})"]
+    de_persistencia = [i for i, t in criterios if RE_PERSISTENCIA_TEXTO.search(t)]
+    if not de_persistencia:  # nenhum critério fala de persistência: ao menos um precisa do banco
+        cobertos = [i for i, _ in criterios if cita(i, reais)]
+        declaracao = next((l for l in declarados if any(cita(i, l) for i, _ in criterios)), None)
+        if cobertos:
+            notas.append(f"banco real: {', '.join(cobertos)} com teste autorizado que fala com o banco")
+        elif declaracao:
+            notas.append(f"ATENÇÃO — critério fechado SEM banco real, NÃO EXECUTADO declarado: {declaracao[:200]}")
+        else:
+            return [f"nenhum critério ({', '.join(i for i, _ in criterios)})"], notas
+        return [], notas
+    faltam = []
+    for i in de_persistencia:
+        declaracao = next((l for l in declarados if cita(i, l)), None)
+        if cita(i, reais):
+            notas.append(f"banco real: {i} com teste autorizado que fala com o banco")
+        elif declaracao:
+            notas.append(f"ATENÇÃO — {i} fechado SEM banco real, NÃO EXECUTADO declarado: {declaracao[:200]}")
+        else:
+            faltam.append(i)
+    return faltam, notas
 
 
 SECAO_CONTRATO_ERRO = re.compile(r"^[#\s>*-]*\**\s*Contrato\s+de\s+erro\b.*?$(.*?)(?=^\s*#|\Z)",
@@ -1287,8 +1398,10 @@ def nos_do_catalogo(pasta: Path) -> list[dict] | None:
 
 
 def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
-                    excecoes: dict[str, set[str]] | None = None) -> tuple[list[dict], list[str]]:
-    """Violações de estrutura nos arquivos de produção autorizados, e as notas do que foi avaliado como."""
+                    excecoes: dict[str, set[str]] | None = None,
+                    testes: list[str] | None = None) -> tuple[list[dict], list[str]]:
+    """Violações de estrutura nos arquivos de produção autorizados, e as notas do que foi avaliado como. Nos testes
+    autorizados, só as regras de arquitetura de detector de teste (mock que prova o impossível)."""
     if config.get("estrutura") is False:
         return [], ["estrutura: desligada em validacao.json"]
     estrutura_codigo = _estrutura()
@@ -1314,6 +1427,42 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
                      for tipo, caminhos in excecoes.items() if tipo.startswith("regra-adiada:")}
     regras_nao_piora: list[str] = []
     regime_mantidas: list[str] = []
+    de_teste = set(getattr(regras_codigo, "DETECTORES_DE_TESTE", ())) if regras_codigo else set()
+    por_id = {r["id"]: r for r in regras_ativas}
+
+    def medir_regras(rel: str, alvo: Path, atual: str, anterior: str | None, lista: list[dict]) -> None:
+        """Regras de arquitetura decididas pelo humano: novo ou tocado, o arquivo inteiro; regime não piora e regra
+        adiada só não podem aumentar as ocorrências."""
+        nonlocal violacoes
+        por_regra = regras_codigo.violacoes(atual, rel, lista, cfg_regras, tipos_solucao) if lista else {}
+        com_regime = anterior is not None and any(r.get("regime") == "nao-piora" for r in lista)
+        antes_por_regra = (regras_codigo.violacoes(anterior, rel, lista, cfg_regras, tipos_solucao)
+                           if por_regra and anterior is not None and (
+                               com_regime or any(normalizar(rel) in a for a in adiadas_regra.values()))
+                           else {})
+        for id_regra, ocorrencias in por_regra.items():
+            regra = por_id[id_regra]
+            adiada = normalizar(rel) in adiadas_regra.get(id_regra, set())
+            if adiada or (anterior is not None and regra.get("regime") == "nao-piora"):
+                antes_n = len(antes_por_regra.get(id_regra, []))
+                if adiada:
+                    regras_nao_piora.append(f"{rel} ({id_regra})")
+                else:
+                    regime_mantidas.append(f"{rel} ({id_regra}: {min(antes_n, len(ocorrencias))})")
+                if len(ocorrencias) > antes_n:
+                    motivo = "adiada por decisão humana" if adiada else "em regime não piora"
+                    violacoes.append({"arquivo": alvo, "linha": ocorrencias[-1][0],
+                                      "titulo": f"regra {id_regra} {motivo} piorou: {antes_n} → "
+                                                f"{len(ocorrencias)} ocorrência(s) ({regra['titulo']}) — conserto: "
+                                                f"{regra['conserto']}"})
+                continue
+            violacoes += [{"arquivo": alvo, "linha": linha,
+                           "titulo": f"regra {id_regra} ({regra['titulo']}): {trecho} — conserto: {regra['conserto']}"}
+                          for linha, trecho in ocorrencias]
+
+    regras_de_producao = [r for r in regras_ativas if r.get("detector") not in de_teste]
+    regras_de_teste = [r for r in regras_ativas if r.get("detector") in de_teste]
+    testes_medidos = 0
     try:
         for rel in producao:
             alvo = resolver(rel, raiz)
@@ -1334,34 +1483,17 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
             entregas.append({"rel": rel, "agora": agora, "antes": antes, "reformar": reformar,
                              "isento": normalizar(rel) in isentos_dry})
             violacoes += [{"arquivo": alvo, "linha": v["linha"], "titulo": v["titulo"]} for v in achadas]
-            # regras de arquitetura decididas pelo humano: mesmo regime — novo ou tocado, o arquivo inteiro
-            por_regra = (regras_codigo.violacoes(atual, rel, regras_ativas, cfg_regras, tipos_solucao)
-                         if regras_ativas else {})
-            com_regime = anterior is not None and any(r.get("regime") == "nao-piora" for r in regras_ativas)
-            antes_por_regra = (regras_codigo.violacoes(anterior, rel, regras_ativas, cfg_regras, tipos_solucao)
-                               if por_regra and anterior is not None and (
-                                   com_regime or any(normalizar(rel) in a for a in adiadas_regra.values()))
-                               else {})
-            por_id = {r["id"]: r for r in regras_ativas}
-            for id_regra, ocorrencias in por_regra.items():
-                regra = por_id[id_regra]
-                adiada = normalizar(rel) in adiadas_regra.get(id_regra, set())
-                if adiada or (anterior is not None and regra.get("regime") == "nao-piora"):
-                    antes_n = len(antes_por_regra.get(id_regra, []))
-                    if adiada:
-                        regras_nao_piora.append(f"{rel} ({id_regra})")
-                    else:
-                        regime_mantidas.append(f"{rel} ({id_regra}: {min(antes_n, len(ocorrencias))})")
-                    if len(ocorrencias) > antes_n:
-                        motivo = "adiada por decisão humana" if adiada else "em regime não piora"
-                        violacoes.append({"arquivo": alvo, "linha": ocorrencias[-1][0],
-                                          "titulo": f"regra {id_regra} {motivo} piorou: {antes_n} → "
-                                                    f"{len(ocorrencias)} ocorrência(s) ({regra['titulo']}) — conserto: "
-                                                    f"{regra['conserto']}"})
-                    continue
-                violacoes += [{"arquivo": alvo, "linha": linha,
-                               "titulo": f"regra {id_regra} ({regra['titulo']}): {trecho} — conserto: {regra['conserto']}"}
-                              for linha, trecho in ocorrencias]
+            medir_regras(rel, alvo, atual, anterior, regras_de_producao)
+        for rel in (testes or []) if regras_de_teste else []:
+            alvo = resolver(rel, raiz)
+            if not rel.lower().endswith(".cs") or not alvo.exists():
+                continue
+            atual = alvo.read_text(encoding="utf-8-sig", errors="replace")
+            anterior = versao_no_head(raiz, rel)
+            if estrutura_codigo.intocado(atual, anterior):
+                continue
+            testes_medidos += 1
+            medir_regras(rel, alvo, atual, anterior, regras_de_teste)
     except estrutura_codigo.SemParser as exc:
         return [], [f"estrutura: não avaliada ({exc})"]
     notas = []
@@ -1384,6 +1516,9 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     if regras_ativas and entregas:
         notas.append(f"regras de arquitetura: {len(regras_ativas)} ativa(s) medida(s) "
                      f"({', '.join(r['id'] for r in regras_ativas)})")
+    if testes_medidos:
+        notas.append(f"regras de teste ({', '.join(r['id'] for r in regras_de_teste)}): {testes_medidos} arquivo(s) de "
+                     "teste novo(s) ou tocado(s) medido(s)")
     do_plano = regras_codigo.regras_do_plano(raiz / ".harness") if regras_codigo is not None and entregas else []
     if do_plano:
         notas.append(f"regras cobradas no plano, sem medição ({len(do_plano)}): {', '.join(r['id'] for r in do_plano)} — "
@@ -1440,6 +1575,12 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
     registro = consultas_codigo.verificadas(pasta)
     aceitas = {c.replace("\\", "/") for c in (excecoes or {}).get("consulta-aceita", set())}
     violacoes, pendentes, registros = [], [], []
+    try:  # com a regra registrada, a etapa de estrutura já reprova; sem ela, a régua avisa
+        medida_pela_regra = any(r.get("detector") == "chave-unica-sob-filtro" for r in _regras().regras(pasta))
+    except ImportError:
+        medida_pela_regra = False
+    sob_filtro = None if medida_pela_regra else getattr(consultas_codigo, "chave_sob_filtro", None)
+    avisos_chave: list[str] = []
     criadas = ja_verificadas = 0
     for rel in producao:
         if not rel.endswith(".cs"):
@@ -1483,6 +1624,9 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
                 formas_caras = getattr(consultas_codigo, "formas_caras", None)
                 for mensagem in (formas_caras(consulta, colecoes, fatos) if formas_caras else []):
                     violacoes.append({"arquivo": alvo, "linha": consulta["linha"], "titulo": mensagem})
+            aviso = sob_filtro(consulta, conhecidos) if sob_filtro and not aceita else None
+            if aviso:
+                avisos_chave.append(f"{rel}:{consulta['linha']} ({onde}): {aviso}")
             achado = consultas_codigo.avaliar_indices(consulta, conhecidos)
             if achado:
                 pendentes.append({"arquivo": rel, "onde": onde, "metodo": consulta["metodo"], "linha": consulta["linha"],
@@ -1496,6 +1640,12 @@ def etapa_consultas(raiz: Path, producao: list[str], excecoes: dict[str, set[str
     if criadas or ja_verificadas or pendentes:
         notas.append(f"consultas: {criadas} criada(s) ou alterada(s), {ja_verificadas} já verificada(s) com os mesmos "
                      f"índices, {len(pendentes)} pendente(s) de tunagem")
+    if avisos_chave:
+        notas.append(f"ATENÇÃO — leitura pela chave de índice único sob filtro global ({len(avisos_chave)}): se ela decide "
+                     f"INSERT/UPSERT, a gravação estoura o índice. Conserto: {consultas_codigo.CONSERTO_CHAVE_SOB_FILTRO}. "
+                     "Para reprovar sempre, o humano registra `arquitetura.py --regra <id> --detector "
+                     "chave-unica-sob-filtro`:")
+        notas += [f"- {a}" for a in avisos_chave[:10]]
     if (criadas or pendentes) and not com_indices:
         notas.append("consultas: catalogo.json sem o catálogo de índices — rode `python .harness/extrair.py` (núcleo 2.12+)")
     if criadas and com_indices and colecoes is None:
@@ -1778,6 +1928,14 @@ def _cascata(args) -> int:
     if integracao:
         _GRUPO[args.trabalho] = grupo_local(pasta, args.trabalho)
     notas_arvore = checar_arvore(raiz, pasta, args.trabalho, args.fechamento) if args.trabalho else []
+    faltas_de_estado = requisitos_de_estado(pasta, args.trabalho) if args.trabalho else []
+    if faltas_de_estado:
+        print(f"CAUSA RAIZ: o trabalho {args.trabalho} é bugfix e não tem o que `aprovado` exige:\n"
+              + "\n".join(f"- {f}" for f in faltas_de_estado)
+              + f"\n\nVolte a `elaboracao` (/reuso --continuar {args.trabalho}): diff colado não substitui causa raiz, "
+              "fluxo da porta e fotografia, e corrigir sem a causa provada é o que deixou passar a correção que não "
+              "corrige. Rode `python .harness/requisitos_trabalho.py <slug>` antes de pedir aprovação. Não conta rodada.")
+        return SAIDA_RASTREIO
     so_estrutura = e_parte(pasta, args.trabalho) and not integracao
     lista = ([c for s in _GRUPO[args.trabalho] for c in arquivos_autorizados(pasta, s)] if integracao
              else arquivos_autorizados(pasta, args.trabalho) if args.trabalho else [])
@@ -1848,8 +2006,22 @@ def _cascata(args) -> int:
     if gerados:
         L.append(f"gerado (fora da estrutura, do DRY e da cobertura): {len(gerados)} arquivo(s) — "
                  + ", ".join(gerados[:10]) + (" …" if len(gerados) > 10 else ""))
+    testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))
     if so_estrutura:
-        return validar_so_estrutura(raiz, producao, config, excecoes, avisos_excecao, L)
+        return validar_so_estrutura(raiz, producao, config, excecoes, avisos_excecao, L, testes)
+    sinais_persistencia = persistencia_do_bugfix(raiz, pasta, args.trabalho, producao) \
+        if args.trabalho and args.fechamento else []
+    if sinais_persistencia:
+        sem_banco, notas_banco = criterios_sem_banco_real(raiz, pasta, args.trabalho, testes, sinais_persistencia)
+        L += notas_banco
+        if sem_banco:
+            L.append(f"\nBANCO REAL: o bugfix toca persistência e fica sem teste com banco de verdade: {', '.join(sem_banco)}. Mock do "
+                     "mediator ou do repositório não prova índice único, filtro global, transação nem concorrência — o "
+                     "banco é quem decide. Escreva o teste com banco de verdade (Testcontainers, UseNpgsql/UseSqlServer, "
+                     "projeto de integração) que cite o critério, ou registre em `## Testes que exigem infraestrutura` a "
+                     "linha `NÃO EXECUTADO — <critério>: <por quê>`, que o fechamento mostra ao humano.")
+            print("\n".join(L))
+            return SAIDA_RASTREIO
     portas_de_erro, faltas_de_erro = contrato_de_erro(raiz, pasta, args.trabalho, producao) if args.trabalho else ([], [])
     if portas_de_erro and faltas_de_erro:
         aviso_erro = (f"CONTRATO DE ERRO: o plano toca porta HTTP ou validação de entrada ({', '.join(portas_de_erro[:5])}"
@@ -1863,7 +2035,6 @@ def _cascata(args) -> int:
         L.append(aviso_erro + " (no --fechamento isto reprova com a saída 8.)")
     elif portas_de_erro:
         L.append(f"contrato de erro: seção presente para {len(portas_de_erro)} arquivo(s) de porta/validação")
-    testes = list(dict.fromkeys(i["caminho"] for i in itens if i["estado"] == "presente" and RE_TESTE.search(i["caminho"])))
     alheios, avisos_alheios = vermelho_alheio_declarado(pasta, args.trabalho)
     nomes_infra, sinais_infra, avisos_infra = infra_declarada(pasta, args.trabalho, config)
     L += avisos_alheios + avisos_infra
@@ -1899,7 +2070,7 @@ def _cascata(args) -> int:
             return SAIDA_BUILD
         L.append("build ok")
         # 2. estrutura: Clean Architecture, SOLID, Clean Code, YAGNI e DRY no que foi criado ou tocado
-        violacoes, notas = etapa_estrutura(raiz, producao, config, excecoes)
+        violacoes, notas = etapa_estrutura(raiz, producao, config, excecoes, testes)
         L += avisos_excecao + notas
         if violacoes:
             L += relatorio_erros("estrutura fora do padrão", violacoes, raiz)
@@ -2032,9 +2203,9 @@ def _cascata(args) -> int:
 
 
 def validar_so_estrutura(raiz: Path, producao: list[str], config: dict, excecoes: dict, avisos: list[str],
-                         L: list[str]) -> int:
+                         L: list[str], testes: list[str] | None = None) -> int:
     """Parte do /reuso-granular: só a régua de estrutura nos arquivos dela, que não depende das irmãs."""
-    violacoes, notas = etapa_estrutura(raiz, producao, config, excecoes)
+    violacoes, notas = etapa_estrutura(raiz, producao, config, excecoes, testes)
     L += avisos + notas
     if violacoes:
         L += relatorio_erros("estrutura fora do padrão", violacoes, raiz)

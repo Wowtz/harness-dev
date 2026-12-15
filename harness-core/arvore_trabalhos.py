@@ -242,6 +242,100 @@ def entrega(pasta: Path, slug: str) -> dict | None:
     return dados if isinstance(dados, dict) and isinstance(dados.get("arquivos"), dict) else None
 
 
+# ---------------------------------------------------------------- requisitos de estado (o que tem de estar provado)
+# Um bugfix com o diff colado pelo humano chegou a `aprovado` sem causa raiz nem fluxo da porta, e a correção não
+# corrigia (CL-573). Entrar em pendente/aprovado agora exige o atestado de `requisitos_trabalho.py`, que confere o
+# trabalho contra o mapa; aqui fica só o que é barato (texto e atestado), lido pelo portão e pelo validador.
+ESTADOS_COM_REQUISITOS = ("pendente", "aprovado", "particionado")
+RE_SIMBOLO_HASH = re.compile(r"(?<![\w.@])([A-Za-z_][\w.]*)@([0-9a-f]{6,64})\b")
+RE_PORTA = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\**porta\**:[ \t]*`?([^`\n]+?)`?[ \t]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def secao_inteira(texto: str, titulo: str) -> str:
+    """Corpo da seção `#… <titulo>` até o próximo título de nível igual ou maior (subtítulos ficam dentro)."""
+    achado = re.search(rf"^(#+)[ \t]*{titulo}\b.*$", texto, flags=re.MULTILINE | re.IGNORECASE)
+    if not achado:
+        return ""
+    fim = re.search(rf"^#{{1,{len(achado.group(1))}}}[ \t]", texto[achado.end():], flags=re.MULTILINE)
+    return texto[achado.end():achado.end() + fim.start()] if fim else texto[achado.end():]
+
+
+def tipo_do_trabalho(texto: str) -> str:
+    return _primeira_palavra(_valor(texto, "tipo"))
+
+
+def portas(texto: str) -> list[str]:
+    return list(dict.fromkeys(m.group(1).strip() for m in RE_PORTA.finditer(texto) if m.group(1).strip()))
+
+
+def causas(texto: str) -> list[tuple[str, str]]:
+    return list(dict.fromkeys(RE_SIMBOLO_HASH.findall(secao_inteira(texto, "Causa raiz"))))
+
+
+def lacunas_estruturais(texto: str) -> list[str]:
+    """O que falta no texto do trabalho, sem consultar o mapa. Bugfix (fora a parte de uma árvore, que herda a causa
+    do raiz) precisa de `## Causa raiz` com `símbolo@hash` e de `porta:` — mesmo quando o humano colou o diff."""
+    if tipo_do_trabalho(texto) != "bugfix" or _primeira_palavra(_valor(texto, "papel")) == "parte":
+        return []
+    faltas = []
+    if not secao_inteira(texto, "Causa raiz").strip():
+        faltas.append("bugfix sem `## Causa raiz` (sintoma, `símbolo@hash`, `arquivo:linha`, teste de regressão)")
+    elif not causas(texto):
+        faltas.append("`## Causa raiz` sem `símbolo@hash` do catálogo (harness_no do símbolo onde o defeito está)")
+    if not portas(texto):
+        faltas.append("bugfix sem `porta: <VERBO /rota | símbolo>` — a porta cujo harness_fluxo alcança a causa raiz")
+    return faltas
+
+
+def assinatura_requisitos(texto: str) -> str:
+    """O que o atestado cobre: tipo, causa raiz, portas e arquivos autorizados. Mudou um deles, confira de novo."""
+    partes = (tipo_do_trabalho(texto), secao_inteira(texto, "Causa raiz"), "\n".join(portas(texto)),
+              secao_inteira(texto, "Arquivos autorizados"))
+    return hashlib.sha256(re.sub(r"\s+", " ", "\x1f".join(partes)).strip().encode("utf-8")).hexdigest()[:16]
+
+
+def carimbo_catalogo(pasta: Path) -> str:
+    try:
+        estado = (pasta / "catalogo.json").stat()
+    except OSError:
+        return ""
+    return f"{estado.st_size}:{estado.st_mtime_ns}"
+
+
+def gravar_atestado(pasta: Path, slug: str, texto: str, resumo: dict) -> Path:
+    destino = pasta / "trabalhos" / f"{slug}.requisitos.json"
+    dados = {"slug": slug, "quando": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "assinatura": assinatura_requisitos(texto), "catalogo": carimbo_catalogo(pasta), **resumo}
+    destino.write_text(json.dumps(dados, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return destino
+
+
+def motivo_para_estado(pasta: Path, slug: str, texto_novo: str, veredito_anterior: str) -> str | None:
+    """Por que o trabalho não pode ENTRAR em pendente/aprovado/particionado agora; None quando pode."""
+    novo = _primeira_palavra(_valor(texto_novo, "veredito"))
+    if novo not in ESTADOS_COM_REQUISITOS or novo == veredito_anterior:
+        return None
+    if _primeira_palavra(_valor(texto_novo, "papel")) == "parte":
+        return None
+    comando = f"`python .harness/requisitos_trabalho.py {slug}`"
+    faltas = lacunas_estruturais(texto_novo)
+    if faltas:
+        return (f"o trabalho {slug} não entra em `{novo}`: " + "; ".join(faltas)
+                + f". Diff colado pelo humano não substitui levantamento, fluxo e fotografia. Complete e rode {comando}.")
+    try:
+        atestado = json.loads((pasta / "trabalhos" / f"{slug}.requisitos.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        atestado = None
+    if not isinstance(atestado, dict):
+        return f"o trabalho {slug} não entra em `{novo}` sem conferir os requisitos no mapa: rode {comando}"
+    if atestado.get("assinatura") != assinatura_requisitos(texto_novo):
+        return (f"o atestado de {slug} é de outra versão da causa raiz, das portas ou dos arquivos autorizados: "
+                f"rode {comando} de novo")
+    if atestado.get("catalogo") != carimbo_catalogo(pasta):
+        return f"o catálogo mudou depois do atestado de {slug}: refaça a fotografia e rode {comando} de novo"
+    return None
+
+
 # ---------------------------------------------------------------- status e checagens (linha de comando)
 def _secao(texto: str, titulo: str) -> str:
     achado = re.search(rf"^#+\s*{titulo}.*?$(.*?)(?=^#+\s|\Z)", texto, flags=re.MULTILINE | re.DOTALL | re.IGNORECASE)

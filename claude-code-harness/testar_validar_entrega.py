@@ -1092,6 +1092,50 @@ def executar_simulado() -> None:
                codigo == 3 and "não tem critérios de aceite com id" in saida, saida[-300:])
         (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
 
+        # C7 (CL-573): bugfix que toca persistência só fecha o critério com banco real ou NÃO EXECUTADO declarado
+        integracao = "tests/Loja.Svc.IntegrationTests/AbrirPedidoNumeroTests.cs"
+        causa = ("tipo: bugfix\n\n## Causa raiz\n- `Loja.Svc.Application.Pedidos.AbrirPedidoHandler.Handle@0a1b2c3d4e5f` — "
+                 "o retry do catch nunca roda; 23505 em IX_Pedidos_Numero\n- porta: POST /api/pedidos\n")
+        criterio_c7 = ("\n## Critérios de aceite\n- **C1** — QUANDO o número já existir ativo, O SISTEMA DEVE reaproveitar o "
+                       "pedido sem violar o índice único IX_Pedidos_Numero\n")
+        (raiz / teste).write_text('namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests\n{\n'
+                                  '    private readonly Mock<IMediator> _mediator = new();\n'
+                                  '    [Trait("Criterio", "C1")]\n    public void Reaproveita() { }\n}\n', encoding="utf-8")
+        so_mock = causa + f"\n## Arquivos autorizados\n- `{h}`\n- `{teste}`\n" + criterio_c7
+        codigo, saida = validar(so_mock)
+        checar("C7: bugfix de persistência com o critério fechado só por mock sai 8 (BANCO REAL)",
+               codigo == 8 and "BANCO REAL" in saida and ": C1." in saida and "23505" in saida, saida[-600:])
+        codigo, saida = validar(so_mock, fechamento=False)
+        checar("C7: fora do fechamento não bloqueia", codigo == 3, saida[-300:])
+        (raiz / integracao).parent.mkdir(parents=True, exist_ok=True)
+        (raiz / integracao).write_text('namespace Loja.Svc.IntegrationTests;\npublic class AbrirPedidoNumeroTests\n{\n'
+                                       '    private readonly PostgreSqlContainer _banco = new PostgreSqlBuilder().Build();\n'
+                                       '    [Trait("Criterio", "C1")]\n    public void ReaproveitaNoBanco() { }\n}\n',
+                                       encoding="utf-8")
+        codigo, saida = validar(causa + f"\n## Arquivos autorizados\n- `{h}`\n- `{teste}`\n- `{integracao}`\n" + criterio_c7)
+        checar("C7: teste com banco real (Testcontainers) que cita o critério segue a cascata",
+               codigo == 3 and "banco real: C1 com teste autorizado que fala com o banco" in saida, saida[-500:])
+        (raiz / integracao).write_text('namespace Loja.Svc.IntegrationTests;\npublic class AbrirPedidoNumeroTests\n{\n'
+                                       '    void Configurar(DbContextOptionsBuilder o) => o.UseInMemoryDatabase("x");\n'
+                                       '    [Trait("Criterio", "C1")]\n    public void ReaproveitaNoBanco() { }\n}\n',
+                                       encoding="utf-8")
+        codigo, saida = validar(causa + f"\n## Arquivos autorizados\n- `{h}`\n- `{teste}`\n- `{integracao}`\n" + criterio_c7)
+        checar("C7: provedor em memória do EF não é banco real, nem na pasta de integração", codigo == 8 and "BANCO REAL" in saida,
+               saida[-400:])
+        (raiz / integracao).unlink()
+        codigo, saida = validar(so_mock + "\n## Testes que exigem infraestrutura\n- NÃO EXECUTADO — C1: sem Postgres no "
+                                "ambiente do agente; decisão: Fulana, 10/12\n")
+        checar("C7: NÃO EXECUTADO declarado para o critério passa, com ATENÇÃO no relatório",
+               codigo == 3 and "ATENÇÃO — C1 fechado SEM banco real" in saida, saida[-500:])
+        sem_persistencia = so_mock.replace("o retry do catch nunca roda; 23505 em IX_Pedidos_Numero", "total somado errado") \
+            .replace("sem violar o índice único IX_Pedidos_Numero", "com o total certo")
+        codigo, saida = validar(sem_persistencia)
+        checar("C7: bugfix que não toca persistência não exige banco real", codigo == 3 and "BANCO REAL" not in saida,
+               saida[-400:])
+        codigo, saida = validar(so_mock.replace("tipo: bugfix", "tipo: feature"))
+        checar("C7: só vale para bugfix", codigo == 3 and "BANCO REAL" not in saida, saida[-400:])
+        (raiz / teste).write_text("namespace Loja.Svc.Tests;\npublic class AbrirPedidoHandlerTests { }\n", encoding="utf-8")
+
         # Escopo: arquivo alterado fora da lista de todo trabalho aprovado para antes de tudo (saída 7)
         intruso = raiz / "source/Loja.Svc.Api/Intruso.cs"
         intruso.write_text("namespace Loja.Svc.Api;\npublic class Intruso { }\n", encoding="utf-8")
@@ -1343,6 +1387,164 @@ def direcionados() -> None:
         shutil.rmtree(raiz, ignore_errors=True)
 
 
+def detectores_do_agregado(rc) -> None:
+    """C4/C5 (CL-573): o catch que nunca roda porque o handler base do agregado engole a exceção, e o teste que faz o
+    mediator lançar o que a implementação real nunca lança — com a família de formas de cada um."""
+    acha = lambda texto, detector, caminho="src/App/Servico.cs": rc.detectar(texto, caminho, detector)
+    metodo = "public class S(IMediator _mediator, ILogger<S> _logger) {{ async Task F(string c, CancellationToken ct) {{ {} }} }}"
+    positivos = {
+        "when com a exceção do provedor": "try { await _mediator.Send(new GravarPedidoAggregate(), ct); } "
+                                          "catch (DbUpdateException ex) when (ex.InnerException is PostgresException) { }",
+        "catch (Exception) when … is DbUpdateConcurrencyException": "try { await _mediator.Send(new GravarPedidoAggregate(), ct); } "
+                                                                    "catch (Exception ex) when (ex is DbUpdateConcurrencyException) { }",
+        "agregado em variável, ConfigureAwait e log no try": "var agregado = new GravarPedidoAggregate(); try { "
+                                                             "_logger.LogInformation(\"x\"); await _mediator.Send(agregado, ct)"
+                                                             ".ConfigureAwait(false); } catch (DbUpdateException) { }",
+        "resultado atribuído e return": "try { var r = await _mediator.Send(new GravarPedidoAggregate(), ct); return; } "
+                                        "catch (SqlException) { }",
+        "sufixo em português e ISender": "try { await _sender.Send(new GravarPedidoAgregado(), ct); } catch (DbUpdateException) { }",
+    }
+    for nome, corpo in positivos.items():
+        checar(f"catch-morto-em-agregado acusa: {nome}", len(acha(metodo.format(corpo), "catch-morto-em-agregado")) == 1,
+               str(acha(metodo.format(corpo), "catch-morto-em-agregado")))
+    negativos = {
+        "SaveChanges no try": "try { await _db.SaveChangesAsync(ct); await _mediator.Send(new GravarPedidoAggregate(), ct); } "
+                              "catch (DbUpdateException) { }",
+        "if no try": "try { var r = await _mediator.Send(new GravarPedidoAggregate(), ct); if (r is null) Falhar(); } "
+                     "catch (DbUpdateException) { }",
+        "catch de outra exceção": "try { await _mediator.Send(new GravarPedidoAggregate(), ct); } catch (TimeoutException) { }",
+        "mensagem que não é agregado": "try { await _mediator.Send(new GravarPedidoCommand(), ct); } catch (DbUpdateException) { }",
+    }
+    for nome, corpo in negativos.items():
+        checar(f"catch-morto-em-agregado ignora: {nome}", acha(metodo.format(corpo), "catch-morto-em-agregado") == [],
+               str(acha(metodo.format(corpo), "catch-morto-em-agregado")))
+    checar("catch-morto-em-agregado: sufixo do agregado vem de validacao.json → regras → agregado_sufixos",
+           rc.detectar(metodo.format("try { await _mediator.Send(new GravarPedidoCmd(), ct); } catch (DbUpdateException) { }"),
+                       "src/App/S.cs", "catch-morto-em-agregado",
+                       rc.config_regras({"regras": {"agregado_sufixos": ["Cmd"]}})) != [])
+
+    teste = "public class PedidoTests {{ [Fact] public async Task F() {{ {} }} }}"
+    lancadores = {
+        "Moq SetupSequence com ThrowsAsync": "_m.SetupSequence(m => m.Send(It.IsAny<GravarPedidoAggregate>(), default))"
+                                             ".ThrowsAsync(new DbUpdateException()).ReturnsAsync(new Pedido());",
+        "Moq It.Is e Throws<T>": "_m.Setup(m => m.Send(It.Is<GravarPedidoAggregate>(a => a.C == 1), default)).Throws<DbUpdateException>();",
+        "Moq Returns(Task.FromException)": "_m.Setup(m => m.Send(It.IsAny<GravarPedidoAggregate>(), default))"
+                                           ".Returns(Task.FromException<Pedido>(new DbUpdateException()));",
+        "NSubstitute Arg.Any com Throws": "_s.Send(Arg.Any<GravarPedidoAggregate>(), Arg.Any<CancellationToken>()).Throws(new DbUpdateException());",
+        "NSubstitute When…Do(throw)": "_s.When(x => x.Send(Arg.Any<GravarPedidoAggregate>(), default)).Do(_ => throw new DbUpdateException());",
+        "FakeItEasy A<…>._": "A.CallTo(() => _f.Send(A<GravarPedidoAggregate>._, A<CancellationToken>._)).Throws(new DbUpdateException());",
+        "agregado em variável do teste": "var agregado = new GravarPedidoAggregate(); _m.Setup(m => m.Send(agregado, default))"
+                                         ".ThrowsAsync(new DbUpdateException());",
+    }
+    for nome, corpo in lancadores.items():
+        checar(f"mock-agregado-lanca acusa: {nome}",
+               len(acha(teste.format(corpo), "mock-agregado-lanca", "tests/Loja.Tests/PedidoTests.cs")) == 1,
+               str(acha(teste.format(corpo), "mock-agregado-lanca", "tests/Loja.Tests/PedidoTests.cs")))
+    checar("mock-agregado-lanca: só lê arquivo de teste; catch-morto-em-agregado, só produção",
+           acha(teste.format(lancadores["FakeItEasy A<…>._"]), "mock-agregado-lanca") == []
+           and acha(metodo.format(positivos["resultado atribuído e return"]), "catch-morto-em-agregado",
+                    "tests/Loja.Tests/ServicoTests.cs") == [])
+
+
+def chave_unica_sob_filtro() -> None:
+    """C6 (CL-573): índice único parcial (só EstaAtivo) × HasQueryFilter de acesso — a leitura de idempotência não vê a
+    linha que bloqueia o INSERT. Extração do filtro do índice (configuração, snapshot, migração, SQL, SQL bruto em
+    migração) e do HasQueryFilter, e o detector."""
+    print("\n=== chave única sob filtro global (CL-573)")
+    sys.path.insert(0, str(NUCLEO))
+    import consultas_codigo as cc
+    import regras_codigo as rc
+    configuracao = (
+        "public class CacheInfoConfiguration : IEntityTypeConfiguration<CacheInfo> { public void Configure("
+        "EntityTypeBuilder<CacheInfo> b) { b.HasIndex(c => c.Chave).IsUnique().HasFilter(\"\\\"EstaAtivo\\\" = true\")"
+        ".HasDatabaseName(\"IX_CacheInfos_Chave_Ativa\"); } }")
+    contexto = (
+        "public class DataContext : DbContext {\n public DbSet<CacheInfo> CacheInfos { get; set; }\n"
+        " public DbSet<Cliente> Clientes { get; set; }\n public DbSet<Nota> Notas { get; set; }\n"
+        " public DbSet<Cupom> Cupons { get; set; }\n"
+        " protected override void OnModelCreating(ModelBuilder modelBuilder) {\n"
+        "  modelBuilder.Entity<CacheInfo>().HasQueryFilter(c => c.EstaAtivo && _acesso.Empresas.Contains(c.EmpresaId));\n"
+        "  modelBuilder.Entity<Cliente>().HasQueryFilter(c => !c.Excluido);\n"
+        "  modelBuilder.Entity<Cliente>().HasIndex(c => c.Email).IsUnique();\n"
+        "  modelBuilder.Entity<Nota>(n => { n.HasQueryFilter(x => x.EstaAtivo); n.HasIndex(x => x.Numero).IsUnique()"
+        ".HasFilter(\"\\\"esta_ativo\\\" = true\"); });\n"
+        "  modelBuilder.Entity<Cupom>().HasQueryFilter(c => c.TenantId == _tenant);\n"
+        "  modelBuilder.Entity<Cupom>().HasIndex(c => new { c.TenantId, c.Codigo }).IsUnique();\n }\n}\n")
+    entradas = cc.indices_do_fonte("Infra/CacheInfoConfiguration.cs", configuracao) + cc.indices_do_fonte("Infra/DataContext.cs", contexto)
+    dbsets = cc.dbsets_do_fonte(contexto)
+    conhecidos = cc.consolidar_indices(entradas, dbsets)
+    cache = conhecidos.get("CacheInfo") or {}
+    checar("índice parcial guarda o filtro; HasQueryFilter guarda condição, colunas e linha",
+           cache.get("indices", [{}])[0].get("filtro") == '"EstaAtivo" = true'
+           and cache.get("filtros_globais", [{}])[0].get("colunas") == ["EstaAtivo", "EmpresaId"]
+           and cache["filtros_globais"][0].get("linha") == 7, json.dumps(cache, ensure_ascii=False))
+    checar("entidade só com HasQueryFilter não vira 'índice conhecido' (sem hash nem fonte inventados)",
+           cc.hash_indices({"chave": [], "indices": [], "uks": [], "fks": [], "fontes": [],
+                            "filtros_globais": [{"condicao": "x", "colunas": ["A"]}]}) == "")
+    cfg = rc.config_regras(None)
+    cfg["_indices"] = (dbsets, conhecidos)
+    consulta = ("public class Q(DataContext _context) {{ public Task<object> F(string k, CancellationToken ct) => {}; }}")
+    casos = [
+        ("_context.CacheInfos.AsNoTracking().FirstOrDefaultAsync(c => c.Chave == k && c.EstaAtivo, ct)", True,
+         "leitura de idempotência sob o filtro de acesso (o caso do CL-573)"),
+        ("_context.CacheInfos.Where(c => c.Chave == k).ExecuteUpdateAsync(s => s.SetProperty(c => c.EstaAtivo, false), ct)", True,
+         "desativar a anterior em lote também não vê a linha escondida"),
+        ("_context.CacheInfos.AnyAsync(c => c.Chave == k, ct)", True, "Any pela chave"),
+        ("_context.CacheInfos.IgnoreQueryFilters().FirstOrDefaultAsync(c => c.Chave == k && c.EstaAtivo, ct)", False,
+         "IgnoreQueryFilters é o conserto"),
+        ("_context.CacheInfos.Where(c => c.Chave == k).ToListAsync(ct)", False, "listar sob o filtro é o comportamento pedido"),
+        ("_context.CacheInfos.FirstOrDefaultAsync(c => c.Valor == k, ct)", False, "coluna fora do índice único"),
+        ("_context.Clientes.FirstOrDefaultAsync(c => c.Email == k, ct)", True,
+         "índice único sem filtro × soft delete: o excluído bloqueia o e-mail e some da leitura"),
+        ("_context.Notas.SingleOrDefaultAsync(x => x.Numero == k, ct)", False,
+         "filtro global igual ao escopo do índice (snake_case no SQL, propriedade no C#)"),
+        ("_context.Cupons.FirstOrDefaultAsync(c => c.TenantId == t && c.Codigo == k, ct)", False,
+         "a coluna do filtro global faz parte do índice: o escopo bate"),
+    ]
+    for trecho, esperado, descricao in casos:
+        achados = rc.detectar(consulta.format(trecho), "src/App/Q.cs", "chave-unica-sob-filtro", cfg)
+        checar(f"chave-unica-sob-filtro {'acusa' if esperado else 'ignora'}: {descricao}", bool(achados) == esperado, str(achados))
+    achado = rc.detectar(consulta.format(casos[0][0]), "src/App/Q.cs", "chave-unica-sob-filtro", cfg)
+    checar("a mensagem cita o índice, o HasQueryFilter (arquivo:linha) e a coluna além do escopo",
+           achado and "IX_CacheInfos_Chave_Ativa" in achado[0][1] and "DataContext.cs:7" in achado[0][1]
+           and "EmpresaId" in achado[0][1], str(achado))
+    checar("chave-unica-sob-filtro: arquivo de teste não conta",
+           rc.detectar(consulta.format(casos[0][0]), "tests/App.Tests/QTests.cs", "chave-unica-sob-filtro", cfg) == [])
+
+    migracao = ("public partial class Indices : Migration { protected override void Up(MigrationBuilder migrationBuilder) {\n"
+                " migrationBuilder.CreateIndex(name: \"IX_A_B\", table: \"A\", column: \"B\", unique: true, "
+                "filter: \"\\\"Ativo\\\" = true\");\n"
+                " migrationBuilder.Sql(\"CREATE UNIQUE INDEX \\\"IX_CacheInfos_Chave_Ativa\\\" ON \\\"CacheInfos\\\" "
+                "(\\\"Chave\\\") WHERE \\\"EstaAtivo\\\";\");\n} }")
+    da_migracao = cc.indices_do_fonte("Migrations/20260101_Indices.cs", migracao)
+    checar("migração: filter do CreateIndex e índice parcial em SQL bruto (migrationBuilder.Sql)",
+           any(e.get("nome") == "IX_A_B" and e.get("filtro") == '"Ativo" = true' for e in da_migracao)
+           and any(e.get("nome") == "IX_CacheInfos_Chave_Ativa" and e.get("unico") and e.get("fonte") == "sql"
+                   and "EstaAtivo" in (e.get("filtro") or "") for e in da_migracao), json.dumps(da_migracao, ensure_ascii=False))
+    sql = ("CREATE UNIQUE INDEX IX_T_A ON dbo.T (A) WHERE Ativo = 1\nGO\nCREATE INDEX IX_T_B ON dbo.T (B)\nGO\n"
+           "CREATE UNIQUE INDEX \"ix_c\" ON \"c\" USING btree (\"k\") INCLUDE (\"v\") WHERE (\"esta_ativo\" = true);\n"
+           "DROP INDEX IF EXISTS \"ix_velho\";\n")
+    do_sql = cc.indices_do_fonte("db/indices.sql", sql)
+    checar(".sql: WHERE do índice parcial, script com GO sem ponto e vírgula e DROP INDEX",
+           [e.get("nome") for e in do_sql if e["tipo"] == "indice"] == ["IX_T_A", "IX_T_B", "ix_c"]
+           and do_sql[0].get("filtro") == "Ativo = 1" and "filtro" not in do_sql[1]
+           and any(e["tipo"] == "remove-indice" and e["nome"] == "ix_velho" for e in do_sql), json.dumps(do_sql, ensure_ascii=False))
+
+    pasta = Path(tempfile.mkdtemp(prefix="harness-informados-"))
+    try:
+        (pasta / cc.ARQUIVO_INFORMADOS).write_text(json.dumps({"Pedido": {
+            "indices": [{"colunas": ["Numero"], "unico": True, "filtro": "Ativo = 1"}],
+            "filtros_globais": [{"condicao": "acesso por empresa montado em laço", "colunas": ["EmpresaId"]}],
+            "fonte": "Fulana, 10/12"}}), encoding="utf-8")
+        informados = cc.indices_conhecidos({"indices": {}}, pasta)
+        cfg["_indices"] = ({"Pedidos": "Pedido"}, informados)
+        achados = rc.detectar("public class Q(Ctx _db) { Task<Pedido> F(string n) => _db.Pedidos.FirstOrDefaultAsync(p => "
+                              "p.Numero == n); }", "src/App/Q.cs", "chave-unica-sob-filtro", cfg)
+        checar("filtro global informado pelo humano (HasQueryFilter montado em laço) também vale", bool(achados), str(achados))
+    finally:
+        shutil.rmtree(pasta, ignore_errors=True)
+
+
 def regras_arquitetura() -> None:
     print("\n=== regras de arquitetura decididas pelo humano: detectores, registro, regime, /reuso, inventário")
     sys.path.insert(0, str(NUCLEO))
@@ -1401,13 +1603,27 @@ def regras_arquitetura() -> None:
          "public class R(LojaDbContext db) { void C(DbContextOptionsBuilder o) => o.UseSqlServer(\"x\", s => s.EnableRetryOnFailure()); "
          "async Task F(CancellationToken ct) { await db.Database.CreateExecutionStrategy().ExecuteAsync(async () => "
          "{ await using var tx = await db.Database.BeginTransactionAsync(ct); }); } }"),
+        ("catch-morto-em-agregado", "public class S(IMediator _mediator) { async Task F(string c, CancellationToken ct) { try { "
+                                    "await _mediator.Send(new GravarPedidoAggregate { C = c }, ct); } catch (DbUpdateException) { "
+                                    "await _mediator.Send(new GravarPedidoAggregate { C = c }, ct); } } }",
+         "public class S(IMediator _mediator, IPedidoRepository _repo) { async Task F(string c, CancellationToken ct) { "
+         "try { await _mediator.Send(new ObterPedidoQuery(c), ct); } catch (DbUpdateException) { } "
+         "try { await _repo.SalvarAsync(c, ct); await _mediator.Send(new GravarPedidoAggregate(), ct); } catch (DbUpdateException) { } "
+         "try { await _mediator.Send(new GravarPedidoAggregate(), ct); } catch (ValidationException) { } } }"),
+        ("mock-agregado-lanca", "public class PedidoTests { [Fact] public async Task F() { _mediator.Setup(m => m.Send("
+                                "It.IsAny<GravarPedidoAggregate>(), It.IsAny<CancellationToken>())).ThrowsAsync(new DbUpdateException()); } }",
+         "public class PedidoTests { [Fact] public async Task F() { _mediator.Setup(m => m.Send(It.IsAny<GravarPedidoAggregate>(), "
+         "default)).ReturnsAsync(new Pedido()); _mediator.Setup(m => m.Send(It.IsAny<ObterPedidoQuery>(), default))"
+         ".ThrowsAsync(new TimeoutException()); } }"),
     ]
-    checar("um caso por detector do catálogo (contrato-papel tem casos próprios)",
-           {c[0] for c in casos} == set(rc.DETECTORES) - {"contrato-papel"})
+    checar("um caso por detector do catálogo (contrato-papel e chave-unica-sob-filtro têm casos próprios)",
+           {c[0] for c in casos} == set(rc.DETECTORES) - {"contrato-papel", "chave-unica-sob-filtro"})
     for detector, positivo, negativo in casos:
-        checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, "src/App/A.cs", detector)))
-        checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, "src/App/A.cs", detector) == [],
-               str(rc.detectar(negativo, "src/App/A.cs", detector)))
+        caminho = "tests/Loja.Tests/PedidoTests.cs" if detector in rc.DETECTORES_DE_TESTE else "src/App/A.cs"
+        checar(f"detector {detector}: acusa o positivo", bool(rc.detectar(positivo, caminho, detector)))
+        checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, caminho, detector) == [],
+               str(rc.detectar(negativo, caminho, detector)))
+    detectores_do_agregado(rc)
     achados_erro = rc.detectar(casos[[c[0] for c in casos].index("erro-sem-campo")][1], "src/Api/A.cs", "erro-sem-campo")
     checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
            len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)
@@ -2235,6 +2451,7 @@ if __name__ == "__main__":
     executar_simulado()
     direcionados()
     consultas_do_banco()
+    chave_unica_sob_filtro()
     contrato_de_erro_do_plano()
     regras_arquitetura()
     arvore_de_trabalhos()

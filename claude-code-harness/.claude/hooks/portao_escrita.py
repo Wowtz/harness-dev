@@ -104,7 +104,9 @@ SO_PELO_VALIDADOR = {"consultas-verificadas.jsonl"}
 POR_SCRIPT_DA_ARVORE = (
     (re.compile(r"^sessoes-arvore\.json(\.tmp)?$"), "o hook de vínculo, ao digitar `/reuso-granular --parte <slug>`"),
     (re.compile(r"^trabalhos/[^/]+\.entrega\.json$"), "`python .harness/validar_entrega.py --fechamento` verde"),
+    (re.compile(r"^trabalhos/[^/]+\.requisitos\.json$"), "`python .harness/requisitos_trabalho.py <slug>` sem lacuna"),
 )
+RE_TRABALHO_MD = re.compile(r"^trabalhos/([^/]+)\.md$")
 RE_VEREDITO_APROVADO = re.compile(r"^\s*veredito:\s*aprovado\s*$", flags=re.MULTILINE)
 RE_PAPEL_DA_ARVORE = re.compile(r"^\s*papel:\s*(raiz|parte)\b", flags=re.MULTILINE)
 
@@ -416,6 +418,8 @@ def trabalhos_aprovados(raiz: Path, sessao: str | None = None) -> list[Path]:
         texto = arquivo.read_text(encoding="utf-8", errors="replace")
         if not RE_VEREDITO_APROVADO.search(texto):
             continue
+        if lacunas_de_estado(arvore, texto):
+            continue
         if arvore is None:
             if RE_PAPEL_DA_ARVORE.search(texto):
                 continue
@@ -424,6 +428,22 @@ def trabalhos_aprovados(raiz: Path, sessao: str | None = None) -> list[Path]:
             continue
         aprovados.append(arquivo)
     return aprovados
+
+
+def lacunas_de_estado(arvore, texto: str) -> list[str]:
+    """Bugfix aprovado sem causa raiz `símbolo@hash` nem `porta:` não autoriza escrita (aprovado à mão ou de antes)."""
+    conferir = getattr(arvore, "lacunas_estruturais", None) if arvore else None
+    return conferir(texto) if conferir else []
+
+
+def motivo_de_estado(raiz: Path, slug: str, alvo: Path, texto_novo: str) -> str | None:
+    """Por que a escrita não pode levar o trabalho a `pendente`/`aprovado` (atestado do requisitos_trabalho.py)."""
+    arvore = carregar_arvore(raiz)
+    conferir = getattr(arvore, "motivo_para_estado", None) if arvore else None
+    if conferir is None:
+        return None
+    anterior = arvore.ler(alvo).veredito if alvo.is_file() else ""
+    return conferir(raiz / ".harness", slug, texto_novo, anterior)
 
 
 def motivo_da_arvore(alvo: Path, raiz: Path, sessao: str | None = None) -> str | None:
@@ -443,6 +463,11 @@ def motivo_da_arvore(alvo: Path, raiz: Path, sessao: str | None = None) -> str |
             motivos.append(f"a parte {trabalho.slug} está em `{trabalho.veredito or '?'}` e só escreve em `aprovado`")
             continue
         if trabalho.papel not in ("raiz", "parte") and not RE_VEREDITO_APROVADO.search(texto):
+            continue
+        faltas = lacunas_de_estado(arvore, trabalho.texto)
+        if faltas:
+            motivos.append(f"o trabalho {trabalho.slug} está `aprovado` sem o que o estado exige ({'; '.join(faltas)}): "
+                           "volte a `elaboracao` por /reuso --continuar")
             continue
         motivo = arvore.motivo_sem_autoridade(trabalho, pasta, todos, sessao=sessao, conferir_sessao=True)
         if motivo:
@@ -599,7 +624,7 @@ def trabalho_da_arvore_em_outro_repositorio(alvo: Path, raiz: Path, outra: Path,
 
 
 def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None,
-                   sessao: str | None = None) -> tuple[str, str]:
+                   sessao: str | None = None, texto_novo: str | None = None) -> tuple[str, str]:
     """(decisao, motivo) da escrita liberada: `allow`, ou `ask` para arquivo `[confirmar]`. Recusa levanta Bloqueio."""
     if temporarias and dentro_de(alvo, temporarias):
         return "allow", "portao do harness: pasta temporaria da sessao (fora do repositorio, nao o altera)"
@@ -609,7 +634,7 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
     outra = outro_repositorio(alvo, raiz) if dentro is None else None
     if outra is not None:
         if outra in raizes_adicionais():
-            return julgar_escrita(alvo, outra, temporarias, sessao)
+            return julgar_escrita(alvo, outra, temporarias, sessao, texto_novo)
         do_raiz = trabalho_da_arvore_em_outro_repositorio(alvo, raiz, outra, sessao)
         if do_raiz:
             return "allow", (f"portao do harness: trabalho da arvore {do_raiz} em {outra.name}, gravado pela sessao do "
@@ -649,6 +674,11 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
                 "evidencia como `decisao: aberta` e pare; o conserto e no repositorio do harness, "
                 "seguido de reinstalacao."
             )
+        trabalho_md = RE_TRABALHO_MD.match(dentro)
+        if trabalho_md and texto_novo is not None:
+            motivo = motivo_de_estado(raiz, trabalho_md.group(1), alvo, texto_novo)
+            if motivo:
+                raise Bloqueio(motivo)
         if any(padrao.search(dentro) for padrao in PADROES_LIVRES):
             return "allow", f"portao do harness: .harness/{dentro} e conhecimento humano"
         raise Bloqueio(
@@ -720,6 +750,28 @@ def julgar_shell(comando: str, temporarias: list[Path] | None = None, barra_esca
             )
 
 
+def texto_resultante(ferramenta: str, argumentos: dict, alvo: Path) -> str | None:
+    """O texto que Write/Edit/MultiEdit deixa num trabalho do /reuso: o portão julga a mudança de veredito."""
+    if not RE_CAMINHO_TRABALHO.search(str(alvo)):
+        return None
+    if ferramenta == "Write":
+        return argumentos.get("content") or ""
+    if ferramenta not in ("Edit", "MultiEdit"):
+        return None
+    try:
+        texto = alvo.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        texto = ""
+    for edicao in (argumentos.get("edits") if ferramenta == "MultiEdit" else [argumentos]) or []:
+        velho, novo = edicao.get("old_string") or "", edicao.get("new_string") or ""
+        if velho:
+            texto = texto.replace(velho, novo) if edicao.get("replace_all") else texto.replace(velho, novo, 1)
+    return texto
+
+
+RE_CAMINHO_TRABALHO = re.compile(r"[\\/]\.harness[\\/]trabalhos[\\/][^\\/]+\.md$")
+
+
 def main() -> int:
     try:
         entrada = json.load(sys.stdin)
@@ -733,7 +785,7 @@ def main() -> int:
             alvo = Path(caminho)
             alvo = alvo if alvo.is_absolute() else cwd / alvo
             decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo), pastas_temporarias(entrada),
-                                             entrada.get("session_id"))
+                                             entrada.get("session_id"), texto_resultante(ferramenta, argumentos, alvo))
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
                                                      "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:

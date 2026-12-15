@@ -277,7 +277,592 @@ def montar_repo(raiz: Path) -> None:
     (raiz / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
 
 
+BASE_AGREGADO = '''namespace Framework.Core.Domain.Aggregates.Handlers
+{
+    public abstract class AggregateHandlerBase<TAggregate, TResult> : IRequestHandler<TAggregate, TResult>
+        where TAggregate : IRequest<TResult>
+    {
+        private readonly IValidationHandler _validacao;
+        protected AggregateHandlerBase(IValidationHandler validacao) { _validacao = validacao; }
+
+        public async Task<TResult> Handle(TAggregate request, CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await Executar(request, cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _validacao.Add(ex.Message);
+                return default;
+            }
+        }
+
+        protected abstract Task<TResult> Executar(TAggregate request, CancellationToken cancellationToken);
+    }
+}
+'''
+
+HANDLER_AGREGADO = '''namespace Cadastro.Svc.Domain.{n}s
+{{
+    public class Gravar{n}Aggregate : IRequest<{n}> {{ public string Chave {{ get; set; }} }}
+
+    public class Gravar{n}AggregateHandler : AggregateHandlerBase<Gravar{n}Aggregate, {n}>
+    {{
+        public Gravar{n}AggregateHandler(IValidationHandler validacao) : base(validacao) {{ }}
+        protected override Task<{n}> Executar(Gravar{n}Aggregate request, CancellationToken cancellationToken)
+            => Task.FromResult(new {n}());
+    }}
+}}
+'''
+
+FAMILIA_REGISTRO = '''namespace Cadastro.Svc.Infra
+{
+    public class AuditoriaInterceptor : SaveChangesInterceptor { }
+    public class MigracaoHostedService : BackgroundService { }
+    public class FilaEventos : IFilaEventos, IHostedService { }
+    public class MoedaConverter : ValueConverter<Moeda, decimal> { }
+    public class DataJsonConverter : JsonConverter<DateOnly> { }
+    public class CorConverter : IValueConverter { }
+    public class AutoAutorizaStartupFilter : IStartupFilter { }
+    public class DonoAuthorizationHandler : AuthorizationHandler<DonoRequirement> { }
+    public class EsquecidoMiddleware : IMiddleware { }
+    public class LogExcecaoHandler : IRequestExceptionHandler<GravarCacheInfoAggregate, CacheInfo, Exception> { }
+    public class CacheInfoGravadaHandler : INotificationHandler<CacheInfoGravada> { }
+    public class Contrato { [JsonConverter(typeof(DataJsonConverter))] public DateOnly Inicio { get; set; } }
+    public class ContratoConfiguration : IEntityTypeConfiguration<Contrato>
+    {
+        public void Configure(EntityTypeBuilder<Contrato> builder) => builder.Property(x => x.Valor).HasConversion(new MoedaConverter());
+    }
+}
+'''
+
+PROGRAMA_CADASTRO = '''var builder = WebApplication.CreateBuilder(args);
+builder.Services.AddMediatR(cfg => cfg.RegisterServicesFromAssembly(typeof(Program).Assembly));
+builder.Services.AddScoped<ISaveChangesInterceptor, AuditoriaInterceptor>();
+builder.Services.AddHostedService(sp => new MigracaoHostedService(sp));
+builder.Services.AddSingleton<IHostedService>(sp => (FilaEventos)sp.GetRequiredService<IFilaEventos>());
+builder.Services.AddSingleton<IStartupFilter>(new AutoAutorizaStartupFilter());
+builder.Services.AddScoped<IAuthorizationHandler, DonoAuthorizationHandler>();
+var app = builder.Build();
+app.Run();
+'''
+
+
+CONVERSORES_USO = '''namespace Cadastro.Svc.Domain
+{
+    public abstract class DataBaseConverter : JsonConverter { }
+    public class DataIsoConverter : DataBaseConverter { }
+    public class DocumentoConverter : JsonConverter { }
+    public class TipoConverter : JsonConverter { }
+    public class SoNoTesteConverter : JsonConverter { }
+    public class SingletonConverter : JsonConverter
+    {
+        public static readonly SingletonConverter Instancia = new SingletonConverter();
+    }
+}
+'''
+
+SERIALIZACAO_USO = '''namespace Cadastro.Svc.Domain
+{
+    public class Serializacao
+    {
+        [JsonProperty(ItemConverterType = typeof(TipoConverter))]
+        public string[] Tipos { get; set; }
+
+        public string Serializar(object valor) => JsonConvert.SerializeObject(valor, new DocumentoConverter());
+    }
+}
+'''
+
+CONVERSORES_TESTE = '''namespace Cadastro.Svc.Tests
+{
+    public class ConversoresTests
+    {
+        [Fact]
+        public void Serializa() => JsonConvert.SerializeObject(1, new SoNoTesteConverter());
+    }
+}
+'''
+
+
+def registros_do_extrator() -> None:
+    """C1 (CL-573): base de agregado ligada ao MediatR por varredura não pode sair "NÃO REGISTRADO", nem hub achado por grau;
+    e a família de registros que o extrator não reconhecia (por interface, por fábrica, conversor por propriedade/atributo)."""
+    print("=== registro por varredura do MediatR e família de registros (CL-573)")
+    raiz = Path(tempfile.mkdtemp(prefix="harness-registros-"))
+    try:
+        base = raiz / "library" / "Framework" / "Core" / "Domain" / "Aggregates" / "Handlers"
+        base.mkdir(parents=True)
+        (base / "AggregateHandlerBase.cs").write_text(BASE_AGREGADO, encoding="utf-8")
+        src = raiz / "source" / "Cadastro.Svc.Domain"
+        src.mkdir(parents=True)
+        nomes = ("CacheInfo", "Cliente", "Endereco", "Contato", "Documento", "Telefone", "Email", "Banco",
+                 "Conta", "Perfil", "Acesso", "Empresa")
+        for n in nomes:
+            (src / f"{n}Handlers.cs").write_text(HANDLER_AGREGADO.format(n=n), encoding="utf-8")
+        (src / "Infra.cs").write_text(FAMILIA_REGISTRO, encoding="utf-8")
+        (src / "Program.cs").write_text(PROGRAMA_CADASTRO, encoding="utf-8")
+        (src / "Conversores.cs").write_text(CONVERSORES_USO, encoding="utf-8")
+        (src / "Serializacao.cs").write_text(SERIALIZACAO_USO, encoding="utf-8")
+        testes = raiz / "source" / "Cadastro.Svc.Tests"
+        testes.mkdir(parents=True)
+        (testes / "ConversoresTests.cs").write_text(CONVERSORES_TESTE, encoding="utf-8")
+        shutil.copytree(NUCLEO, raiz / ".harness", ignore=shutil.ignore_patterns("__pycache__"))
+        for comando in (["git", "init", "-q"], ["git", "add", "-A", "library", "source"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, **UTF8)
+        r = subprocess.run([sys.executable, str(raiz / ".harness" / "extrair.py")], cwd=raiz, **UTF8)
+        checar("extrair.py roda no repo com base de agregado", r.returncode == 0, r.stderr[-400:])
+        if r.returncode:
+            return
+        cat = json.loads((raiz / ".harness" / "catalogo.json").read_text(encoding="utf-8"))
+        por_nome = {}
+        for n in cat["nos"]:
+            if n.get("kind") != "metodo":
+                por_nome.setdefault(n.get("nome"), n)
+        aggr = por_nome.get("AggregateHandlerBase") or {}
+        checar("AggregateHandlerBase é hub pelo grau", aggr.get("transversal") == "hub" and aggr.get("grau_entrada", 0) >= 8,
+               json.dumps({k: aggr.get(k) for k in ("transversal", "grau_entrada")}))
+        checar("AggregateHandlerBase fica ligado à varredura do AddMediatR (C1)",
+               [g.get("tipo") for g in aggr.get("registros", [])] == ["varredura:mediatr"] and not aggr.get("nao_registrado"),
+               json.dumps(aggr.get("registros")))
+        transversais = (raiz / ".harness" / "transversais.md").read_text(encoding="utf-8")
+        trecho = transversais[transversais.find("AggregateHandlerBase"):][:400]
+        checar("transversais.md não diz NÃO REGISTRADO para a base de agregado",
+               "AggregateHandlerBase" in transversais and "NÃO REGISTRADO" not in trecho.split("\n- `")[0], trecho)
+        handler = por_nome.get("GravarCacheInfoAggregateHandler") or {}
+        checar("handler concreto herda o registro da varredura",
+               [g.get("tipo") for g in handler.get("registros", [])] == ["varredura:mediatr"], json.dumps(handler.get("registros")))
+        checar("INotificationHandler também fica ligado à varredura",
+               bool((por_nome.get("CacheInfoGravadaHandler") or {}).get("registros")))
+        excecao = por_nome.get("LogExcecaoHandler") or {}
+        checar("IRequestExceptionHandler é transversal de pipeline, ligado à varredura",
+               excecao.get("transversal") == "pipeline" and bool(excecao.get("registros")) and not excecao.get("nao_registrado"),
+               json.dumps({k: excecao.get(k) for k in ("transversal", "registros", "nao_registrado")}))
+        ligados = ("AuditoriaInterceptor", "MigracaoHostedService", "FilaEventos", "MoedaConverter", "DataJsonConverter",
+                   "AutoAutorizaStartupFilter", "DonoAuthorizationHandler")
+        soltos = [x for x in ligados if (por_nome.get(x) or {}).get("nao_registrado") or not (por_nome.get(x) or {}).get("registros")]
+        checar("registro por interface, por fábrica e conversor por propriedade/atributo são reconhecidos", not soltos, str(soltos))
+        checar("IValueConverter (binding de XAML) não é conversor do banco",
+               not (por_nome.get("CorConverter") or {}).get("transversal"), json.dumps(por_nome.get("CorConverter", {}).get("transversal")))
+        checar("controle: middleware nunca ligado continua NÃO REGISTRADO",
+               bool((por_nome.get("EsquecidoMiddleware") or {}).get("nao_registrado")))
+        hubs_soltos = [n["id"] for n in cat["nos"] if n.get("transversal") == "hub" and n.get("nao_registrado")]
+        checar("nenhum hub sai como NÃO REGISTRADO", not hubs_soltos, str(hubs_soltos[:5]))
+        prova = lambda nome: [(g.get("tipo"), g.get("escopo", "")[:30], g.get("arquivo", "").rsplit("/", 1)[-1])
+                              for g in (por_nome.get(nome) or {}).get("registros", [])]
+        checar("base abstrata herdada por outro tipo não é código morto (prova: a herança)",
+               [x[0] for x in prova("DataBaseConverter")] == ["base"] and not (por_nome.get("DataBaseConverter") or {}).get("nao_registrado"),
+               str(prova("DataBaseConverter")))
+        checar("conversor passado por argumento (`new X()` em outro arquivo) é uso direto",
+               [(x[0], x[1].startswith("uso direto (new/typeof)"), x[2]) for x in prova("DocumentoConverter")]
+               == [("uso-direto", True, "Serializacao.cs")],
+               str(prova("DocumentoConverter")))
+        checar("conversor citado por `typeof(X)` em outro arquivo é uso direto",
+               [x[0] for x in prova("TipoConverter")] == ["uso-direto"], str(prova("TipoConverter")))
+        checar("conversor de produção usado só no teste vem avisado como SÓ EM TESTE",
+               any("SÓ EM TESTE" in g.get("escopo", "") for g in (por_nome.get("SoNoTesteConverter") or {}).get("registros", [])),
+               str(prova("SoNoTesteConverter")))
+        checar("controle: o singleton do próprio corpo não prova uso — continua NÃO REGISTRADO",
+               bool((por_nome.get("SingletonConverter") or {}).get("nao_registrado")), str(prova("SingletonConverter")))
+        bloco = transversais[transversais.find("`Cadastro.Svc.Domain.DocumentoConverter`"):][:400]
+        checar("transversais.md mostra onde o conversor é usado", "Serializacao.cs:" in bloco and "uso direto" in bloco, bloco[:300])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
+CONTROLLER_CADASTRO = '''namespace Cadastro.Svc.Api
+{
+    [ApiController]
+    [Route("api/cadastros")]
+    public class CadastrosController : ControllerBase
+    {
+        private readonly ICacheInfoService _servico;
+        public CadastrosController(ICacheInfoService servico) { _servico = servico; }
+
+        [HttpPost]
+        public Task Processar(string chave, CancellationToken cancellationToken) => _servico.GravarAsync(chave, cancellationToken);
+    }
+}
+'''
+
+SERVICO_CACHEINFO = '''namespace Cadastro.Svc.Application.CacheInfos.Services
+{
+    public interface ICacheInfoService { Task GravarAsync(string chave, CancellationToken cancellationToken); }
+
+    public class CacheInfoService : ICacheInfoService
+    {
+        private readonly IMediator _mediator;
+        public CacheInfoService(IMediator mediator) { _mediator = mediator; }
+
+        public async Task GravarAsync(string chave, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave }, cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave }, cancellationToken);
+            }
+        }
+    }
+}
+'''
+
+
+def requisitos_do_bugfix() -> None:
+    """C2/C3 (CL-573): base de grau ≥ 50 sem anotação no fluxo é lacuna bloqueante; bugfix sem causa raiz no mapa e
+    sem porta não entra em pendente — o diff colado não substitui levantamento, fluxo e fotografia."""
+    print("=== requisitos do trabalho: causa raiz, fluxo da porta e transversal crítico (CL-573)")
+    raiz = Path(tempfile.mkdtemp(prefix="harness-requisitos-"))
+    try:
+        base = raiz / "library" / "Framework" / "Core" / "Domain" / "Aggregates" / "Handlers"
+        base.mkdir(parents=True)
+        (base / "AggregateHandlerBase.cs").write_text(BASE_AGREGADO, encoding="utf-8")
+        dominio = raiz / "source" / "Cadastro.Svc.Domain"
+        dominio.mkdir(parents=True)
+        for n in ["CacheInfo"] + [f"Item{i:02d}" for i in range(54)]:
+            (dominio / f"{n}Handlers.cs").write_text(HANDLER_AGREGADO.format(n=n), encoding="utf-8")
+        servicos = raiz / "source" / "Cadastro.Svc.Application" / "CacheInfos" / "Services"
+        servicos.mkdir(parents=True)
+        (servicos / "CacheInfoService.cs").write_text(SERVICO_CACHEINFO, encoding="utf-8")
+        api = raiz / "source" / "Cadastro.Svc.Api"
+        api.mkdir(parents=True)
+        (api / "CadastrosController.cs").write_text(CONTROLLER_CADASTRO, encoding="utf-8")
+        (api / "Program.cs").write_text(PROGRAMA_CADASTRO, encoding="utf-8")
+        pasta = raiz / ".harness"
+        shutil.copytree(NUCLEO, pasta, ignore=shutil.ignore_patterns("__pycache__"))
+        for comando in (["git", "init", "-q"], ["git", "add", "-A", "library", "source"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, **UTF8)
+
+        def py(script: str, *args: str):
+            return subprocess.run([sys.executable, str(pasta / script), *args], cwd=raiz, **UTF8)
+
+        r = py("extrair.py")
+        checar("extrair.py roda no repo do CL-573", r.returncode == 0, r.stderr[-400:])
+        if r.returncode:
+            return
+        cat = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+        aggr = next(n for n in cat["nos"] if n.get("nome") == "AggregateHandlerBase")
+        servico = next(n for n in cat["nos"] if n["id"].endswith("CacheInfoService.GravarAsync") or
+                       n["id"].split("__sig_")[0].endswith("CacheInfoService.GravarAsync"))
+        fora = next(n for n in cat["nos"] if n.get("nome") == "GravarItem07AggregateHandler")
+        checar("handler de *Aggregate fica ligado à mensagem pela cadeia genérica (não pelo sufixo)",
+               any(a["tipo"] == "trata" and a["para"] == "GravarCacheInfoAggregate" and a.get("origem") == "cadeia-generica"
+                   for a in cat["arestas"]))
+
+        fluxo = py("extrair.py", "--fluxo", "POST /api/cadastros", "--profundidade", "6").stdout
+        checar("harness_fluxo mostra a base no caminho como transversal sem anotação",
+               "## Transversais no caminho" in fluxo and "AggregateHandlerBase" in fluxo and "**sem anotação**" in fluxo,
+               fluxo[-900:])
+        checar("harness_fluxo sinaliza LACUNA BLOQUEANTE para a base de grau ≥ 50",
+               "## LACUNA BLOQUEANTE" in fluxo and aggr["id"] in fluxo.split("## LACUNA BLOQUEANTE")[-1], fluxo[-600:])
+
+        trabalhos = pasta / "trabalhos"
+        trabalhos.mkdir(exist_ok=True)
+        lista = "\n## Arquivos autorizados\n- `source/Cadastro.Svc.Application/CacheInfos/Services/CacheInfoService.cs`\n"
+        so_diff = ("veredito: elaboracao\ntipo: bugfix\n\n## Tarefa\naplica o diff colado:\n```diff\n"
+                   "+ catch (DbUpdateException) { retry }\n```\n" + lista)
+        (trabalhos / "fix-cacheinfo.md").write_text(so_diff, encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("bugfix só com o diff colado: requisitos recusa (sem causa raiz nem porta)",
+               r.returncode == 1 and "Causa raiz" in r.stdout and "porta:" in r.stdout, r.stdout[-500:])
+        v = py("validar_entrega.py", "--trabalho", "fix-cacheinfo")
+        checar("validar_entrega recusa implementar bugfix sem causa raiz (saída 8, sem gastar rodada)",
+               v.returncode == 8 and "CAUSA RAIZ" in v.stdout, (v.stdout + v.stderr)[-500:])
+
+        def trabalho(simbolo: str, valor: str) -> str:
+            return so_diff.replace(lista, "") + (f"\n## Causa raiz\n- sintoma: 23505 em IX_CacheInfos_Chave_Ativa\n"
+                                                 f"- `{simbolo}@{valor}` — o retry nunca roda\n"
+                                                 "- porta: POST /api/cadastros\n" + lista)
+
+        (trabalhos / "fix-cacheinfo.md").write_text(trabalho(servico["id"], servico["hash"]), encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("com causa e porta, a base de grau ≥ 50 sem anotação no fluxo ainda bloqueia",
+               r.returncode == 1 and aggr["id"] in r.stdout and "sem anotação curada" in r.stdout, r.stdout[-600:])
+
+        anotacoes = pasta / "anotacoes.md"
+        antes = anotacoes.read_text(encoding="utf-8") if anotacoes.exists() else ""
+        anotacoes.write_text(antes + f"\n- `{aggr['id']}` — [transversal] base sem efeito descrito\n", encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("anotação sem arquivo:linha não é curada: continua bloqueando", r.returncode == 1, r.stdout[-300:])
+        anotacoes.write_text(antes + f"\n- `{aggr['id']}` — [transversal] Handle captura TODA exceção, registra no "
+                             "IValidationHandler e devolve default: quem chama nunca vê a exceção "
+                             "(AggregateHandlerBase.cs:16)\n", encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("com a anotação curada, o trabalho passa e o atestado é gravado",
+               r.returncode == 0 and (trabalhos / "fix-cacheinfo.requisitos.json").is_file(), r.stdout[-500:])
+
+        hook = NUCLEO.parent / "claude-code-harness" / ".claude" / "hooks" / "portao_escrita.py"
+        texto = (trabalhos / "fix-cacheinfo.md").read_text(encoding="utf-8")
+        payload = json.dumps({"tool_name": "Write", "cwd": str(raiz), "tool_input": {
+            "file_path": str(trabalhos / "fix-cacheinfo.md"), "content": texto.replace("elaboracao", "pendente")}})
+        env = {k: x for k, x in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
+        h = subprocess.run([sys.executable, str(hook)], input=payload, env=env, **UTF8)
+        checar("portão deixa entrar em pendente com o atestado do mapa", h.returncode == 0, h.stderr[-300:])
+
+        (trabalhos / "fix-cacheinfo.md").write_text(trabalho(servico["id"], "000000000000"), encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("hash da causa raiz que não confere com o catálogo é lacuna", r.returncode == 1 and "hash atual" in r.stdout,
+               r.stdout[-300:])
+        (trabalhos / "fix-cacheinfo.md").write_text(trabalho(fora["id"], fora["hash"]), encoding="utf-8")
+        r = py("requisitos_trabalho.py", "fix-cacheinfo")
+        checar("causa raiz fora do fluxo da porta é lacuna", r.returncode == 1 and "não está no fluxo" in r.stdout,
+               r.stdout[-300:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
+SERVICO_CL573 = """using MediatR;
+using Microsoft.EntityFrameworkCore;
+
+namespace Cadastro.Svc.Application.CacheInfos.Services
+{
+    public interface ICacheInfoService { Task GravarAsync(string chave, string valor, CancellationToken cancellationToken); }
+
+    public class CacheInfoService : ICacheInfoService
+    {
+        private readonly IMediator _mediator;
+        private readonly ICacheInfoQuery _consulta;
+
+        public CacheInfoService(IMediator mediator, ICacheInfoQuery consulta)
+        {
+            _mediator = mediator;
+            _consulta = consulta;
+        }
+
+        public async Task GravarAsync(string chave, string valor, CancellationToken cancellationToken)
+        {
+            var atual = await _consulta.GetAtivoPorChave(chave, cancellationToken);
+            if (atual is not null)
+                await _mediator.Send(new DescartarCacheInfoAggregate { Id = atual.Id }, cancellationToken);
+            try
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave, Valor = valor }, cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave, Valor = valor }, cancellationToken);
+            }
+        }
+    }
+}
+"""
+
+TESTE_DESCARTE_CL573 = """namespace Cadastro.Svc.Tests.UnitTests.CacheInfos
+{
+    public class CacheInfoServiceDescarteTests
+    {
+        private readonly Mock<IMediator> _mediator = new();
+        private readonly Mock<ICacheInfoQuery> _consulta = new();
+
+        [Fact]
+        [Trait("Criterio", "C1")]
+        public async Task Repete_a_gravacao_quando_a_chave_ativa_ja_existe()
+        {
+            _mediator.SetupSequence(m => m.Send(It.IsAny<GravarCacheInfoAggregate>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new DbUpdateException("23505"))
+                .ReturnsAsync(new CacheInfo());
+            var servico = new CacheInfoService(_mediator.Object, _consulta.Object);
+            await servico.GravarAsync("k", "v", CancellationToken.None);
+            _mediator.Verify(m => m.Send(It.IsAny<GravarCacheInfoAggregate>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        }
+    }
+}
+"""
+
+CONSULTA_CL573 = """namespace Cadastro.Svc.Queries.CacheInfos
+{
+    public class CacheInfoQuery : ICacheInfoQuery
+    {
+        private readonly DataContext _context;
+        public CacheInfoQuery(DataContext context) { _context = context; }
+
+        public async Task<CacheInfo> GetAtivoPorChave(string chave, CancellationToken cancellationToken)
+        {
+            return await _context.CacheInfos.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Chave == chave && c.EstaAtivo, cancellationToken);
+        }
+    }
+}
+"""
+
+CONTEXTO_CL573 = """namespace Cadastro.Svc.Infra.Data
+{
+    public class DataContext : DbContext
+    {
+        private readonly IAcessoUsuario _acesso;
+        public DataContext(DbContextOptions<DataContext> options, IAcessoUsuario acesso) : base(options) { _acesso = acesso; }
+
+        public DbSet<CacheInfo> CacheInfos { get; set; }
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.ApplyConfigurationsFromAssembly(typeof(DataContext).Assembly);
+            modelBuilder.Entity<CacheInfo>().HasQueryFilter(c => c.EstaAtivo && _acesso.EmpresasPermitidas.Contains(c.EmpresaId));
+        }
+    }
+}
+"""
+
+CONFIGURACAO_CL573 = """namespace Cadastro.Svc.Infra.Data.Configurations
+{
+    public class CacheInfoConfiguration : IEntityTypeConfiguration<CacheInfo>
+    {
+        public void Configure(EntityTypeBuilder<CacheInfo> builder)
+        {
+            builder.ToTable("CacheInfos");
+            builder.HasKey(c => c.Id);
+            builder.HasIndex(c => c.Chave).IsUnique().HasFilter("\\"EstaAtivo\\" = true").HasDatabaseName("IX_CacheInfos_Chave_Ativa");
+        }
+    }
+}
+"""
+
+ENTIDADE_CL573 = """namespace Cadastro.Svc.Domain.CacheInfos
+{
+    public class CacheInfo
+    {
+        public Guid Id { get; private set; }
+        public string Chave { get; private set; }
+        public string Valor { get; private set; }
+        public bool EstaAtivo { get; private set; }
+        public Guid EmpresaId { get; private set; }
+    }
+
+    public class GravarCacheInfoAggregate : IRequest<CacheInfo> { public string Chave { get; set; } public string Valor { get; set; } }
+    public class DescartarCacheInfoAggregate : IRequest<CacheInfo> { public Guid Id { get; set; } }
+}
+"""
+
+
+def na_linha(texto: str, marcador: str, linha: int) -> str:
+    """Empurra o texto com linhas em branco até `marcador` cair em `linha` — as mesmas do cadastro.svc."""
+    atual = texto[:texto.index(marcador)].count("\n") + 1
+    assert atual <= linha, (marcador, atual)
+    return "\n" * (linha - atual) + texto
+
+
+def detectores_do_cl573() -> None:
+    """C4/C5/C6 (CL-573) no repositório com a forma do cadastro.svc antes da correção: o inventário das regras r11/r12 e
+    da regra de teste acusa os arquivos e linhas da validação; sem a regra r12, a régua de consultas avisa."""
+    print("=== detectores do CL-573: catch morto, mock que lança, chave única sob filtro")
+    raiz = Path(tempfile.mkdtemp(prefix="harness-cl573-"))
+    try:
+        base = raiz / "library" / "Framework" / "Core" / "Domain" / "Aggregates" / "Handlers"
+        base.mkdir(parents=True)
+        (base / "AggregateHandlerBase.cs").write_text(BASE_AGREGADO, encoding="utf-8")
+        arquivos = {
+            "source/Cadastro.Svc.Application/CacheInfos/Services/CacheInfoService.cs":
+                na_linha(SERVICO_CL573, "catch (DbUpdateException)", 36),
+            "source/Cadastro.Svc.Tests/UnitTests/CacheInfos/CacheInfoServiceDescarteTests.cs": TESTE_DESCARTE_CL573,
+            "source/Cadastro.Svc.Queries/CacheInfos/CacheInfoQuery.cs": na_linha(CONSULTA_CL573, "return await _context", 42),
+            "source/Cadastro.Svc.Infra/Data/DataContext.cs": na_linha(CONTEXTO_CL573, "modelBuilder.Entity<CacheInfo>()", 151),
+            "source/Cadastro.Svc.Infra/Data/Configurations/CacheInfoConfiguration.cs": CONFIGURACAO_CL573,
+            "source/Cadastro.Svc.Domain/CacheInfos/CacheInfo.cs": ENTIDADE_CL573,
+            "source/Cadastro.Svc.Api/Program.cs": PROGRAMA_CADASTRO,
+        }
+        for rel, texto in arquivos.items():
+            (raiz / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raiz / rel).write_text(texto, encoding="utf-8")
+        pasta = raiz / ".harness"
+        shutil.copytree(NUCLEO, pasta, ignore=shutil.ignore_patterns("__pycache__"))
+        for comando in (["git", "init", "-q"], ["git", "add", "-A", "library", "source"],
+                        ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, **UTF8)
+        (raiz / ".git" / "info" / "exclude").write_text(".harness/\n", encoding="utf-8")
+
+        def py(script: str, *args: str):
+            return subprocess.run([sys.executable, str(pasta / script), *args], cwd=raiz, **UTF8)
+
+        def no_validador(codigo: str) -> str:
+            r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, '.harness'); "
+                                "import validar_entrega as v; from pathlib import Path; raiz = Path('.').resolve()\n"
+                                + codigo], cwd=raiz, **UTF8)
+            return r.stdout + r.stderr
+
+        r = py("extrair.py")
+        checar("extrair.py roda no repo com a forma do cadastro.svc", r.returncode == 0, r.stderr[-400:])
+        if r.returncode:
+            return
+        cat = json.loads((pasta / "catalogo.json").read_text(encoding="utf-8"))
+        info = (cat.get("indices") or {}).get("CacheInfo") or {}
+        checar("catálogo guarda o filtro do índice único e o HasQueryFilter da entidade",
+               any(i.get("filtro") == '"EstaAtivo" = true' and i.get("unico") for i in info.get("indices") or [])
+               and any(g.get("linha") == 151 and "EmpresaId" in g.get("colunas", []) for g in info.get("filtros_globais") or []),
+               json.dumps(info, ensure_ascii=False)[:600])
+
+        nova = "source/Cadastro.Svc.Queries/CacheInfos/CacheInfoPorChaveQuery.cs"
+        (raiz / nova).write_text(CONSULTA_CL573.replace("class CacheInfoQuery", "class CacheInfoPorChaveQuery"),
+                                 encoding="utf-8")
+        saida = no_validador(f"v_, _p, _r, notas = v.etapa_consultas(raiz, ['{nova}'])\nprint('\\n'.join(notas))")
+        checar("sem a regra r12, a régua de consultas avisa a leitura pela chave única sob o filtro de acesso",
+               "ATENÇÃO — leitura pela chave de índice único sob filtro global" in saida and "DataContext.cs:151" in saida,
+               saida[-600:])
+        (raiz / nova).unlink()
+
+        regras = (("r11", "catch-morto-em-agregado", "Retry de persistência fora do handler do agregado"),
+                  ("r12", "chave-unica-sob-filtro", "Leitura de idempotência ignora o filtro de acesso"),
+                  ("r13", "mock-agregado-lanca", "Teste não faz o agregado lançar"))
+        for id_regra, detector, titulo in regras:
+            r = py("arquitetura.py", "--regra", id_regra, "--detector", detector, "--titulo", titulo,
+                   "--conserto", "trate pelo resultado do agregado; leia com IgnoreQueryFilters()", "--quem", "Fulana")
+            checar(f"regra {id_regra} registrada com o detector {detector}", f"regra {id_regra} gravada" in r.stdout,
+                   (r.stdout + r.stderr)[-300:])
+        inventario = py("estrutura_codigo.py", "--regras", "--inventario").stdout
+        secoes = {m.group(1): m.group(2) for m in re.finditer(r"^## (r1\d) — .*?\n(.*?)(?=^## |\Z)", inventario, re.M | re.S)}
+        checar("C4: r11 acusa CacheInfoService.cs:36",
+               "- source/Cadastro.Svc.Application/CacheInfos/Services/CacheInfoService.cs: 1 ocorrência(s) — linhas 36"
+               in secoes.get("r11", ""), inventario[-900:])
+        checar("C6: r12 acusa CacheInfoQuery.cs:42",
+               "- source/Cadastro.Svc.Queries/CacheInfos/CacheInfoQuery.cs: 1 ocorrência(s) — linhas 42"
+               in secoes.get("r12", ""), inventario[-900:])
+        checar("C5: a regra de teste acusa CacheInfoServiceDescarteTests.cs",
+               "- source/Cadastro.Svc.Tests/UnitTests/CacheInfos/CacheInfoServiceDescarteTests.cs: 1 ocorrência(s)"
+               in secoes.get("r13", ""), inventario[-900:])
+
+        servico, teste = list(arquivos)[:2]
+        for rel in (servico, teste):
+            (raiz / rel).write_text((raiz / rel).read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        saida = no_validador(f"violacoes, notas = v.etapa_estrutura(raiz, ['{servico}'], {{}}, {{}}, ['{teste}'])\n"
+                             "print('\\n'.join(f\"{x['arquivo']}:{x['linha']} {x['titulo']}\" for x in violacoes))\n"
+                             "print('\\n'.join(notas))")
+        checar("validador reprova o catch morto no serviço tocado (r11)",
+               re.search(r"CacheInfoService\.cs:36 regra r11 .*catch \(DbUpdateException\) em volta de "
+                         r"Send\(GravarCacheInfoAggregate\)", saida) is not None, saida[-900:])
+        checar("validador mede o teste tocado e reprova o mock que lança (r13)",
+               re.search(r"CacheInfoServiceDescarteTests\.cs:\d+ regra r13 .*GravarCacheInfoAggregate \(ThrowsAsync\)", saida)
+               is not None and "regras de teste (r13)" in saida, saida[-900:])
+
+        corrigido = SERVICO_CL573.replace("""            try
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave, Valor = valor }, cancellationToken);
+            }
+            catch (DbUpdateException)
+            {
+                await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave, Valor = valor }, cancellationToken);
+            }""", """            var gravado = await _mediator.Send(new GravarCacheInfoAggregate { Chave = chave, Valor = valor }, cancellationToken);
+            if (gravado is null)
+                throw new CacheInfoNaoGravadoException(chave);""")
+        (raiz / servico).write_text(corrigido, encoding="utf-8")
+        consulta = "source/Cadastro.Svc.Queries/CacheInfos/CacheInfoQuery.cs"
+        (raiz / consulta).write_text(CONSULTA_CL573.replace("AsNoTracking()", "AsNoTracking().IgnoreQueryFilters()"),
+                                     encoding="utf-8")
+        saida = no_validador(f"violacoes, notas = v.etapa_estrutura(raiz, ['{servico}', '{consulta}'], {{}}, {{}}, [])\n"
+                             "print('\\n'.join(x['titulo'] for x in violacoes))")
+        checar("depois da correção (resultado do agregado, IgnoreQueryFilters) r11 e r12 ficam quietos",
+               "regra r11" not in saida and "regra r12" not in saida, saida[-600:])
+    finally:
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
 def main() -> int:
+    registros_do_extrator()
+    requisitos_do_bugfix()
+    detectores_do_cl573()
     tmp = Path(tempfile.mkdtemp(prefix="harness-envelope-"))
     try:
         return executar(tmp)

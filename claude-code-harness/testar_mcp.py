@@ -199,7 +199,10 @@ def main() -> int:
                               ("keyset", "paginacao-por-chave"), ("saga", "gerenciador-de-processo"),
                               ("FaturamentoProcessManager", "gerenciador-de-processo"), ("supervisor", "gerenciador-de-processo"),
                               ("202", "requisicao-assincrona"), ("polling", "requisicao-assincrona"),
-                              ("requisição assíncrona", "requisicao-assincrona")):
+                              ("requisição assíncrona", "requisicao-assincrona"), ("upsert", "escrita-atomica"),
+                              ("on conflict", "escrita-atomica"), ("SKIP LOCKED", "escrita-atomica"),
+                              ("race condition", "escrita-atomica"), ("ExecuteUpdate", "escrita-atomica"),
+                              ("bulk", "consulta-sql-bruta")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
@@ -207,7 +210,7 @@ def main() -> int:
         familia = {"marcadores", "command", "query", "handler-comando", "handler-query", "handler-evento", "evento-de-dominio",
                    "evento-de-integracao", "producer", "consumer", "worker", "job", "repositorio", "unidade-de-trabalho",
                    "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario",
-                   "gerenciador-de-processo", "requisicao-assincrona"}
+                   "gerenciador-de-processo", "requisicao-assincrona", "escrita-atomica"}
         checar("a família inteira de papéis tem exemplo", familia <= set(secoes))
         checar("todo exemplo de C# diz o que não fazer",
                all("Não faça" in s for s in secoes.values()))

@@ -1567,6 +1567,89 @@ def estado_em_memoria(rc) -> None:
            len(rc.detectar("class A { bool F() => DateTime.Today > DateTime.UtcNow; }", "a.cs", "hora-local")) == 1)
 
 
+def verificar_e_gravar(rc) -> None:
+    """2.17: escrita que depende de leitura em dois passos (inserir se não existe, get-or-create, numerar pela contagem)
+    — a família que duas requisições ao mesmo tempo quebram (provado no PostgreSQL 16: 9 linhas para a mesma chave sem
+    índice único) — e as formas parecidas que não são corrida: coleção em memória, guarda de não encontrado, alvos
+    diferentes, violação tratada, comando atômico no método, semeadura, gravação antes da leitura e teste."""
+    acha = lambda codigo, caminho: rc.detectar(codigo, caminho, "verificar-e-gravar")
+    positivos = {
+        "Any com predicado antes de Add no mesmo DbSet": ("src/App/Clientes/CriarClienteHandler.cs",
+            "public sealed class CriarClienteHandler(LojaDbContext contexto)\n{\n    public async Task<bool> Handle(string doc, "
+            "CancellationToken ct)\n    {\n        if (await contexto.Clientes.AnyAsync(c => c.Documento == doc, ct)) return false;\n"
+            "        contexto.Clientes.Add(new Cliente(doc));\n        await contexto.SaveChangesAsync(ct);\n"
+            "        return true;\n    }\n}", 6),
+        "get-or-create no repositório (FirstOrDefault e Add dentro do if)": ("src/App/Basket/BasketService.cs",
+            "public class BasketService\n{\n    private readonly IRepository<Basket> _basketRepository;\n"
+            "    public async Task<Basket> AddItemToBasket(string username, int id)\n    {\n"
+            "        var basket = await _basketRepository.FirstOrDefaultAsync(new BasketWithItemsSpecification(username));\n"
+            "        if (basket == null)\n        {\n            basket = new Basket(username);\n"
+            "            await _basketRepository.AddAsync(basket);\n        }\n        basket.AddItem(id);\n"
+            "        return basket;\n    }\n}", 10),
+        "FirstOrDefault com else que soma": ("src/App/Saldos/SomarSaldo.cs",
+            "public sealed class SomarSaldo(LojaDbContext _db)\n{\n    public async Task Executar(Guid id, int valor, "
+            "CancellationToken ct)\n    {\n        var s = await _db.Saldos.FirstOrDefaultAsync(x => x.ClienteId == id, ct);\n"
+            "        if (s is null) _db.Saldos.Add(new Saldo(id, valor)); else s.Somar(valor);\n"
+            "        await _db.SaveChangesAsync(ct);\n    }\n}", 6),
+        "Existe no repositório e Adicionar": ("src/App/Clientes/CadastrarClienteHandler.cs",
+            "public sealed class CadastrarClienteHandler(IClienteRepository _clientes)\n{\n    public async Task Handle(string doc, "
+            "CancellationToken ct)\n    {\n        if (await _clientes.ExisteAsync(doc, ct)) throw new RegraDeNegocioException(\"já existe\");\n"
+            "        await _clientes.AdicionarAsync(Cliente.Criar(doc), ct);\n    }\n}", 6),
+        "Count para numerar": ("src/App/Pedidos/NumerarPedido.cs",
+            "public sealed class NumerarPedido(LojaDbContext db)\n{\n    public async Task Executar(Guid id, CancellationToken ct)\n"
+            "    {\n        var n = await db.Pedidos.CountAsync(p => p.ClienteId == id, ct);\n"
+            "        db.Pedidos.Add(new Pedido(id, n + 1));\n    }\n}", 6),
+        "Set<T>() com Find e Add dentro do if": ("src/App/Estoques/Repor.cs",
+            "public sealed class Repor(LojaDbContext contexto)\n{\n    public async Task Executar(Guid produtoId, CancellationToken ct)\n"
+            "    {\n        var estoque = await contexto.Set<Estoque>().FindAsync([produtoId], ct);\n        if (estoque is null)\n"
+            "        {\n            contexto.Set<Estoque>().Add(new Estoque(produtoId));\n        }\n    }\n}", 8),
+    }
+    for nome, (caminho, codigo, linha) in positivos.items():
+        achados = acha(codigo, caminho)
+        checar(f"verificar-e-gravar acusa: {nome}", [a[0] for a in achados] == [linha]
+               and "verificar e gravar sem comando atômico" in achados[0][1], str(achados))
+    corpo_any = ("    public async Task<bool> Handle(string doc, CancellationToken ct)\n    {\n"
+                 "        if (await contexto.Clientes.AnyAsync(c => c.Documento == doc, ct)) return false;\n"
+                 "        contexto.Clientes.Add(new Cliente(doc));\n")
+    negativos = {
+        "lista local em memória": ("src/App/Itens/Juntar.cs",
+            "public sealed class Juntar { public void Executar(Item item) { var itens = new List<Item>(); "
+            "if (!itens.Any(i => i.Id == item.Id)) itens.Add(item); } }"),
+        "campo List na classe": ("src/App/Nomes/Registro.cs",
+            "public sealed class Registro { private readonly List<string> _nomes = []; public void Registrar(string n) "
+            "{ if (!_nomes.Any(x => x == n)) _nomes.Add(n); } }"),
+        "guarda de não encontrado e Add de outro objeto": ("src/App/Pedidos/DuplicarPedido.cs",
+            "public sealed class DuplicarPedido(IPedidoRepository _pedidos) { public async Task<bool> Executar(Guid id, "
+            "CancellationToken ct) { var pedido = await _pedidos.ObterPorIdAsync(id, ct); if (pedido is null) return false; "
+            "_pedidos.Adicionar(pedido.Duplicar()); return true; } }"),
+        "verificação e gravação em alvos diferentes": ("src/App/Pedidos/AbrirPedido.cs",
+            "public sealed class AbrirPedido(LojaDbContext _db) { public async Task Executar(Guid clienteId, CancellationToken ct) "
+            "{ if (!await _db.Clientes.AnyAsync(c => c.Id == clienteId, ct)) return; _db.Pedidos.Add(Pedido.Abrir(clienteId)); } }"),
+        "violação de unicidade tratada (23505)": ("src/App/Clientes/CriarCliente.cs",
+            "public sealed class CriarCliente(LojaDbContext contexto)\n{\n" + corpo_any +
+            "        try { await contexto.SaveChangesAsync(ct); }\n        catch (DbUpdateException ex) when (ex.InnerException is "
+            "PostgresException { SqlState: \"23505\" }) { return false; }\n        return true;\n    }\n}"),
+        "comando atômico no mesmo método (ON CONFLICT)": ("src/App/Clientes/CriarCliente.cs",
+            "public sealed class CriarCliente(LojaDbContext contexto)\n{\n" + corpo_any +
+            "        await contexto.Database.ExecuteSqlAsync($\"INSERT INTO \\\"Clientes\\\" (\\\"Documento\\\") VALUES ({doc}) "
+            "ON CONFLICT (\\\"Documento\\\") DO NOTHING\", ct);\n        return true;\n    }\n}"),
+        "transação serializável": ("src/App/Clientes/CriarCliente.cs",
+            "public sealed class CriarCliente(LojaDbContext contexto)\n{\n" + corpo_any.replace(
+                "    {\n", "    {\n        await using var t = await contexto.Database.BeginTransactionAsync("
+                "IsolationLevel.Serializable, ct);\n", 1) + "        return true;\n    }\n}"),
+        "semeadura (Any sem predicado)": ("src/App/Infra/Dados.cs",
+            "public sealed class Dados(LojaDbContext db) { public async Task GarantirAdmin(CancellationToken ct) "
+            "{ if (!await db.Usuarios.AnyAsync(ct)) db.Usuarios.Add(new Usuario(\"admin\")); } }"),
+        "gravação antes da contagem": ("src/App/Itens/Ordem.cs",
+            "public sealed class Ordem(LojaDbContext db) { public async Task<int> Executar(Item item, CancellationToken ct) "
+            "{ db.Itens.Add(item); return await db.Itens.CountAsync(i => i.Grupo == item.Grupo, ct); } }"),
+        "arquivo de teste": ("tests/App.Tests/CriarClienteTests.cs",
+            "public sealed class CriarClienteTests(LojaDbContext contexto)\n{\n" + corpo_any + "        return true;\n    }\n}"),
+    }
+    for nome, (caminho, codigo) in negativos.items():
+        checar(f"verificar-e-gravar ignora: {nome}", acha(codigo, caminho) == [], str(acha(codigo, caminho)))
+
+
 def filtros_nomeados(cc, rc, cfg, consulta) -> None:
     """EF Core 10: filtro global nomeado e IgnoreQueryFilters(["Nome"]) desligam só aquele filtro."""
     contexto = ("public class LojaContext : DbContext {\n public DbSet<Conta> Contas { get; set; }\n"
@@ -1735,6 +1818,12 @@ def regras_arquitetura() -> None:
          "class A { async Task F() { await Task.Run(() => X()); var t = Task.Run(() => 1); } }"),
         ("hora-local", "class A { void F() { var d = DateTime.Now; } }",
          "class A { void F() { var d = DateTime.UtcNow; var o = DateTimeOffset.Now; } }"),
+        ("verificar-e-gravar", "public sealed class CriarCliente(LojaDbContext contexto) { public async Task Handle(string doc, "
+                               "CancellationToken ct) { if (await contexto.Clientes.AnyAsync(c => c.Documento == doc, ct)) "
+                               "return; contexto.Clientes.Add(new Cliente(doc)); } }",
+         "public sealed class SomarPontos(LojaDbContext contexto) { public Task<int> Handle(Guid id, int pontos, "
+         "CancellationToken ct) => contexto.Saldos.Where(s => s.ClienteId == id).ExecuteUpdateAsync(s => "
+         "s.SetProperty(x => x.Pontos, x => x.Pontos + pontos), ct); }"),
         ("estado-em-memoria", "public sealed class Orquestrador : BackgroundService { private readonly Channel<Pedido> _fila = "
                               "Channel.CreateUnbounded<Pedido>(); protected override Task ExecuteAsync(CancellationToken ct) "
                               "=> Task.CompletedTask; }",
@@ -1801,6 +1890,7 @@ def regras_arquitetura() -> None:
                str(rc.detectar(negativo, caminho, detector)))
     detectores_do_agregado(rc)
     estado_em_memoria(rc)
+    verificar_e_gravar(rc)
     achados_erro = rc.detectar(casos[[c[0] for c in casos].index("erro-sem-campo")][1], "src/Api/A.cs", "erro-sem-campo")
     checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
            len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)
@@ -2563,6 +2653,34 @@ public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IM
                             "Processos; ao reiniciar, o worker retoma do banco os que estão em andamento\n", encoding="utf-8")
         codigo, saida = validar(True)
         checar("fluxo: com o estado do processo respondido, segue", codigo == 0, saida[-400:])
+
+        escrita = ("namespace Loja.App;\npublic sealed class CadastrarClienteHandler(IClienteRepositorio repositorio)\n{\n"
+                   "    public async Task Handle(string documento, CancellationToken ct)\n    {\n"
+                   "        if (await repositorio.ExisteAsync(documento, ct))\n"
+                   "            throw new RegraDeNegocioException(\"documento já cadastrado\");\n"
+                   "        await repositorio.AdicionarAsync(Cliente.Criar(documento), ct);\n    }\n}\n")
+        rel4 = "src/Loja.App/CadastrarClienteHandler.cs"
+        (raiz / rel4).write_text(escrita, encoding="utf-8")
+        lista4 = f"veredito: aprovado\n\n## Arquivos autorizados\n- `{rel}`\n- `{rel4}`\n"
+        trabalho.write_text(lista4, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: verificar e depois gravar no mesmo alvo exige a seção só com o comando atômico (8), sem regra registrada",
+               codigo == 8 and "verifica e depois grava no mesmo alvo" in saida
+               and "escrita que depende de leitura (o comando atômico" in saida and "CadastrarClienteHandler.cs:8" in saida
+               and "estado do processo" not in saida and "saga" not in saida.split("não cobre:")[-1], saida[-500:])
+        trabalho.write_text(lista4 + "\n## Consistência e cancelamento\n- escrita que depende de leitura: índice único em "
+                            "Clientes(Documento); a violação (23505) vira o mesmo erro de negócio do ExisteAsync\n",
+                            encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: com o índice único e a violação respondidos, segue", codigo == 0, saida[-400:])
+        (raiz / rel4).write_text(escrita.replace(
+            "        await repositorio.AdicionarAsync(Cliente.Criar(documento), ct);\n",
+            "        try { await repositorio.AdicionarAsync(Cliente.Criar(documento), ct); }\n"
+            "        catch (DbUpdateException e) when (e.InnerException is PostgresException { SqlState: \"23505\" })\n"
+            "        { throw new RegraDeNegocioException(\"documento já cadastrado\"); }\n"), encoding="utf-8")
+        trabalho.write_text(lista4, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: com a violação de unicidade tratada no código, a seção não é exigida", codigo == 0, saida[-400:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 

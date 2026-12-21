@@ -1080,6 +1080,14 @@ APELIDOS_EXEMPLO = {
     "long-running": "requisicao-assincrona", "async-request-reply": "requisicao-assincrona",
     "request-reply": "requisicao-assincrona", "303": "requisicao-assincrona", "operacao-longa": "requisicao-assincrona",
     "processamento-assincrono": "requisicao-assincrona", "status-da-operacao": "requisicao-assincrona",
+    "upsert": "escrita-atomica", "merge": "escrita-atomica", "on-conflict": "escrita-atomica", "onconflict": "escrita-atomica",
+    "insert-or-update": "escrita-atomica", "get-or-create": "escrita-atomica", "skip-locked": "escrita-atomica",
+    "skiplocked": "escrita-atomica", "fila-em-tabela": "escrita-atomica", "executeupdate": "escrita-atomica",
+    "execute-update": "escrita-atomica", "condicao-de-corrida": "escrita-atomica", "race-condition": "escrita-atomica",
+    "corrida": "escrita-atomica", "atomico": "escrita-atomica", "verificar-e-gravar": "escrita-atomica",
+    "check-then-act": "escrita-atomica", "chave-de-idempotencia": "escrita-atomica", "idempotency-key": "escrita-atomica",
+    "advisory-lock": "escrita-atomica", "reserva": "escrita-atomica",
+    "bulk": "consulta-sql-bruta", "carga-em-massa": "consulta-sql-bruta", "sqlbulkcopy": "consulta-sql-bruta",
 }
 SUFIXO_EXEMPLO = {
     "IntegrationEventHandler": "consumer", "DomainEventHandler": "handler-evento", "NotificationHandler": "handler-evento",

@@ -1685,6 +1685,9 @@ ITENS_CONSISTENCIA = (("fronteira da transação", r"transa|commit|unidade de tr
                       ("saga (checklist respondido)", r"saga|compensa|orquestra|coreograf"))
 ITEM_ESTADO_DO_PROCESSO = ("estado do processo (onde vive e de onde retoma se reiniciar no meio)",
                            r"reinic|restart|retom|checkpoint|sobreviv|deploy|dur[aá]vel|persistid")
+ITEM_ESCRITA_ATOMICA = ("escrita que depende de leitura (o comando atômico e o índice único que a garantem)",
+                        r"at[oô]mic|upsert|on\s+conflict|\bmerge\b|skip\s+locked|executeupdate|[ií]ndice\s+[uú]nico|"
+                        r"unicidade|holdlock|23505|2627|2601")
 RE_PROCESSO = re.compile(r"\b(?:BackgroundService|IHostedService|IHostedLifecycleService|IJob|ISaga|IBackgroundJobClient|"
                          r"IRecurringJobManager|SagaStateMachineInstance)\b|MassTransitStateMachine\s*<|"
                          r"\b(?:BackgroundJob\.(?:Enqueue|Schedule)|RecurringJob\.AddOrUpdate)\b|"
@@ -1702,13 +1705,15 @@ def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: 
     fecha, até onde o token vale, como a mensagem não se perde nem duplica, e se precisa de saga — e também quando tem
     processo de fundo, fila ou estado de vida longa (serviço hospedado, job, saga, gerenciador de processo, ou o que o
     detector `estado-em-memoria` acha): aí entra o estado do processo — onde vive e de onde retoma se reiniciar no meio.
+    E quando o código da unidade verifica e depois grava no mesmo alvo (detector `verificar-e-gravar`): aí só se exige o
+    comando atômico e o índice único que garantem a escrita que depende de leitura.
     Vale mesmo sem a regra registrada: é a pergunta de arquitetura que o plano responde, não uma régua de estilo."""
     try:
         regras = _regras()
         cfg = regras.config_regras(None, raiz)
     except ImportError:
         regras, cfg = None, {}
-    commit, mensagem, processo = [], [], []
+    commit, mensagem, processo, escrita = [], [], [], []
     for rel in producao:
         if not rel.endswith(".cs"):
             continue
@@ -1722,22 +1727,27 @@ def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: 
             mensagem.append(rel)
         try:
             em_memoria = regras.detectar(texto, rel, "estado-em-memoria", cfg) if regras is not None else []
+            verificada = regras.detectar(texto, rel, "verificar-e-gravar", cfg) if regras is not None else []
         except Exception:  # sem tree-sitter a régua de estrutura já avisa; aqui sobra o RE_PROCESSO
-            em_memoria = []
+            em_memoria, verificada = [], []
+        if verificada:
+            escrita.append(f"{rel}:{verificada[0][0]}")
         if em_memoria:
             processo.append(f"{rel}:{em_memoria[0][0]} ({em_memoria[0][1].split(':')[0][:60]})")
         elif RE_PROCESSO.search(texto):
             processo.append(rel)
     motivos = (["commita e publica/consome mensagem"] if commit and mensagem else []) + \
-        (["tem processo de fundo, fila ou estado de vida longa"] if processo else [])
+        (["tem processo de fundo, fila ou estado de vida longa"] if processo else []) + \
+        (["verifica e depois grava no mesmo alvo (escrita que depende de leitura)"] if escrita else [])
     if not motivos:
         return [], [], ""
-    itens = ITENS_CONSISTENCIA + ((ITEM_ESTADO_DO_PROCESSO,) if processo else ())
+    itens = (ITENS_CONSISTENCIA if (commit and mensagem) or processo else ()) + \
+        ((ITEM_ESTADO_DO_PROCESSO,) if processo else ()) + ((ITEM_ESCRITA_ATOMICA,) if escrita else ())
     caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
     texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
     secao = SECAO_CONSISTENCIA.search(texto)
     corpo = secao.group(1) if secao else ""
-    envolvidos = list(dict.fromkeys((commit + mensagem if commit and mensagem else []) + processo))
+    envolvidos = list(dict.fromkeys((commit + mensagem if commit and mensagem else []) + processo + escrita))
     faltas = [nome for nome, padrao in itens if not corpo.strip() or not re.search(padrao, corpo, re.IGNORECASE)]
     return envolvidos, faltas, " e ".join(motivos)
 

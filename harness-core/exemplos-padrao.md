@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -485,7 +485,7 @@ Quando a unidade de trabalho é o próprio `LojaDbContext`, o mesmo `try/catch` 
 
 Edição longa (formulário aberto por minutos): a consulta devolve a versão (`EF.Property<byte[]>(p, "Versao")` na projeção, `ETag` na resposta), o cliente a manda de volta (`If-Match`) e o repositório a põe como valor original antes do commit: `contexto.Entry(pedido).Property("Versao").OriginalValue = versaoLida;`. Repetir sozinho só quando refazer é seguro: recarregue o agregado e reaplique o comando inteiro; senão o 409 volta ao cliente, que decide.
 
-Não faça: `catch (DbUpdateConcurrencyException)` que ignora, ou que recarrega e salva por cima ("o último vence" é decisão humana, não padrão); versão como propriedade pública com `set` na entidade; trava pessimista (`UPDLOCK`, `SELECT ... FOR UPDATE`) como primeira opção; conflito respondido como 500.
+Não faça: `catch (DbUpdateConcurrencyException)` que ignora, ou que recarrega e salva por cima ("o último vence" é decisão humana, não padrão); versão como propriedade pública com `set` na entidade; trava pessimista (`UPDLOCK`, `SELECT ... FOR UPDATE`) como primeira opção para editar agregado (fila em tabela e ponto quente são outra coisa: seção escrita-atomica); conflito respondido como 500.
 
 ## configuracao-ef
 
@@ -624,7 +624,7 @@ Não faça: `Skip` profundo em tabela grande; ordenar só por coluna que repete 
 
 ## consulta-sql-bruta
 
-Só quando a medição mostra que supera o LINQ: os dois com os mesmos dados, comparando plano de execução, leituras lógicas e tempo — e o ganho paga a manutenção (SQL bruto não acompanha renomeação nem é checado pelo compilador). A decisão é humana e vai para `## Consultas` do trabalho. Interpolação vira parâmetro; concatenação é injeção.
+Leitura: só quando a medição mostra que supera o LINQ (para escrita que depende de leitura, o motivo é correção, não tempo — seção escrita-atomica): os dois com os mesmos dados, comparando plano de execução, leituras lógicas e tempo — e o ganho paga a manutenção (SQL bruto não acompanha renomeação nem é checado pelo compilador). A decisão é humana e vai para `## Consultas` do trabalho. Interpolação vira parâmetro; concatenação é injeção.
 
 ```csharp
 namespace Loja.Application.Relatorios;
@@ -658,7 +658,119 @@ public sealed class RelatorioDeVendasConsultas(LojaDbContext contexto) : IRelato
 }
 ```
 
-Antes de trocar: o SQL que o LINQ gera sai de `consulta.ToQueryString()`; muitas vezes o ganho vem de índice ou de projeção, não de SQL à mão. Não faça: `FromSqlRaw`/`SqlQueryRaw` com texto concatenado; SQL bruto sem medir os dois lados; SQL bruto para escrever o que o agregado deveria fazer (escrita passa pela entidade).
+Antes de trocar: o SQL que o LINQ gera sai de `consulta.ToQueryString()`; muitas vezes o ganho vem de índice ou de projeção, não de SQL à mão, e consulta quente ganha primeiro com consulta compilada (`EF.CompileAsyncQuery`). O `SqlQuery<T>` não aplica o `HasQueryFilter` (o `FromSql` na `DbSet` aplica: o EF envolve o SQL numa subconsulta) — se `Pedidos` tiver filtro de inquilino ou de exclusão lógica, ele vai escrito no SQL deste relatório. Onde o SQL à mão vence com folga, medido no PostgreSQL 16 com EF Core 10: carga em massa — 10.000 linhas em 661 ms com `AddRange` + `SaveChanges` e em 15 ms com `COPY` binário (`BeginBinaryImportAsync` do Npgsql; no SQL Server, `SqlBulkCopy`). Atualização em conjunto não precisa dele: 10.000 linhas rastreadas em 413 ms e com `ExecuteUpdate` (LINQ) em 26 ms. Não faça: `FromSqlRaw`/`SqlQueryRaw` com texto concatenado; SQL bruto sem medir os dois lados; SQL bruto para escrever o que o agregado deveria fazer (escrita passa pela entidade; a exceção é a escrita atômica da seção escrita-atomica).
+
+## escrita-atomica
+
+Escrita que depende de uma leitura — inserir se não existe, somar se já existe, baixar saldo ou estoque com condição, processar uma mensagem uma vez só, pegar trabalho de uma tabela com várias instâncias — não pode ler, decidir na memória e gravar: duas requisições ao mesmo tempo leem o mesmo estado e as duas gravam. O conserto é um comando só, que o banco executa de forma atômica, apoiado em índice único na chave. Medido no PostgreSQL 16 com EF Core 10, 50 requisições ao mesmo tempo na mesma chave: verificar e gravar em LINQ deixou 9 linhas para o mesmo cliente e somou 20 de 50, sem erro nenhum; com índice único, 1 linha, 9 de 50 e 10 violações de unicidade; o upsert desta seção, 1 linha e 50 de 50.
+
+Condição atômica, sem SQL bruto — o LINQ basta (`ExecuteUpdate`, EF Core 7+):
+
+```csharp
+namespace Loja.Application.Estoques;
+
+public interface IReservaDeEstoque
+{
+    Task<bool> ReservarAsync(Guid produtoId, int quantidade, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Estoques;
+
+public sealed class ReservaDeEstoque(LojaDbContext contexto) : IReservaDeEstoque
+{
+    public async Task<bool> ReservarAsync(Guid produtoId, int quantidade, CancellationToken cancellationToken) =>
+        await contexto.Set<Estoque>()
+            .Where(e => e.ProdutoId == produtoId && e.Disponivel >= quantidade)
+            .ExecuteUpdateAsync(s => s.SetProperty(e => e.Disponivel, e => e.Disponivel - quantidade), cancellationToken) == 1;
+}
+```
+
+A condição do `Where` é a invariante (nunca negativo) e as linhas afetadas são a resposta: 0 é estoque insuficiente. Medido: 50 reservas ao mesmo tempo para 30 unidades → 30 confirmadas e estoque 0; lendo a entidade, conferindo e gravando → 50 confirmadas e estoque 23. O `ExecuteUpdate` roda na hora, fora do rastreador e do agregado: entidade já carregada no mesmo contexto fica velha, o evento de domínio sai do handler, e dois `Execute*` (ou um `Execute*` e um `SaveChanges`) só ficam juntos dentro de `BeginTransaction`. O filtro global (`HasQueryFilter`) vale nele. Quando a regra é do agregado (várias invariantes), a resposta é a entidade com token de concorrência (seção concorrencia-otimista) e nova tentativa.
+
+Inserir ou somar (upsert): o EF Core não tem até a versão 11 (o `ExecuteUpsert` está previsto para o EF Core 12), e aqui o SQL bruto é o caminho:
+
+```csharp
+namespace Loja.Application.Fidelidade;
+
+public interface IPontosDeFidelidade
+{
+    Task SomarAsync(Guid clienteId, int pontos, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Fidelidade;
+
+public sealed class PontosDeFidelidade(LojaDbContext contexto, TimeProvider relogio) : IPontosDeFidelidade
+{
+    public async Task SomarAsync(Guid clienteId, int pontos, CancellationToken cancellationToken) =>
+        await contexto.Database.ExecuteSqlAsync($"""
+            INSERT INTO "SaldosDePontos" ("ClienteId", "Pontos", "AtualizadoEm")
+            VALUES ({clienteId}, {pontos}, {relogio.GetUtcNow()})
+            ON CONFLICT ("ClienteId") DO UPDATE
+            SET "Pontos" = "SaldosDePontos"."Pontos" + EXCLUDED."Pontos", "AtualizadoEm" = EXCLUDED."AtualizadoEm"
+            """, cancellationToken);
+}
+```
+
+O `ON CONFLICT` usa o índice único (ou a chave primária) de `ClienteId` como árbitro: sem ele, o comando falha. No SQL Server, o mesmo comando é `MERGE` com `HOLDLOCK` — sem a dica, dois `MERGE` ao mesmo tempo ainda violam a chave única (documentação do `MERGE`); a forma abaixo segue a documentação e não foi executada aqui:
+
+```sql
+MERGE [SaldosDePontos] WITH (HOLDLOCK) AS alvo
+USING (SELECT @clienteId AS [ClienteId], @pontos AS [Pontos], @agora AS [AtualizadoEm]) AS origem
+ON alvo.[ClienteId] = origem.[ClienteId]
+WHEN MATCHED THEN UPDATE SET [Pontos] = alvo.[Pontos] + origem.[Pontos], [AtualizadoEm] = origem.[AtualizadoEm]
+WHEN NOT MATCHED THEN INSERT ([ClienteId], [Pontos], [AtualizadoEm]) VALUES (origem.[ClienteId], origem.[Pontos], origem.[AtualizadoEm]);
+```
+
+Processar uma vez só (consumidor sem o inbox do MassTransit, chave de idempotência de requisição HTTP):
+
+```csharp
+namespace Loja.Application.Abstracoes;
+
+public interface IMensagensProcessadas
+{
+    Task<bool> RegistrarSeNovaAsync(Guid mensagemId, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure;
+
+public sealed class MensagensProcessadas(LojaDbContext contexto, TimeProvider relogio) : IMensagensProcessadas
+{
+    public async Task<bool> RegistrarSeNovaAsync(Guid mensagemId, CancellationToken cancellationToken) =>
+        await contexto.Database.ExecuteSqlAsync($"""
+            INSERT INTO "MensagensProcessadas" ("Id", "RecebidaEm") VALUES ({mensagemId}, {relogio.GetUtcNow()})
+            ON CONFLICT ("Id") DO NOTHING
+            """, cancellationToken) == 1;
+}
+```
+
+O registro vai na mesma transação do efeito: o handler abre a transação, registra, aplica o efeito e confirma; `false` é repetida e sai sem efeito. Medido: a mesma mensagem 50 vezes ao mesmo tempo → 1 processamento; verificando antes com `AnyAsync`, 16 processamentos (e 15 violações de chave). Com o outbox do MassTransit (seção outbox-e-inbox), o inbox dele já faz isso. No SQL Server, o `MERGE ... WITH (HOLDLOCK)` só com o `WHEN NOT MATCHED`.
+
+Pegar trabalho com várias instâncias (fila em tabela): cada instância reivindica o lote e empurra o prazo no mesmo comando, pulando o que outra já travou:
+
+```sql
+UPDATE "ProcessosDeFaturamento" SET "ProximaExecucaoEm" = @prazo
+WHERE "Id" IN (
+    SELECT "Id" FROM "ProcessosDeFaturamento"
+    WHERE "Estado" IN ('Pendente', 'EmAndamento') AND "ProximaExecucaoEm" <= @agora
+    ORDER BY "ProximaExecucaoEm"
+    LIMIT @lote
+    FOR UPDATE SKIP LOCKED)
+RETURNING "Id" AS "Value"
+```
+
+Em C#, `contexto.Database.SqlQuery<Guid>($"""...""").ToListAsync(cancellationToken)`, sem compor LINQ por cima. No SQL Server, `WITH (UPDLOCK, READPAST, ROWLOCK)` na subconsulta e `OUTPUT inserted.[Id]` (a documentação das dicas de tabela cita o `READPAST` para fila em tabela). Medido, 10 instâncias e 200 tarefas: ler e marcar em LINQ processou 760 tarefas em dobro; com token de concorrência (`xmin`), nenhuma em dobro, mas 184 lotes perdidos em conflito (290 ms); com `SKIP LOCKED`, nenhuma em dobro e nenhum lote perdido (49 ms). O gerenciador-de-processo usa o token porque é portável e deixa a regra de reivindicar no agregado; trocar pelo `SKIP LOCKED` tira essa regra do agregado — decisão humana, com medição.
+
+Alternativa portável ao upsert: índice único e tratar a violação (`23505` no PostgreSQL, `2627`/`2601` no SQL Server) como "já existe". Custa uma ida a mais ao banco e uma exceção; no PostgreSQL, erro dentro de transação invalida a transação inteira — o `SaveChanges` numa transação já aberta cria um savepoint e volta a ele sozinho (no SQL Server, não com MARS ligado), mas o `ExecuteSql` não.
+
+SQL bruto, sempre: interpolado (`ExecuteSql`, `SqlQuery` e `FromSql` com `$"..."` viram parâmetros; nunca `*Raw` com concatenação — o detector `sql-concatenado` acusa e o EF Core 10 avisa); tabela e coluna com os nomes que o mapeamento do EF criou (aspas no PostgreSQL), conferidos por teste em banco real — mock não executa SQL, e renomear a propriedade só quebra em execução; mora na Infrastructure, atrás da interface; e o `HasQueryFilter` não vale em `ExecuteSql` nem em `SqlQuery<T>` (verificado: viu 2 de 2 linhas, inclusive a excluída), então inquilino e exclusão lógica vão escritos no SQL.
+
+Não faça: ler, decidir e gravar (`AnyAsync`/`FirstOrDefaultAsync` seguido de `Add` ou de alteração) onde duas requisições podem chegar juntas; unicidade conferida só no validator (`MustAsync` com `AnyAsync`) — ajuda a mensagem de erro, não garante nada: a garantia é o índice único, e a violação dele (23505/2627/2601) vira o mesmo erro de negócio; upsert sem índice único na chave; `MERGE` sem `HOLDLOCK`; violação de unicidade num `catch` que engole; trava em memória (`lock`, `SemaphoreSlim`) para serializar escrita no banco — não vale com duas instâncias (sem linha para travar, `pg_advisory_xact_lock` ou `sp_getapplock`); comando atômico para regra do agregado com várias invariantes (aí é a entidade com token de concorrência).
 
 ## evento-de-integracao
 
@@ -747,7 +859,7 @@ public static class MensageriaModule
 
 As tabelas vêm do modelo do próprio DbContext, no `OnModelCreating`: `modelBuilder.AddInboxStateEntity(); modelBuilder.AddOutboxMessageEntity(); modelBuilder.AddOutboxStateEntity();` — e entram por migração, como qualquer tabela.
 
-Não faça: `SaveChanges` e `Publish` direto no broker sem outbox (escrita dupla); consumidor que aplica o efeito duas vezes quando a mensagem repete; outbox em transação separada do commit do negócio; `UseInMemoryOutbox`/`AddInMemoryOutbox` como se fosse outbox (segura a mensagem só enquanto o processo vive: não fecha com o commit nem sobrevive ao restart).
+Não faça: `SaveChanges` e `Publish` direto no broker sem outbox (escrita dupla); consumidor que aplica o efeito duas vezes quando a mensagem repete (sem o inbox do MassTransit, `ON CONFLICT DO NOTHING` na transação do efeito: seção escrita-atomica); outbox em transação separada do commit do negócio; `UseInMemoryOutbox`/`AddInMemoryOutbox` como se fosse outbox (segura a mensagem só enquanto o processo vive: não fecha com o commit nem sobrevive ao restart).
 
 ## worker
 
@@ -912,7 +1024,7 @@ public sealed class ProcessoDeFaturamentoConfiguration : IEntityTypeConfiguratio
 }
 ```
 
-O supervisor pergunta ao banco o que está vencido: pendente na hora, ou em andamento com o prazo estourado (o passo que caiu no meio). Lote limitado por iteração é a admissão: o que não coube fica para a próxima.
+O supervisor pergunta ao banco o que está vencido: pendente na hora, ou em andamento com o prazo estourado (o passo que caiu no meio). Lote limitado por iteração é a admissão: o que não coube fica para a próxima. Com várias instâncias, duas podem pegar o mesmo processo: o token de concorrência faz a segunda perder no commit (correto, com rodada perdida); no PostgreSQL, `FOR UPDATE SKIP LOCKED` evita a rodada perdida (seção escrita-atomica).
 
 ```csharp
 namespace Loja.Application.Processos;

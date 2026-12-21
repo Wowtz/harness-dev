@@ -94,6 +94,10 @@ DETECTORES = {
                          "Hangfire em memória), fila em processo de vida longa (Channel.Create*, BlockingCollection) e "
                          "coleção mutável alterada depois de construída em serviço hospedado, singleton registrado ou "
                          "campo static — some ao reiniciar ou no deploy e cada instância tem o seu",
+    "verificar-e-gravar": "escrita que depende de leitura feita em dois passos no mesmo DbSet ou repositório (Any/Count/"
+                          "Exists* antes de Add/Adicionar/Insert, ou FirstOrDefault/Find/Get* com o Add dentro do if que "
+                          "testa o resultado), sem upsert, trava ou tratamento da violação de unicidade: duas requisições "
+                          "ao mesmo tempo passam pela verificação e as duas gravam — duplicata, soma perdida ou exceção",
 }
 SOLTOS = {"Task.Run", "System.Threading.Tasks.Task.Run", "Task.Factory.StartNew", "System.Threading.Tasks.Task.Factory.StartNew",
           "ThreadPool.QueueUserWorkItem", "ThreadPool.UnsafeQueueUserWorkItem", "System.Threading.ThreadPool.QueueUserWorkItem"}
@@ -1133,6 +1137,154 @@ def _estado_em_memoria(raiz, src: bytes, fatos: dict) -> list[tuple[object, str]
     return achados
 
 
+RE_VERIFICA_EXISTE = re.compile(r"^(Any|Count|LongCount|Exists?\w*|Existe\w*|JaExiste\w*)$")
+RE_VERIFICA_OBTEM = re.compile(r"^(FirstOrDefault|SingleOrDefault|LastOrDefault|Find|(Get|Obter|Buscar|Procurar|Carregar)\w*)$")
+RE_GRAVA = re.compile(r"^(Add|AddRange|Adicionar|Inserir|Insert|Incluir)$")
+RE_ALVO_DE_BANCO = re.compile(r"(?i)(repo|repositor|store|dbset|context|contexto|^_?db$|^_?ctx$)")
+RE_COLECAO_EM_MEMORIA = re.compile(r"^(I?List|I?Collection|IReadOnly\w+|I?Set|HashSet|SortedSet|I?Dictionary|Concurrent\w+|"
+                                   r"IEnumerable|Queue|Stack|\w+\[\])\b")
+RE_JA_ATOMICO = re.compile(r"(?i)on\s+conflict|\bmerge\b|holdlock|updlock|skip\s+locked|for\s+update|pg_advisory|"
+                           r"sp_getapplock|IsolationLevel\.Serializable|upsert|23505|2627|2601|UniqueViolation|"
+                           r"UniqueConstraint")
+RE_SEMEADURA = re.compile(r"(?i)seed|initiali[sz]|inicializ|semea|popula|migrat")
+
+
+RE_ARGUMENTO_TOKEN = re.compile(r"(?i)(cancellationToken\s*:\s*)?(\w*cancellationtoken\w*|ct|token|stoppingtoken|default|"
+                                r"CancellationToken\.None)")
+
+
+def _tem_argumento_util(argumentos, src: bytes) -> bool:
+    return argumentos is not None and any(
+        c.type == "argument" and not RE_ARGUMENTO_TOKEN.fullmatch(_texto(c, src).strip()) for c in argumentos.children)
+
+
+def _nome_e_alvo(invocacao, src: bytes) -> tuple[str, str, bool]:
+    """(método, alvo, tem_predicado): `_db.Clientes.Where(p).AnyAsync()` → ("Any", "_db.Clientes", True)."""
+    funcao = invocacao.child_by_field_name("function")
+    if funcao is None or funcao.type != "member_access_expression":
+        return "", "", False
+    nome = re.sub(r"(<.*)?$", "", _texto(funcao.child_by_field_name("name"), src))
+    nome = nome[:-5] if nome.endswith("Async") else nome
+    predicado = _tem_argumento_util(invocacao.child_by_field_name("arguments"), src)
+    alvo = funcao.child_by_field_name("expression")
+    while alvo is not None and alvo.type == "invocation_expression":
+        interna = alvo.child_by_field_name("function")
+        if interna is None or interna.type != "member_access_expression":
+            break
+        nome_interno = _texto(interna.child_by_field_name("name"), src)
+        if nome_interno.startswith("Set<"):
+            break
+        if not nome_interno.startswith(("AsNoTracking", "AsTracking", "Include", "ThenInclude", "IgnoreQueryFilters",
+                                        "AsSplitQuery", "AsSingleQuery", "OrderBy", "ThenBy", "Select", "TagWith")):
+            predicado = predicado or _tem_argumento_util(alvo.child_by_field_name("arguments"), src)
+        alvo = interna.child_by_field_name("expression")
+    texto_alvo = re.sub(r"\s+", "", _texto(alvo, src)) if alvo is not None else ""
+    return nome, re.sub(r"^this\.", "", texto_alvo), predicado
+
+
+def _tipo_na_classe(no, nome: str, src: bytes) -> str:
+    """Tipo do campo, propriedade ou parâmetro do construtor primário `nome` na classe que contém `no`."""
+    classe = next((a for a in _ancestrais(no) if a.type in ("class_declaration", "record_declaration")), None)
+    if classe is None:
+        return ""
+    for interno in _nos(classe):
+        if interno.type == "parameter" and _texto(interno.child_by_field_name("name"), src) == nome:
+            return _texto(interno.child_by_field_name("type"), src)
+        if interno.type == "property_declaration" and _texto(interno.child_by_field_name("name"), src) == nome:
+            return _texto(interno.child_by_field_name("type"), src)
+        if interno.type == "variable_declaration" and interno.parent is not None and interno.parent.type == "field_declaration":
+            if any(_texto(d.child_by_field_name("name"), src) == nome for d in interno.children if d.type == "variable_declarator"):
+                return _texto(interno.child_by_field_name("type"), src)
+    return ""
+
+
+def _alvo_de_banco(alvo: str, no, metodo, src: bytes) -> bool:
+    """O alvo é DbSet, contexto ou repositório — não coleção em memória."""
+    if not alvo:
+        return False
+    raiz_do_alvo = alvo.split(".")[0]
+    tipo = _tipo_da_variavel(metodo, raiz_do_alvo, src) or _tipo_na_classe(no, raiz_do_alvo, src)
+    tipo_simples = _nome_simples(re.sub(r"<.*$", "", tipo))
+    if tipo and RE_COLECAO_EM_MEMORIA.match(tipo.strip()) and "." not in alvo:
+        return False
+    if re.search(r"(Repository|Repositorio|Repositório|Repo|Store|DbSet|Context|Contexto)$", tipo_simples):
+        return True
+    if "Set<" in alvo:
+        return True
+    if "." in alvo:
+        return bool(RE_ALVO_DE_BANCO.search(raiz_do_alvo)) or tipo_simples.endswith(("Context", "Contexto"))
+    return not tipo and bool(RE_ALVO_DE_BANCO.search(alvo))
+
+
+def _variavel_da_verificacao(invocacao, src: bytes) -> str:
+    for ancestral in _ancestrais(invocacao):
+        if ancestral.type == "variable_declarator":
+            return _texto(ancestral.child_by_field_name("name"), src)
+        if ancestral.type == "assignment_expression":
+            return _texto(ancestral.child_by_field_name("left"), src).strip()
+        if ancestral.type in ("expression_statement", "local_declaration_statement", "if_statement", "block"):
+            return ""
+    return ""
+
+
+def _dentro_do_if_que_testa(gravacao, verificacao, variavel: str, src: bytes) -> bool:
+    for ancestral in _ancestrais(gravacao):
+        if ancestral.type != "if_statement":
+            continue
+        condicao = ancestral.child_by_field_name("condition")
+        if condicao is None:
+            continue
+        if condicao.start_byte <= verificacao.start_byte < condicao.end_byte:
+            return True
+        if variavel and re.search(rf"(?<![\w.]){re.escape(variavel)}\b", _texto(condicao, src)):
+            return True
+    return False
+
+
+def _verificar_e_gravar(raiz, src: bytes, caminho: str) -> list[tuple[object, str]]:
+    if RE_SEMEADURA.search(caminho) or RE_COMPOSICAO.search(caminho.replace("\\", "/")):
+        return []
+    achados = []
+    for metodo in (n for n in _nos(raiz) if n.type in ("method_declaration", "local_function_statement")):
+        corpo = metodo.child_by_field_name("body")
+        nome_metodo = _texto(metodo.child_by_field_name("name"), src)
+        if corpo is None or RE_SEMEADURA.search(nome_metodo):
+            continue
+        texto_metodo = _texto(metodo, src)
+        if RE_JA_ATOMICO.search(texto_metodo) or any(
+                c.type == "catch_clause" and re.search(r"DbUpdateException|PostgresException|SqlException|"
+                                                       r"UniqueConstraint|DuplicateKey", _texto(c, src))
+                for c in _nos(corpo)):
+            continue
+        verificacoes, gravacoes = [], []
+        for interno in _nos(corpo):
+            if interno.type != "invocation_expression":
+                continue
+            nome, alvo, predicado = _nome_e_alvo(interno, src)
+            if not alvo:
+                continue
+            if RE_GRAVA.match(nome):
+                gravacoes.append((interno, alvo))
+            elif RE_VERIFICA_EXISTE.match(nome) and (predicado or not nome.startswith(("Any", "Count", "LongCount"))):
+                verificacoes.append((interno, alvo, "existe", nome))
+            elif RE_VERIFICA_OBTEM.match(nome):
+                verificacoes.append((interno, alvo, "obtem", nome))
+        for gravacao, alvo_gravado in gravacoes:
+            for verificacao, alvo_verificado, forma, nome in verificacoes:
+                if verificacao.start_byte >= gravacao.start_byte or alvo_verificado != alvo_gravado:
+                    continue
+                if not _alvo_de_banco(alvo_gravado, gravacao, metodo, src):
+                    continue
+                if forma == "obtem" and not _dentro_do_if_que_testa(
+                        gravacao, verificacao, _variavel_da_verificacao(verificacao, src), src):
+                    continue
+                achados.append((gravacao, f"{_texto(verificacao, src)[:70]} (linha {_linha(verificacao)}) decide "
+                                          f"{_texto(gravacao, src)[:50]}: verificar e gravar sem comando atômico — "
+                                          "duas requisições ao mesmo tempo passam pela verificação e as duas gravam"))
+                break
+    return achados
+
+
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
              tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
@@ -1158,6 +1310,8 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         return []
     if detector == "estado-em-memoria":
         return sorted({(_linha(no), trecho.replace("\n", " ")[:240]) for no, trecho in _estado_em_memoria(raiz, src, fatos)})
+    if detector == "verificar-e-gravar":
+        return sorted({(_linha(no), trecho.replace("\n", " ")[:240]) for no, trecho in _verificar_e_gravar(raiz, src, caminho)})
     ef6 = detector == "sql-concatenado" and re.search(r"^\s*using\s+System\.Data\.Entity\s*;", texto, re.M) is not None
 
     for no in _nos(raiz):

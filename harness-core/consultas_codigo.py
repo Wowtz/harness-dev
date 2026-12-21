@@ -508,8 +508,52 @@ def consultas(texto: str, dbsets: dict | None = None) -> list[dict]:
             "includes": _navegacoes_incluidas(passos, src), "divisao": bool(set(no_banco) & DIVISAO),
             "rastreada": rastreada, "lado_leitura": _lado_de_leitura(no, src, classe),
             "contagem_existencia": nome in CONTAGEM and _contagem_para_existir(no, src),
-            "em_memoria": em_memoria, "ignora_filtros": "IgnoreQueryFilters" in no_banco})
+            "em_memoria": em_memoria, "ignora_filtros": _ignorados_na_cadeia(passos, src)})
     return achadas
+
+
+def _nome_de_filtro(no, src: bytes) -> dict | None:
+    """Elemento do `IgnoreQueryFilters([...])`: texto (ou `nameof`) é o nome; constante só a execução conhece o valor."""
+    if no.type in ("string_literal", "verbatim_string_literal"):
+        return {"nome": _literal(_texto(no, src)), "literal": True}
+    if no.type == "invocation_expression" and _texto(no.child_by_field_name("function"), src) == "nameof":
+        return {"nome": re.findall(r"\w+", _texto(no, src))[-1], "literal": True}
+    if no.type in ("identifier", "member_access_expression"):
+        return {"nome": _texto(no, src).split(".")[-1].strip(), "literal": False}
+    return None
+
+
+def _ignorados_na_cadeia(passos, src: bytes):
+    """False sem IgnoreQueryFilters; True com ele sem argumento (desliga todos) ou com lista que só a execução conhece;
+    EF Core 10 `IgnoreQueryFilters(["Nome", Filtros.Outro])` → os nomes, que desligam só esses filtros."""
+    resultado = False
+    for tipo, metodo, passo in passos:
+        if tipo != "metodo" or metodo != "IgnoreQueryFilters":
+            continue
+        lista = passo.child_by_field_name("arguments")
+        argumentos = [a for a in (lista.children if lista is not None else []) if a.type == "argument"]
+        if not argumentos:
+            return True
+        elementos = []
+        for argumento in argumentos:
+            valor = argumento.named_children[-1] if argumento.named_children else None
+            inicial = valor.child_by_field_name("initializer") if valor is not None else None
+            conteiner = valor if valor is not None and valor.type == "collection_expression" else inicial
+            if conteiner is None and valor is not None and valor.type == "implicit_array_creation_expression":
+                conteiner = next((f for f in valor.named_children if f.type == "initializer_expression"), None)
+            if conteiner is None:
+                return True
+            for item in conteiner.named_children:
+                no = item.named_children[0] if item.type in ("collection_element", "expression_element") and \
+                    item.named_children else item
+                if no.type == "expression_element" and no.named_children:
+                    no = no.named_children[0]
+                nome = _nome_de_filtro(no, src)
+                if nome is None:
+                    return True
+                elementos.append(nome)
+        resultado = (resultado or []) + elementos
+    return resultado
 
 
 def colecoes_do_fonte(texto: str) -> set[str]:
@@ -812,7 +856,9 @@ def _filtros_globais(rel: str, texto: str) -> list[dict]:
         entidade = _entidade_no_ponto(texto, m.start())
         if not entidade or RE_PARAMETRO_DE_TIPO.match(entidade):
             continue  # filtro montado para um T genérico: a entidade só o código em execução diz
-        argumento = re.sub(r'^\s*"[^"]*"\s*,', "", _parenteses(texto, m.end() - 1))  # EF 10: filtro nomeado
+        bruto = _parenteses(texto, m.end() - 1)
+        nome_m = RE_NOME_DO_FILTRO.match(bruto)  # EF 10: filtro nomeado
+        argumento = bruto[nome_m.end():] if nome_m else bruto
         lambda_m = re.match(r"\s*\(?\s*(?:[\w.<>]+\s+)?(\w+)\s*\)?\s*=>(.*)$", argumento, re.S)
         corpo = lambda_m.group(2) if lambda_m else argumento
         colunas = []
@@ -820,10 +866,39 @@ def _filtros_globais(rel: str, texto: str) -> list[dict]:
             parametro = re.escape(lambda_m.group(1))
             colunas = re.findall(rf"\b{parametro}\s*\.\s*(\w+)", corpo) + re.findall(
                 rf"EF\s*\.\s*Property\s*<[^>]*>\s*\(\s*{parametro}\s*,\s*\"(\w+)\"", corpo)
-        entradas.append({"entidade": entidade, "tipo": "filtro-global", "condicao": RE_ESPACO.sub(" ", corpo).strip()[:200],
-                         "colunas": list(dict.fromkeys(colunas)), "fonte": "configuracao", "arquivo": rel,
-                         "linha": _linha(texto, m.start())})
+        entrada = {"entidade": entidade, "tipo": "filtro-global", "condicao": RE_ESPACO.sub(" ", corpo).strip()[:200],
+                   "colunas": list(dict.fromkeys(colunas)), "fonte": "configuracao", "arquivo": rel,
+                   "linha": _linha(texto, m.start())}
+        if nome_m:
+            entrada.update(_nome_declarado(nome_m.group(1)))
+        entradas.append(entrada)
     return entradas
+
+
+RE_NOME_DO_FILTRO = re.compile(r'\s*(@?"(?:[^"\\]|\\.|"")*"|nameof\s*\(\s*[\w.]+\s*\)|[A-Za-z_][\w.]*)\s*,')
+
+
+def _nome_declarado(expressao: str) -> dict:
+    """{"nome", "nome_literal"} do primeiro argumento do `HasQueryFilter("Nome", ...)` do EF Core 10."""
+    if expressao.lstrip("@").startswith('"'):
+        return {"nome": _literal(expressao), "nome_literal": True}
+    if expressao.startswith("nameof"):
+        return {"nome": re.findall(r"\w+", expressao)[-1], "nome_literal": True}
+    return {"nome": expressao.split(".")[-1], "nome_literal": False}
+
+
+def filtros_sobrescritos(rel: str, texto: str) -> list[dict]:
+    """HasQueryFilter sem nome que vem depois de outro, sem nome, na mesma entidade do mesmo arquivo: o EF Core guarda só
+    o último (a documentação: "overwrites any previous filter"), e o anterior some sem aviso."""
+    vistos, achados = {}, []
+    for filtro in _filtros_globais(rel, texto):
+        if filtro.get("nome"):
+            continue
+        anterior = vistos.get(filtro["entidade"])
+        if anterior:
+            achados.append({**filtro, "substitui": anterior})
+        vistos[filtro["entidade"]] = filtro
+    return achados
 
 
 def _da_configuracao(rel: str, texto: str) -> list[dict]:
@@ -998,7 +1073,7 @@ def consolidar_indices(entradas: list[dict], dbsets: dict[str, str]) -> dict[str
         info = resultado.setdefault(entidade, _vazio(entidade))
         if e.get("tipo") == "filtro-global":  # condição do HasQueryFilter, não fonte de índice
             info.setdefault("filtros_globais", []).append(
-                {campo: e[campo] for campo in ("condicao", "colunas", "arquivo", "linha")})
+                {campo: e[campo] for campo in ("condicao", "colunas", "arquivo", "linha", "nome", "nome_literal") if campo in e})
             continue
         if e["fonte"] not in info["fontes"]:
             info["fontes"].append(e["fonte"])
@@ -1059,7 +1134,9 @@ def indices_conhecidos(catalogo: dict | None, pasta: Path | None) -> dict[str, d
                 alvo.setdefault("filtros_globais", []).append({"condicao": filtro["condicao"],
                                                                "colunas": list(filtro.get("colunas") or []),
                                                                "arquivo": filtro.get("arquivo") or ARQUIVO_INFORMADOS,
-                                                               "linha": filtro.get("linha") or 0})
+                                                               "linha": filtro.get("linha") or 0,
+                                                               **({"nome": filtro["nome"], "nome_literal": True}
+                                                                  if filtro.get("nome") else {})})
         alvo["fontes"] = list(dict.fromkeys(alvo.get("fontes", []) + [f"informado: {info.get('fonte', '?')}"]))
     return conhecidos
 
@@ -1152,11 +1229,11 @@ def colunas_do_filtro_sql(filtro: str | None) -> set[str]:
 def chave_sob_filtro(consulta: dict, conhecidos: dict[str, dict]) -> str | None:
     """Mensagem quando a consulta busca pela chave de um índice único (ou UK) de entidade cujo HasQueryFilter restringe
     colunas que o escopo do índice não restringe, sem IgnoreQueryFilters(); None quando não é o caso."""
-    if consulta.get("ignora_filtros") or consulta.get("sql_bruto") or not consulta.get("entidade") or \
+    if consulta.get("ignora_filtros") is True or consulta.get("sql_bruto") or not consulta.get("entidade") or \
             consulta.get("terminal") not in TERMINAIS_DE_CHAVE:
         return None
     info = conhecidos.get(consulta["entidade"]) or {}
-    globais = info.get("filtros_globais") or []
+    globais = _filtros_ativos(info.get("filtros_globais") or [], consulta.get("ignora_filtros"))
     if not globais:
         return None
     filtradas = {_coluna(c) for c in consulta.get("filtros") or []}
@@ -1180,9 +1257,28 @@ def chave_sob_filtro(consulta: dict, conhecidos: dict[str, dict]) -> str | None:
     return None
 
 
-CONSERTO_CHAVE_SOB_FILTRO = ("leitura que decide INSERT/UPSERT (ou a gravação em lote que desativa a anterior) usa "
-                             "IgnoreQueryFilters() e repete na mão só o escopo do índice (ex.: EstaAtivo); listagem para o "
-                             "usuário continua sob o filtro")
+def _filtros_ativos(globais: list[dict], ignorados) -> list[dict]:
+    """Os filtros globais que o `IgnoreQueryFilters` da consulta deixa ligados. Sem argumento desliga todos; com nomes
+    (EF Core 10) desliga os nomeados — sem nome, só o sem argumento desliga. Nome que casa com o declarado (texto com
+    texto, constante com constante) é aquele filtro; o que não casa e é de outra espécie (texto × constante) pode ser
+    qualquer filtro da outra espécie: o valor só a execução diz, e no escuro não se acusa."""
+    if ignorados is True:
+        return []
+    if not ignorados:
+        return list(globais)
+    mesmo = lambda item, filtro: item.get("literal") == filtro.get("nome_literal", True) and item.get("nome") == filtro["nome"]
+    nomeados = [g for g in globais if g.get("nome")]
+    resolvidos = [i for i in ignorados if any(mesmo(i, g) for g in nomeados)]
+    soltos = [i for i in ignorados if i not in resolvidos]
+    return [g for g in globais if not g.get("nome") or not (
+        any(mesmo(i, g) for i in resolvidos) or any(i.get("literal") != g.get("nome_literal", True) for i in soltos))]
+
+
+CONSERTO_CHAVE_SOB_FILTRO = ("leitura que decide INSERT/UPSERT (ou a gravação em lote que desativa a anterior) desliga o "
+                             "filtro que esconde a linha e repete na mão só o escopo do índice (ex.: EstaAtivo) — no EF Core "
+                             "10, filtro nomeado e IgnoreQueryFilters([\"NomeDoFiltro\"]) desligam só aquele e mantêm o de "
+                             "inquilino; antes do 10, IgnoreQueryFilters() desliga todos e o escopo de acesso volta na mão; "
+                             "listagem para o usuário continua sob o filtro")
 
 
 # ---------------------------------------------------------------- registro das verificadas

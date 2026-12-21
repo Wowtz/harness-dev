@@ -899,7 +899,8 @@ SUFIXOS_RADICAL = ("IntegrationEventHandler", "DomainEventHandler", "Notificatio
                    "EventHandler", "IntegrationEvent", "DomainEvent", "Notification", "Controller", "Endpoints", "Endpoint",
                    "Repository", "Repositorio", "Consumer", "Producer", "Publisher", "Validator", "Behavior", "Behaviour",
                    "Middleware", "Service", "Servico", "Handler", "Command", "Comando", "Query", "Consulta", "Worker", "Job",
-                   "Client", "Cliente", "Gateway", "Adapter", "Component", "Hub", "Event", "Options", "Mapper", "Profile")
+                   "Client", "Cliente", "Gateway", "Adapter", "Component", "Hub", "Event", "Options", "Mapper", "Profile",
+                   "Saga", "ProcessManager", "Orchestrator", "Orquestrador", "StateMachine", "Supervisor")
 
 
 def _radical(nome: str) -> tuple[str, str]:
@@ -1069,6 +1070,16 @@ APELIDOS_EXEMPLO = {
     "clock": "relogio", "timeprovider": "relogio", "datetime": "relogio", "di": "registro-di", "dependency-injection": "registro-di",
     "program": "registro-di", "registro": "registro-di", "teste": "teste-unitario", "unit-test": "teste-unitario",
     "integration-test": "teste-integracao", "component": "angular-component", "angular": "angular-component",
+    "saga": "gerenciador-de-processo", "process-manager": "gerenciador-de-processo", "processmanager": "gerenciador-de-processo",
+    "orquestrador": "gerenciador-de-processo", "orchestrator": "gerenciador-de-processo", "orquestracao": "gerenciador-de-processo",
+    "supervisor": "gerenciador-de-processo", "scheduler-agent-supervisor": "gerenciador-de-processo",
+    "maquina-de-estados": "gerenciador-de-processo", "state-machine": "gerenciador-de-processo",
+    "statemachine": "gerenciador-de-processo", "estado-do-processo": "gerenciador-de-processo",
+    "processo": "gerenciador-de-processo", "fila-duravel": "gerenciador-de-processo", "fila-de-trabalho": "gerenciador-de-processo",
+    "202": "requisicao-assincrona", "accepted": "requisicao-assincrona", "polling": "requisicao-assincrona",
+    "long-running": "requisicao-assincrona", "async-request-reply": "requisicao-assincrona",
+    "request-reply": "requisicao-assincrona", "303": "requisicao-assincrona", "operacao-longa": "requisicao-assincrona",
+    "processamento-assincrono": "requisicao-assincrona", "status-da-operacao": "requisicao-assincrona",
 }
 SUFIXO_EXEMPLO = {
     "IntegrationEventHandler": "consumer", "DomainEventHandler": "handler-evento", "NotificationHandler": "handler-evento",
@@ -1081,6 +1092,8 @@ SUFIXO_EXEMPLO = {
     "Endpoints": "endpoint", "Endpoint": "endpoint", "Middleware": "middleware", "Client": "cliente-http",
     "Cliente": "cliente-http", "Gateway": "cliente-http", "Adapter": "cliente-http", "Options": "options",
     "Hub": "hub", "Mapper": "mapeamento", "Profile": "mapeamento", "Component": "angular-component",
+    "Saga": "gerenciador-de-processo", "ProcessManager": "gerenciador-de-processo", "Orchestrator": "gerenciador-de-processo",
+    "Orquestrador": "gerenciador-de-processo", "StateMachine": "gerenciador-de-processo", "Supervisor": "gerenciador-de-processo",
 }
 PAPEL_RECEITA_EXEMPLO = {"servico": "servico-de-dominio"}
 
@@ -1204,7 +1217,8 @@ def _descrever_indices(entidade: str, info: dict, cc) -> list[str]:
         L.append("- índices: " + " · ".join(", ".join(i["colunas"]) + (" (único)" if i.get("unico") else "")
                                            + (f" [filtro: {i['filtro']}]" if i.get("filtro") else "") for i in info["indices"]))
     for filtro in info.get("filtros_globais") or []:
-        L.append(f"- filtro global (HasQueryFilter, vale em toda leitura sem IgnoreQueryFilters): `{filtro['condicao']}` "
+        nome = (f" `{filtro['nome']}`" + ("" if filtro.get("nome_literal", True) else " (constante)")) if filtro.get("nome") else ""
+        L.append(f"- filtro global{nome} (HasQueryFilter, vale em toda leitura sem IgnoreQueryFilters): `{filtro['condicao']}` "
                  f"({filtro['arquivo']}:{filtro['linha']})")
     if info.get("uks"):
         L.append("- UK: " + " · ".join(", ".join(u["colunas"]) for u in info["uks"]))
@@ -1244,7 +1258,8 @@ def harness_indices(entidade: str = "", raiz: Optional[str] = None) -> str:
                           '{"Entidade": {"tabela": "...", "chave": ["Id"], "indices": [{"colunas": ["A", "B"], "unico": false}], '
                           '"uks": [{"colunas": ["X"]}], "fks": [{"colunas": ["ClienteId"], "para": "Cliente", "indexado": true}], '
                           '"filtros_globais": [{"condicao": "x => x.Ativo && acesso", "colunas": ["Ativo", "EmpresaId"]}], '
-                          '"fonte": "quem e quando"}} (índice parcial: "filtro" no item do índice).\n'
+                          '"fonte": "quem e quando"}} (índice parcial: "filtro" no item do índice; filtro nomeado do EF Core '
+                          '10: "nome" no item do filtro).\n'
                           'Para o humano obter os índices no banco:\n' + SQL_LISTAR_INDICES)
         return cortar("\n".join(_descrever_indices(chave, conhecidos[chave], cc)))
     L = [f"{len(conhecidos)} entidade(s) com índice conhecido"]

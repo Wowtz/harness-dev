@@ -55,8 +55,9 @@ DETECTORES = {
     "sync-over-async": ".Result, .Wait() ou GetAwaiter().GetResult() sobre Task/ValueTask",
     "httpclient-direto": "new HttpClient(",
     "catch-silencioso": "catch sem corpo ou só com comentário",
-    "fire-and-forget": "Task.Run( não aguardado nem atribuído",
-    "hora-local": "DateTime.Now",
+    "fire-and-forget": "Task.Run, Task.Factory.StartNew ou ThreadPool.QueueUserWorkItem soltos (não aguardados, não "
+                       "atribuídos ou descartados com `_ =`)",
+    "hora-local": "DateTime.Now ou DateTime.Today (hora local do servidor)",
     "dynamic": "tipo dynamic",
     "region": "#region",
     "mensageria-tecnologia": "using ou chamada de SDK de broker fora do pacote de mensageria escolhido",
@@ -85,7 +86,17 @@ DETECTORES = {
                               "ExecuteUpdate/ExecuteDelete…) de entidade cujo HasQueryFilter restringe além do escopo do "
                               "índice, sem IgnoreQueryFilters(): a linha que bloqueia a unicidade fica invisível e o INSERT "
                               "estoura o índice (23505, 2601/2627)",
+    "filtro-global-sobrescrito": "segundo HasQueryFilter sem nome na mesma entidade: o EF Core guarda só o último e o "
+                                 "anterior some sem aviso (soft delete que volta a aparecer, inquilino que vaza) — junte "
+                                 "com && ou, no EF Core 10, dê nome a cada filtro",
+    "estado-em-memoria": "processo, fila ou estado só na memória do processo: infraestrutura em memória fora de teste "
+                         "(UseInMemoryDatabase, outbox/inbox em memória, saga InMemoryRepository, transporte UsingInMemory, "
+                         "Hangfire em memória), fila em processo de vida longa (Channel.Create*, BlockingCollection) e "
+                         "coleção mutável alterada depois de construída em serviço hospedado, singleton registrado ou "
+                         "campo static — some ao reiniciar ou no deploy e cada instância tem o seu",
 }
+SOLTOS = {"Task.Run", "System.Threading.Tasks.Task.Run", "Task.Factory.StartNew", "System.Threading.Tasks.Task.Factory.StartNew",
+          "ThreadPool.QueueUserWorkItem", "ThreadPool.UnsafeQueueUserWorkItem", "System.Threading.ThreadPool.QueueUserWorkItem"}
 # Detectores que só leem arquivo de teste (o validador os mede nos testes da lista; os outros, só na produção).
 DETECTORES_DE_TESTE = ("mock-agregado-lanca",)
 # Sufixos de papel que a inferência agrupa; o mais longo que casar decide (CommandHandler antes de Handler).
@@ -190,14 +201,19 @@ def fatos_do_repositorio(raiz: Path | None) -> dict:
         except OSError:
             return False
         return r.returncode == 0 and bool(r.stdout.strip())
-    try:
-        hubs = subprocess.run(["git", "grep", "-h", "-o", "-E", r"Hub(Context)?\s*<\s*(\w+\s*,\s*)?\w+\s*>", "--", "*.cs"],
-                              cwd=raiz, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-    except OSError:
-        hubs = ""
+    def trechos(padrao: str) -> str:
+        try:
+            return subprocess.run(["git", "grep", "-h", "-o", "-E", padrao, "--", "*.cs"], cwd=raiz, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace").stdout
+        except OSError:
+            return ""
+    hubs = trechos(r"Hub(Context)?\s*<\s*(\w+\s*,\s*)?\w+\s*>")
+    registros = trechos(r"(AddSingleton|AddHostedService)\s*<[^<>()]+>|AddSingleton\s*\(\s*typeof\s*\([^)]*\)\s*,\s*"
+                        r"typeof\s*\(\s*[\w.]+")
     _FATOS[chave] = {
-        "outbox": tem(r"AddEntityFrameworkOutbox|UseBusOutbox|AddInMemoryOutbox|UseInMemoryOutbox|EnableOutbox\(|"
-                      r"AddMongoDbOutbox|UseOutbox|IntegrationEventLog|AddCap\(|ICapPublisher|AddOutbox"),
+        "outbox": tem(r"AddEntityFrameworkOutbox|UseBusOutbox|EnableOutbox\(|AddMongoDbOutbox|UseEntityFrameworkOutbox|"
+                      r"IntegrationEventLog|AddCap\(|ICapPublisher|AddOutbox|UseDurableOutbox|PersistMessagesWith"),
+        "singletons": sorted({nome for trecho in registros.splitlines() if (nome := _implementacao_registrada(trecho))}),
         "retry_sql": tem(r"EnableRetryOnFailure"),
         "split_global": tem(r"UseQuerySplittingBehavior\(\s*QuerySplittingBehavior\.SplitQuery"),
         "notracking_global": tem(r"UseQueryTrackingBehavior\(\s*QueryTrackingBehavior\.NoTracking|"
@@ -206,6 +222,15 @@ def fatos_do_repositorio(raiz: Path | None) -> dict:
                                     if m.group(1).startswith("I")}),
     }
     return _FATOS[chave]
+
+
+def _implementacao_registrada(trecho: str) -> str:
+    """`AddSingleton<IX, X>`, `AddSingleton<X>`, `AddHostedService<X>` e `AddSingleton(typeof(IX), typeof(X)` → `X`."""
+    _, separador, resto = trecho.partition("<") if "<" in trecho else trecho.partition("(")
+    nomes = [n for n in re.findall(r"[\w.]+", resto) if n != "typeof"] if separador else []
+    return nomes[-1].split(".")[-1] if nomes else ""
+
+
 RE_RETORNO_TEXTO = re.compile(r"^(?:Task<|ValueTask<)?(?:string\??|(?:IEnumerable|IList|IReadOnlyList|IReadOnlyCollection|"
                               r"ICollection|List)<string\??>|string\[\])>?$")
 ESCOPO_PADRAO = "**/*.cs"
@@ -955,6 +980,159 @@ def _chaves_sob_filtro(texto: str, cfg: dict) -> list[tuple[int, str]]:
     return sorted(achados.items())
 
 
+def _filtros_sobrescritos(texto: str, caminho: str) -> list[tuple[int, str]]:
+    import consultas_codigo
+    return [(f["linha"], f"HasQueryFilter de {f['entidade']} (`{f['condicao'][:80]}`) substitui o da linha "
+                         f"{f['substitui']['linha']} (`{f['substitui']['condicao'][:80]}`), que deixa de valer")
+            for f in consultas_codigo.filtros_sobrescritos(caminho, texto)]
+
+
+INFRA_EM_MEMORIA = {
+    "UseInMemoryDatabase": "EF Core InMemory fora de teste: não é banco (sem transação, sem restrição) e perde tudo ao "
+                           "reiniciar",
+    "AddInMemoryOutbox": "outbox em memória: segura a mensagem só enquanto o processo vive — não fecha com o commit nem "
+                         "sobrevive ao restart",
+    "UseInMemoryOutbox": "outbox em memória: segura a mensagem só enquanto o processo vive — não fecha com o commit nem "
+                         "sobrevive ao restart",
+    "UseInMemoryInboxOutbox": "inbox/outbox em memória: a deduplicação e a mensagem retida somem ao reiniciar",
+    "InMemoryRepository": "saga com InMemoryRepository: a instância do processo some ao reiniciar e não é vista por outra "
+                          "instância",
+    "UsingInMemory": "transporte em memória: mensagem em trânsito some ao reiniciar e não sai do processo",
+    "UseInMemoryStorage": "Hangfire em memória: job enfileirado ou agendado some ao reiniciar",
+    "UseMemoryStorage": "Hangfire em memória: job enfileirado ou agendado some ao reiniciar",
+}
+TIPOS_EM_MEMORIA = {"InMemorySagaRepository": "saga em InMemorySagaRepository: a instância do processo some ao reiniciar"}
+FILAS_EM_PROCESSO = {"CreateBounded", "CreateUnbounded", "CreateUnboundedPrioritized"}
+COLECOES_MUTAVEIS = {"ConcurrentDictionary", "Dictionary", "ConcurrentQueue", "Queue", "ConcurrentBag", "ConcurrentStack",
+                     "Stack", "List", "HashSet", "SortedDictionary", "SortedList", "SortedSet", "LinkedList",
+                     "PriorityQueue", "BlockingCollection", "Collection", "ObservableCollection"}
+MUTADORES = {"Add", "TryAdd", "AddOrUpdate", "TryUpdate", "Remove", "TryRemove", "Clear", "Enqueue", "Push", "Insert",
+             "AddRange", "InsertRange", "RemoveAll", "RemoveAt", "RemoveRange", "RemoveWhere", "AddFirst", "AddLast"}
+CHAVES_DE_REFLEXAO = {"Type", "MethodInfo", "PropertyInfo", "FieldInfo", "MemberInfo", "ConstructorInfo", "Assembly",
+                      "ParameterInfo", "RuntimeTypeHandle"}
+BASES_HOSPEDADAS = {"BackgroundService", "IHostedService", "IHostedLifecycleService"}
+AVISO_ESTADO = ("some ao reiniciar ou no deploy, e cada instância tem o seu — estado de processo vai para o banco "
+                "(cache reconstruível: registre a exceção)")
+
+
+def _em_variavel_local(no) -> bool:
+    for pai in _ancestrais(no):
+        if pai.type == "local_declaration_statement":
+            return True
+        if pai.type in ("field_declaration", "property_declaration", "method_declaration", "constructor_declaration",
+                        "local_function_statement", "lambda_expression", "return_statement", "argument"):
+            return False
+    return False
+
+
+def _campo_alvo(expressao, src: bytes) -> str:
+    """`_x`, `this._x` e `Classe._x` viram `_x`; qualquer outra expressão, ''."""
+    if expressao is None:
+        return ""
+    if expressao.type == "identifier":
+        return _texto(expressao, src)
+    if expressao.type == "member_access_expression":
+        dono = expressao.child_by_field_name("expression")
+        if dono is not None and dono.type in ("this_expression", "identifier"):
+            return _texto(expressao.child_by_field_name("name"), src)
+    return ""
+
+
+def _membros_de_colecao(classe, src: bytes) -> dict[str, tuple[object, str, bool]]:
+    """{nome: (declaração, tipo, static)} dos campos e propriedades de coleção mutável (fora cache por tipo/reflexão)."""
+    membros = {}
+    corpo = next((c for c in classe.children if c.type == "declaration_list"), None)
+    for membro in corpo.named_children if corpo is not None else []:
+        modificadores = {_texto(c, src).strip() for c in membro.children if c.type == "modifier"}
+        if "const" in modificadores:
+            continue
+        if membro.type == "field_declaration":
+            declaracao = next((c for c in membro.named_children if c.type == "variable_declaration"), None)
+            tipo = declaracao.child_by_field_name("type") if declaracao is not None else None
+            nomes = [_texto(v.child_by_field_name("name"), src) for v in (declaracao.named_children if declaracao else [])
+                     if v.type == "variable_declarator"]
+        elif membro.type == "property_declaration":
+            tipo = membro.child_by_field_name("type")
+            nomes = [_texto(membro.child_by_field_name("name"), src)]
+        else:
+            continue
+        tipo_txt = _texto(tipo, src)
+        argumentos = re.search(r"<\s*([\w.]+)", tipo_txt)
+        if _nome_simples(tipo_txt) not in COLECOES_MUTAVEIS or (
+                argumentos and argumentos.group(1).split(".")[-1] in CHAVES_DE_REFLEXAO):
+            continue
+        for nome in nomes:
+            membros[nome] = (membro, tipo_txt, "static" in modificadores)
+    return membros
+
+
+def _mutados_fora_do_construtor(classe, src: bytes, nomes: set[str]) -> set[str]:
+    mutados = set()
+    for no in _nos(classe):
+        alvo = ""
+        if no.type == "invocation_expression":
+            funcao = no.child_by_field_name("function")
+            if funcao is not None and funcao.type == "member_access_expression" and \
+                    re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src)) in MUTADORES:
+                alvo = _campo_alvo(funcao.child_by_field_name("expression"), src)
+        elif no.type in ("assignment_expression", "postfix_unary_expression", "prefix_unary_expression"):
+            esquerda = no.child_by_field_name("left") if no.type == "assignment_expression" else \
+                next((c for c in no.named_children), None)
+            if esquerda is not None and esquerda.type == "element_access_expression":
+                alvo = _campo_alvo(esquerda.child_by_field_name("expression"), src)
+        if alvo in nomes and not any(a.type == "constructor_declaration" for a in _ancestrais(no)):
+            mutados.add(alvo)
+    return mutados
+
+
+def _estado_em_memoria(raiz, src: bytes, fatos: dict) -> list[tuple[object, str]]:
+    """Processo, fila ou estado que só existe na memória do processo: infraestrutura em memória fora de teste, fila em
+    processo de vida longa (Channel, BlockingCollection) e coleção mutável em serviço de vida longa (hospedado,
+    singleton registrado ou static) alterada depois de construída. Cache por tipo/reflexão e GetOrAdd não contam."""
+    achados = []
+    singletons = set(fatos.get("singletons") or [])
+    for no in _nos(raiz):
+        if no.type == "invocation_expression":
+            funcao = no.child_by_field_name("function")
+            nome = funcao.child_by_field_name("name") if funcao is not None and \
+                funcao.type == "member_access_expression" else funcao
+            nome_txt = re.sub(r"<.*$", "", _texto(nome, src)).strip()
+            if nome_txt in INFRA_EM_MEMORIA:
+                achados.append((no, f"{_texto(no, src)[:50]}: {INFRA_EM_MEMORIA[nome_txt]}"))
+            elif nome_txt in FILAS_EM_PROCESSO and funcao.type == "member_access_expression" and \
+                    _nome_simples(_texto(funcao.child_by_field_name("expression"), src)) == "Channel" and \
+                    not _em_variavel_local(no):
+                achados.append((no, f"{_texto(no, src)[:50]}: fila em memória de vida longa — o trabalho aceito e "
+                                    "ainda não feito some ao reiniciar ou no deploy"))
+        elif no.type == "object_creation_expression":
+            tipo = _nome_simples(_texto(no.child_by_field_name("type"), src))
+            if tipo in TIPOS_EM_MEMORIA:
+                achados.append((no, f"{_texto(no, src)[:50]}: {TIPOS_EM_MEMORIA[tipo]}"))
+            elif tipo == "BlockingCollection" and not _em_variavel_local(no):
+                achados.append((no, f"{_texto(no, src)[:50]}: fila em memória de vida longa — o trabalho aceito e "
+                                    "ainda não feito some ao reiniciar ou no deploy"))
+        elif no.type in ("class_declaration", "record_declaration"):
+            nome_classe = _texto(no.child_by_field_name("name"), src)
+            bases = {_nome_simples(_texto(c, src)) for lista in no.children if lista.type == "base_list"
+                     for c in lista.named_children}
+            vida_longa = "serviço hospedado" if bases & BASES_HOSPEDADAS else \
+                "singleton registrado" if nome_classe in singletons else ""
+            todos = _membros_de_colecao(no, src)
+            for nome, (membro, tipo, _) in todos.items():
+                if _nome_simples(tipo) == "BlockingCollection" and not any(
+                        d.type == "object_creation_expression" for d in _nos(membro)):
+                    achados.append((membro, f"{nome} ({tipo}): fila em memória de vida longa — o trabalho aceito e ainda "
+                                            "não feito some ao reiniciar ou no deploy"))
+            membros = {nome: info for nome, info in todos.items() if (vida_longa or info[2])
+                       and _nome_simples(info[1]) != "BlockingCollection"}
+            for nome in sorted(_mutados_fora_do_construtor(no, src, set(membros))):
+                membro, tipo, estatico = membros[nome]
+                onde = "static" if estatico else vida_longa
+                achados.append((membro, f"{nome} ({tipo}) em {nome_classe}, {onde}: estado mutável só em memória — "
+                                        f"{AVISO_ESTADO}"))
+    return achados
+
+
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
              tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
@@ -965,6 +1143,8 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         return []  # mock só existe no teste; o resto da régua é da produção
     if detector == "chave-unica-sob-filtro":
         return [(linha, trecho[:240]) for linha, trecho in _chaves_sob_filtro(texto, cfg)]
+    if detector == "filtro-global-sobrescrito":
+        return _filtros_sobrescritos(texto, caminho) if "HasQueryFilter" in texto else []
     src = texto.encode("utf-8")
     raiz = _parser("cs").parse(src).root_node
     composicao = bool(RE_COMPOSICAO.search(caminho.replace("\\", "/")))
@@ -976,6 +1156,8 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
     fatos = cfg.get("_fatos") or {}
     if detector in DETECTORES_DE_TOKEN and (teste or composicao):
         return []
+    if detector == "estado-em-memoria":
+        return sorted({(_linha(no), trecho.replace("\n", " ")[:240]) for no, trecho in _estado_em_memoria(raiz, src, fatos)})
     ef6 = detector == "sql-concatenado" and re.search(r"^\s*using\s+System\.Data\.Entity\s*;", texto, re.M) is not None
 
     for no in _nos(raiz):
@@ -1029,11 +1211,15 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
             if corpo is not None and not [c for c in corpo.named_children if c.type != "comment"]:
                 achar(no, _texto(no, src).split("{")[0].strip() + " { }")
         elif detector == "fire-and-forget" and t == "invocation_expression":
-            if _texto(no.child_by_field_name("function"), src) in ("Task.Run", "System.Threading.Tasks.Task.Run") and \
-                    no.parent is not None and no.parent.type == "expression_statement":
+            pai = no.parent
+            descartado = pai is not None and pai.type == "assignment_expression" and \
+                _texto(pai.child_by_field_name("left"), src).strip() == "_" and \
+                pai.parent is not None and pai.parent.type == "expression_statement"
+            if re.sub(r"<[^()]*>", "", _texto(no.child_by_field_name("function"), src)) in SOLTOS and pai is not None and \
+                    (pai.type == "expression_statement" or descartado):
                 achar(no)
         elif detector == "hora-local" and t == "member_access_expression":
-            if _texto(no, src) in ("DateTime.Now", "System.DateTime.Now"):
+            if _texto(no, src) in ("DateTime.Now", "System.DateTime.Now", "DateTime.Today", "System.DateTime.Today"):
                 achar(no)
         elif detector == "dynamic" and t == "identifier" and _texto(no, src) == "dynamic":
             pai = no.parent

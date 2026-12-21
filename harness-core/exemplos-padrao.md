@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · controller · endpoint · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -500,6 +500,7 @@ public sealed class PedidoConfiguration : IEntityTypeConfiguration<Pedido>
     {
         builder.ToTable("Pedidos");
         builder.HasKey(p => p.Id);
+        builder.Property(p => p.Id).ValueGeneratedNever();
         builder.Property(p => p.Status).HasConversion<string>().HasMaxLength(20);
         builder.HasMany(p => p.Itens).WithOne().HasForeignKey("PedidoId");
         builder.Navigation(p => p.Itens).UsePropertyAccessMode(PropertyAccessMode.Field);
@@ -509,11 +510,11 @@ public sealed class PedidoConfiguration : IEntityTypeConfiguration<Pedido>
 }
 ```
 
-`Versao` é o token de concorrência (seção concorrencia-otimista), em propriedade de sombra: a entidade não sabe dele. O índice nasce da consulta que ele serve (filtro de igualdade primeiro, depois a ordenação; seção paginacao-por-chave), nunca "por via das dúvidas": cada índice custa em toda escrita.
+O Id nasce no domínio (`Pedido.Abrir`), por isso `ValueGeneratedNever()`, e o mesmo vale para cada entidade do agregado com Id do domínio: sem ele, o filho novo adicionado a um pedido já carregado vira `UPDATE` de 0 linhas e `DbUpdateConcurrencyException`. Entidade cujo Id o EF gera (seção gerenciador-de-processo) não leva a linha. `Versao` é o token de concorrência (seção concorrencia-otimista), em propriedade de sombra: a entidade não sabe dele. O índice nasce da consulta que ele serve (filtro de igualdade primeiro, depois a ordenação; seção paginacao-por-chave), nunca "por via das dúvidas": cada índice custa em toda escrita.
 
 `HasQueryFilter` aqui filtra TODA consulta da entidade (soft delete, tenant): é armadilha — o harness a lista em `transversais.md`.
 
-Não faça: atributo de EF (`[Table]`, `[Column]`) na entidade de domínio; `HasQueryFilter` sem a decisão registrada; `HasConversion` em coluna usada em filtro sem conferir o SQL gerado.
+Não faça: atributo de EF (`[Table]`, `[Column]`) na entidade de domínio; chave atribuída pelo domínio sem `ValueGeneratedNever()`; `HasQueryFilter` sem a decisão registrada; `HasConversion` em coluna usada em filtro sem conferir o SQL gerado.
 
 ## consultas
 
@@ -746,7 +747,7 @@ public static class MensageriaModule
 
 As tabelas vêm do modelo do próprio DbContext, no `OnModelCreating`: `modelBuilder.AddInboxStateEntity(); modelBuilder.AddOutboxMessageEntity(); modelBuilder.AddOutboxStateEntity();` — e entram por migração, como qualquer tabela.
 
-Não faça: `SaveChanges` e `Publish` direto no broker sem outbox (escrita dupla); consumidor que aplica o efeito duas vezes quando a mensagem repete; outbox em transação separada do commit do negócio.
+Não faça: `SaveChanges` e `Publish` direto no broker sem outbox (escrita dupla); consumidor que aplica o efeito duas vezes quando a mensagem repete; outbox em transação separada do commit do negócio; `UseInMemoryOutbox`/`AddInMemoryOutbox` como se fosse outbox (segura a mensagem só enquanto o processo vive: não fecha com o commit nem sobrevive ao restart).
 
 ## worker
 
@@ -785,7 +786,7 @@ public sealed class ExpirarPedidosWorker(
 
 Registro: `services.AddHostedService<ExpirarPedidosWorker>();`. O `GetRequiredService` no escopo do worker é o uso que a própria Microsoft documenta para serviço scoped dentro de `BackgroundService`; com a regra `service-locator` ativa, registre `regra-adiada:<id>` para o arquivo.
 
-Não faça: serviço scoped no construtor do worker (ele é singleton); `while (true)` com `Task.Delay` sem o token; exceção escapando do `ExecuteAsync` (desde o .NET 6 derruba o host); regra de negócio dentro do laço.
+Não faça: serviço scoped no construtor do worker (ele é singleton); `while (true)` com `Task.Delay` sem o token; exceção escapando do `ExecuteAsync` (desde o .NET 6 derruba o host); regra de negócio dentro do laço; trabalho aceito guardado em `Channel` ou coleção do worker (o restart apaga — o que precisa acontecer vai para o banco, seção gerenciador-de-processo).
 
 ## job
 
@@ -802,7 +803,255 @@ public sealed class FecharCaixaDiarioJob(ISender sender) : IJob
 }
 ```
 
-Não faça: regra de negócio no job; job sem `[DisallowConcurrentExecution]` quando duas execuções juntas corrompem dado; `DateTime.Now` no cálculo (use `TimeProvider`).
+Não faça: regra de negócio no job; job sem `[DisallowConcurrentExecution]` quando duas execuções juntas corrompem dado; `DateTime.Now` no cálculo (use `TimeProvider`); agendamento criado em tempo de execução (prazo de um pedido, lembrete) no armazenamento em memória do Quartz (`RAMJobStore`, o padrão) — some no restart; com mais de uma instância, o armazenamento em banco (`UsePersistentStore`) com `UseClustering`.
+
+## gerenciador-de-processo
+
+Processo de vários passos que vive mais que a requisição (faturar o pedido: reservar estoque, cobrar, emitir nota). O estado mora numa tabela — estado, passo, tentativas, prazo e versão — e um supervisor lê do banco o que venceu e despacha um passo por vez (Microsoft, *Scheduler Agent Supervisor*). Se o processo cair no meio de um passo, o prazo vence e o supervisor o retoma depois do restart; a versão (concorrência otimista, seção concorrencia-otimista) impede duas réplicas de pegarem o mesmo item. Aceitar o trabalho é gravar a linha no mesmo commit da mudança de negócio — `processos.Adicionar(new ProcessoDeFaturamento(pedido.Id, relogio.GetUtcNow()))` antes do único `SalvarAsync` do handler que confirma o pedido —, e o índice único em `PedidoId` torna a aceitação idempotente. O Id fica para o EF gerar (sequencial no SQL Server).
+
+```csharp
+namespace Loja.Domain.Processos;
+
+public enum EstadoDoProcesso
+{
+    Pendente,
+    EmAndamento,
+    Concluido,
+    Falhou,
+}
+```
+
+```csharp
+namespace Loja.Domain.Processos;
+
+public sealed class ProcessoDeFaturamento : Entidade, IRaizDeAgregado
+{
+    private ProcessoDeFaturamento()
+    {
+    }
+
+    public ProcessoDeFaturamento(Guid pedidoId, DateTimeOffset agora)
+    {
+        PedidoId = pedidoId;
+        CriadoEm = agora;
+        AtualizadoEm = agora;
+        ProximaExecucaoEm = agora;
+    }
+
+    public Guid PedidoId { get; private set; }
+
+    public EstadoDoProcesso Estado { get; private set; } = EstadoDoProcesso.Pendente;
+
+    public int Passo { get; private set; }
+
+    public int Tentativas { get; private set; }
+
+    public DateTimeOffset ProximaExecucaoEm { get; private set; }
+
+    public DateTimeOffset CriadoEm { get; private set; }
+
+    public DateTimeOffset AtualizadoEm { get; private set; }
+
+    public string? UltimoErro { get; private set; }
+
+    public void Reivindicar(DateTimeOffset agora, TimeSpan prazoDoPasso, int maximoDeTentativas)
+    {
+        if (Estado is EstadoDoProcesso.Concluido or EstadoDoProcesso.Falhou)
+        {
+            throw new RegraDeNegocioException($"Processo {Id} já terminou.");
+        }
+
+        AtualizadoEm = agora;
+        if (Tentativas == maximoDeTentativas)
+        {
+            Estado = EstadoDoProcesso.Falhou;
+            UltimoErro ??= $"Passo {Passo} sem concluir em {maximoDeTentativas} tentativas.";
+            return;
+        }
+
+        Tentativas++;
+        Estado = EstadoDoProcesso.EmAndamento;
+        ProximaExecucaoEm = agora + prazoDoPasso;
+    }
+
+    public void ConcluirPasso(int totalDePassos, DateTimeOffset agora)
+    {
+        Passo++;
+        Tentativas = 0;
+        UltimoErro = null;
+        Estado = Passo == totalDePassos ? EstadoDoProcesso.Concluido : EstadoDoProcesso.Pendente;
+        ProximaExecucaoEm = agora;
+        AtualizadoEm = agora;
+    }
+
+    public void RegistrarFalha(string erro, DateTimeOffset agora)
+    {
+        UltimoErro = erro;
+        Estado = EstadoDoProcesso.Pendente;
+        ProximaExecucaoEm = agora + TimeSpan.FromSeconds(Math.Pow(2, Tentativas));
+        AtualizadoEm = agora;
+    }
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Processos;
+
+public sealed class ProcessoDeFaturamentoConfiguration : IEntityTypeConfiguration<ProcessoDeFaturamento>
+{
+    public void Configure(EntityTypeBuilder<ProcessoDeFaturamento> builder)
+    {
+        builder.ToTable("ProcessosDeFaturamento");
+        builder.HasKey(p => p.Id);
+        builder.HasIndex(p => p.PedidoId).IsUnique();
+        builder.HasIndex(p => new { p.Estado, p.ProximaExecucaoEm });
+        builder.Property(p => p.Estado).HasConversion<string>().HasMaxLength(20);
+        builder.Property(p => p.UltimoErro).HasMaxLength(2000);
+        builder.Property<byte[]>("Versao").IsRowVersion();
+    }
+}
+```
+
+O supervisor pergunta ao banco o que está vencido: pendente na hora, ou em andamento com o prazo estourado (o passo que caiu no meio). Lote limitado por iteração é a admissão: o que não coube fica para a próxima.
+
+```csharp
+namespace Loja.Application.Processos;
+
+public interface IProcessosVencidos
+{
+    Task<IReadOnlyList<Guid>> ListarAsync(DateTimeOffset agora, int lote, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Processos;
+
+public sealed class ProcessosVencidos(LojaDbContext contexto) : IProcessosVencidos
+{
+    public async Task<IReadOnlyList<Guid>> ListarAsync(DateTimeOffset agora, int lote, CancellationToken cancellationToken) =>
+        await contexto.Set<ProcessoDeFaturamento>()
+            .Where(p => (p.Estado == EstadoDoProcesso.Pendente || p.Estado == EstadoDoProcesso.EmAndamento)
+                        && p.ProximaExecucaoEm <= agora)
+            .OrderBy(p => p.ProximaExecucaoEm)
+            .Select(p => p.Id)
+            .Take(lote)
+            .ToListAsync(cancellationToken);
+}
+```
+
+Cada passo é idempotente — rodar de novo depois de um restart não dobra o efeito (cobrança com chave de idempotência `PedidoId` + passo, nota que confere se já foi emitida) — e devolve falha esperada como `Resultado`:
+
+```csharp
+namespace Loja.Application.Processos;
+
+public interface IPassosDoFaturamento
+{
+    int Total { get; }
+
+    Task<Resultado> ExecutarAsync(Guid pedidoId, int passo, CancellationToken cancellationToken);
+}
+```
+
+O handler faz dois commits de propósito: o primeiro reivindica (o item fica reservado até o prazo, e outra réplica que tentar o mesmo recebe conflito de concorrência), o segundo registra o resultado do passo. Exceção inesperada no meio deixa o processo em andamento: o prazo vence e o supervisor tenta de novo, até esgotar as tentativas. O comando é `public sealed record ExecutarPassoDoFaturamentoCommand(Guid ProcessoId) : ICommand<Resultado>;`.
+
+```csharp
+namespace Loja.Application.Processos;
+
+public sealed class ExecutarPassoDoFaturamentoCommandHandler(
+    IProcessoDeFaturamentoRepository processos, IUnitOfWork unidadeDeTrabalho, IPassosDoFaturamento passos, TimeProvider relogio)
+    : ICommandHandler<ExecutarPassoDoFaturamentoCommand, Resultado>
+{
+    private const int MaximoDeTentativas = 5;
+    private static readonly TimeSpan PrazoDoPasso = TimeSpan.FromMinutes(5);
+
+    public async Task<Resultado> Handle(ExecutarPassoDoFaturamentoCommand comando, CancellationToken cancellationToken)
+    {
+        var processo = await processos.ObterAsync(comando.ProcessoId, cancellationToken);
+        if (processo is null)
+        {
+            return Resultado.Falha("processo.nao-encontrado", $"Processo {comando.ProcessoId} não encontrado.");
+        }
+
+        processo.Reivindicar(relogio.GetUtcNow(), PrazoDoPasso, MaximoDeTentativas);
+        await unidadeDeTrabalho.SalvarAsync(cancellationToken);
+        if (processo.Estado == EstadoDoProcesso.Falhou)
+        {
+            return Resultado.Falha("processo.tentativas-esgotadas", processo.UltimoErro!);
+        }
+
+        var resultado = await passos.ExecutarAsync(processo.PedidoId, processo.Passo, cancellationToken);
+        if (resultado.Sucesso)
+        {
+            processo.ConcluirPasso(passos.Total, relogio.GetUtcNow());
+        }
+        else
+        {
+            processo.RegistrarFalha(resultado.Erro!.Mensagem, relogio.GetUtcNow());
+        }
+
+        await unidadeDeTrabalho.SalvarAsync(cancellationToken);
+        return resultado;
+    }
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Processos;
+
+public sealed class SupervisorDeFaturamentoWorker(
+    IServiceScopeFactory fabricaDeEscopo, TimeProvider relogio, ILogger<SupervisorDeFaturamentoWorker> logger) : BackgroundService
+{
+    private const int Lote = 50;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var intervalo = new PeriodicTimer(TimeSpan.FromSeconds(10), relogio);
+        while (await intervalo.WaitForNextTickAsync(stoppingToken))
+        {
+            await ExecutarIteracaoAsync(stoppingToken);
+        }
+    }
+
+    private async Task ExecutarIteracaoAsync(CancellationToken stoppingToken)
+    {
+        try
+        {
+            await using var escopo = fabricaDeEscopo.CreateAsyncScope();
+            var vencidos = escopo.ServiceProvider.GetRequiredService<IProcessosVencidos>();
+            foreach (var processoId in await vencidos.ListarAsync(relogio.GetUtcNow(), Lote, stoppingToken))
+            {
+                await ExecutarPassoAsync(processoId, stoppingToken);
+            }
+        }
+        catch (Exception excecao) when (excecao is not OperationCanceledException)
+        {
+            logger.LogError(excecao, "Falha ao listar os processos de faturamento vencidos");
+        }
+    }
+
+    private async Task ExecutarPassoAsync(Guid processoId, CancellationToken stoppingToken)
+    {
+        try
+        {
+            await using var escopo = fabricaDeEscopo.CreateAsyncScope();
+            var sender = escopo.ServiceProvider.GetRequiredService<ISender>();
+            await sender.Send(new ExecutarPassoDoFaturamentoCommand(processoId), stoppingToken);
+        }
+        catch (ConflitoDeConcorrenciaException)
+        {
+            logger.LogDebug("Processo {ProcessoId} reivindicado por outra instância", processoId);
+        }
+        catch (Exception excecao) when (excecao is not OperationCanceledException)
+        {
+            logger.LogError(excecao, "Falha no passo do processo {ProcessoId}", processoId);
+        }
+    }
+}
+```
+
+Registro: `services.AddHostedService<SupervisorDeFaturamentoWorker>(); services.AddScoped<IProcessosVencidos, ProcessosVencidos>();` e os passos atrás de `IPassosDoFaturamento` (o `GetRequiredService` no escopo segue a nota da seção worker). Um escopo por passo: um `DbContext` novo para cada item, e a falha de um não contamina o lote. O cliente acompanha pela seção requisicao-assincrona. Com MassTransit, a máquina de estados (`MassTransitStateMachine<T>`) com o repositório do EF guarda o mesmo estado no banco — nunca o `InMemoryRepository`.
+
+Não faça: fila de trabalho aceito em `Channel`, `ConcurrentQueue` ou lista de um singleton (some no restart e cada réplica tem a sua — detector `estado-em-memoria`); `Task.Run` para "processar depois"; passo e tentativas guardados em campo do worker; retry dentro do passo e de novo no supervisor (retry sobre retry); processo que falha só no log, sem estado `Falhou` consultável; passo que não aguenta rodar duas vezes; prazo do passo menor que o tempo real do passo (duas réplicas executam juntas).
 
 ## controller
 
@@ -856,6 +1105,76 @@ public static class PedidosEndpoints
 ```
 
 Não faça: lambda longa dentro do `MapPost` (extraia para método estático); `Results` sem tipo; endpoint do recurso fora do grupo dele.
+
+## requisicao-assincrona
+
+Trabalho longo pedido por HTTP (Microsoft, *Asynchronous Request-Reply*): a API grava o processo (seção gerenciador-de-processo) e responde `202 Accepted` com `Location` do status e `Retry-After`; o status responde `200` com o estado enquanto não termina, `303 See Other` para o resultado quando conclui (303, não 302: o cliente segue com `GET`, nunca repete o `POST`) e o erro em ProblemDetails (RFC 9457) quando falha. O cliente nunca segura a conexão esperando o processo. Pedir de novo devolve o mesmo `202` (o índice único em `PedidoId` faz da solicitação idempotente).
+
+```csharp
+namespace Loja.Contratos.Faturamentos;
+
+public sealed record StatusDoFaturamento(
+    Guid PedidoId, string Estado, int Passo, DateTimeOffset CriadoEm, DateTimeOffset AtualizadoEm, string? Erro);
+```
+
+```csharp
+namespace Loja.Api.Faturamentos;
+
+public static class FaturamentoEndpoints
+{
+    private const string SegundosAteNovaConsulta = "5";
+
+    public static RouteGroupBuilder MapFaturamento(this IEndpointRouteBuilder app)
+    {
+        var grupo = app.MapGroup("/api/pedidos/{id:guid}/faturamento");
+        grupo.MapPost("/", SolicitarAsync);
+        grupo.MapGet("/", ConsultarAsync);
+        return grupo;
+    }
+
+    private static async Task<Results<Accepted, ProblemHttpResult>> SolicitarAsync(
+        Guid id, ISender sender, HttpContext httpContext, CancellationToken cancellationToken)
+    {
+        var resultado = await sender.Send(new SolicitarFaturamentoCommand(id), cancellationToken);
+        if (!resultado.Sucesso)
+        {
+            return TypedResults.Problem(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
+        }
+
+        httpContext.Response.Headers.RetryAfter = SegundosAteNovaConsulta;
+        return TypedResults.Accepted($"/api/pedidos/{id}/faturamento");
+    }
+
+    private static async Task<Results<Ok<StatusDoFaturamento>, NotFound, StatusCodeHttpResult, ProblemHttpResult>> ConsultarAsync(
+        Guid id, ISender sender, HttpContext httpContext, CancellationToken cancellationToken)
+    {
+        var status = await sender.Send(new ObterStatusDoFaturamentoQuery(id), cancellationToken);
+        if (status is null)
+        {
+            return TypedResults.NotFound();
+        }
+
+        if (status.Estado == nameof(EstadoDoProcesso.Concluido))
+        {
+            httpContext.Response.Headers.Location = $"/api/pedidos/{id}/nota-fiscal";
+            return TypedResults.StatusCode(StatusCodes.Status303SeeOther);
+        }
+
+        if (status.Estado == nameof(EstadoDoProcesso.Falhou))
+        {
+            var erro = new Erro("faturamento.falhou", status.Erro ?? "O faturamento falhou.");
+            return TypedResults.Problem(erro.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
+        }
+
+        httpContext.Response.Headers.RetryAfter = SegundosAteNovaConsulta;
+        return TypedResults.Ok(status);
+    }
+}
+```
+
+A consulta de status é uma query comum (seção handler-query): projeta a linha do processo para `StatusDoFaturamento`, sem carregar o agregado. Retenção: o status e o resultado ocupam espaço — defina quanto tempo ficam (e avise com `Expires`); cancelamento pelo cliente, quando existir, é `DELETE` no status, que vira comando de cancelamento no processo (com compensação, se o passo já teve efeito).
+
+Não faça: segurar a requisição até o processo terminar (timeout do proxy, conexão presa); `302` no fim (o cliente pode repetir o `POST`); `404` enquanto o resultado não existe (confunde com Id inválido — o status existe desde o `202`); status só em memória (o restart apaga e o cliente consulta para sempre); `Retry-After` ausente (o cliente consulta em laço apertado).
 
 ## middleware
 
@@ -918,6 +1237,12 @@ public sealed class TratadorDeExcecoes(ILogger<TratadorDeExcecoes> logger) : IEx
 {
     public async ValueTask<bool> TryHandleAsync(HttpContext httpContext, Exception exception, CancellationToken cancellationToken)
     {
+        if (exception is OperationCanceledException && httpContext.RequestAborted.IsCancellationRequested)
+        {
+            httpContext.Response.StatusCode = StatusCodes.Status499ClientClosedRequest;
+            return true;
+        }
+
         var (status, titulo) = exception switch
         {
             ValidationException => (StatusCodes.Status400BadRequest, "Requisição inválida"),
@@ -938,7 +1263,7 @@ public sealed class TratadorDeExcecoes(ILogger<TratadorDeExcecoes> logger) : IEx
 }
 ```
 
-Registro: `services.AddExceptionHandler<TratadorDeExcecoes>(); services.AddProblemDetails();` e `app.UseExceptionHandler();`.
+Registro: `services.AddExceptionHandler<TratadorDeExcecoes>(); services.AddProblemDetails();` e `app.UseExceptionHandler();`. Cliente que desistiu (`RequestAborted`) não é erro: 499, sem log e sem corpo. Desde o .NET 10, o middleware não registra mais a exceção que um `IExceptionHandler` tratou (devolveu `true`) — por isso o próprio tratador registra o 500.
 
 Não faça: `try/catch` no controller para montar resposta; `ex.Message` ou stack trace no corpo do 500; `catch (Exception)` que engole e devolve 200.
 
@@ -1215,7 +1540,7 @@ Não faça: provedor em memória do EF para testar consulta (traduz diferente do
 
 ## teste-contagem-consultas
 
-A prova de "livre de N+1" que não depende de ler o código: o mesmo caso com 1 e com 10 itens tem de mandar o mesmo número de comandos ao banco. Cresceu com N, é N+1. Um interceptador do EF conta; o banco é o que o repositório já usa nos testes de integração (`BancoDeTeste` é esse fixture). SQLite em memória serve para contar só se a consulta traduz nele (agregação de `decimal` não traduz); plano e tempo, só no banco real.
+A prova de "livre de N+1" que não depende de ler o código: o mesmo caso com 1 e com 10 itens tem de mandar o mesmo número de comandos ao banco. Cresceu com N, é N+1. Um interceptador do EF conta; o banco é o que o repositório já usa nos testes de integração (`BancoDeTeste` é esse fixture). SQLite em memória serve para contar só se a consulta traduz nele (agregação de `decimal` e ordenação ou comparação de `DateTimeOffset` não traduzem — a `ListarPorClienteAsync` deste exemplo, que ordena por `CriadoEm`, cai no SQLite com `NotSupportedException` no EF Core 10); plano e tempo, só no banco real.
 
 ```csharp
 namespace Loja.Infrastructure.Tests;

@@ -581,8 +581,55 @@ def leitores() -> None:
                    {"id": "Gestor.Api.ArquivoController.Get", "arquivo": "source/Gestor.Api/ArquivoController.cs", "tam": 800}]
         escolhido, _ = a.escolher_exemplar(membros, {}, {}, {}, "endpoint")
         checar("receita prefere exemplar do próprio serviço à biblioteca", escolhido["id"].startswith("Gestor."))
+        plataforma_dos_projetos(a, tmp / "plataforma")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def plataforma_dos_projetos(a, raiz: Path) -> None:
+    for tfm, csharp in (("net11.0", "15"), ("net10.0", "14"), ("net9.0", "13"), ("net8.0-windows", "12"),
+                        ("net6.0", "10"), ("netcoreapp3.1", "8"), ("netstandard2.1", "8"), ("netstandard2.0", "7.3"),
+                        ("net48", "7.3"), ("netcoreapp2.2", "7.3")):
+        checar(f"plataforma: {tfm} compila C# {csharp} por padrão", a.csharp_padrao(tfm) == csharp, a.csharp_padrao(tfm))
+    condicional = ('<Project><PropertyGroup><TargetFrameworks Condition="\'$(Os)\' == \'win\'">net8.0;net48'
+                   '</TargetFrameworks></PropertyGroup></Project>')
+    info = a.plataforma_do_projeto(condicional, "")
+    checar("plataforma: TargetFrameworks com Condition é lido e o C# é o do menor TFM",
+           info["tfms"] == ["net8.0", "net48"] and info["csharp"] == "7.3", str(info))
+    (raiz / "src" / "Loja.Api").mkdir(parents=True)
+    (raiz / "src" / "Loja.Dominio").mkdir(parents=True)
+    (raiz / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><TargetFramework>net9.0</TargetFramework><LangVersion>latest</LangVersion>"
+        "<VersaoEf>10.0.1</VersaoEf></PropertyGroup></Project>", encoding="utf-8")
+    (raiz / "Directory.Packages.props").write_text(
+        '<Project><ItemGroup><PackageVersion Include="Microsoft.EntityFrameworkCore" Version="$(VersaoEf)" />'
+        '<PackageVersion Include="MassTransit" Version="8.3.6" /><PackageVersion Include="MediatR" Version="13.1.0" />'
+        '</ItemGroup></Project>', encoding="utf-8")
+    (raiz / "src" / "Loja.Api" / "Loja.Api.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk.Web"><ItemGroup><PackageReference Include="Microsoft.EntityFrameworkCore" />'
+        '<PackageReference Include="MassTransit" /></ItemGroup></Project>', encoding="utf-8")
+    (raiz / "src" / "Loja.Dominio" / "Loja.Dominio.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework>'
+        '<LangVersion>13</LangVersion></PropertyGroup><ItemGroup><PackageReference Include="MediatR" /></ItemGroup></Project>',
+        encoding="utf-8")
+    projs = a.scan_projetos(raiz)[0]
+    por_nome = {p["nome"]: p for p in projs}
+    api = por_nome["Loja.Api"]["plataforma"]
+    checar("plataforma: TFM e LangVersion herdados do Directory.Build.props",
+           api["tfms"] == ["net9.0"] and api["langversion"] == "latest" and api["csharp"] == "13", str(api))
+    checar("plataforma: versão central com $(Propriedade) resolvida",
+           por_nome["Loja.Api"]["versoes"].get("Microsoft.EntityFrameworkCore") == "10.0.1", str(por_nome["Loja.Api"]["versoes"]))
+    dominio = por_nome["Loja.Dominio"]["plataforma"]
+    checar("plataforma: o .csproj manda sobre o Directory.Build.props",
+           dominio["tfms"] == ["net8.0"] and dominio["csharp"] == "13" and dominio["csharp_origem"] == "LangVersion", str(dominio))
+    linhas = "\n".join(a.plataforma(projs))
+    checar("plataforma: LangVersion latest sai numa linha só, com o aviso da Microsoft",
+           linhas.count("`LangVersion` = `latest`") == 1 and "muda de máquina para máquina" in linhas, linhas)
+    checar("plataforma: LangVersion acima do C# do TFM é apontado", "acima do C# do TFM em `Loja.Dominio` (13)" in linhas, linhas)
+    checar("plataforma: versões dos pacotes que decidem o recurso", "pacotes: EF Core 10.0.1 · MassTransit 8.3.6" in linhas, linhas)
+    checar("plataforma: versão maior com licença nova é avisada, a anterior não",
+           "licença: MediatR 13+ é RPL-1.5 ou comercial" in linhas and "MassTransit 9+" not in linhas, linhas)
+    checar("plataforma: sem projeto, nenhuma linha", a.plataforma([]) == [])
 
 
 def estrutura_solid(e, titulos) -> None:
@@ -1446,6 +1493,122 @@ def detectores_do_agregado(rc) -> None:
                     "tests/Loja.Tests/ServicoTests.cs") == [])
 
 
+def estado_em_memoria(rc) -> None:
+    """2.16: processo, fila ou estado só na memória — o gerenciador de processos que some no restart — com a família de
+    formas e as formas parecidas que não são estado de processo (cache por tipo, GetOrAdd, tabela constante, local)."""
+    cfg = {**rc.config_regras(None), "_fatos": {"singletons": ["GerenciadorDeProcessos"]}}
+    acha = lambda codigo, caminho="src/App/A.cs": rc.detectar(codigo, caminho, "estado-em-memoria", cfg)
+    positivos = {
+        "singleton registrado com ConcurrentDictionary mutado": (
+            "public sealed class GerenciadorDeProcessos : IGerenciadorDeProcessos { private readonly ConcurrentDictionary"
+            "<Guid, EstadoDoProcesso> _processos = new(); public void Iniciar(Guid id) => _processos[id] = new(); }", 1),
+        "serviço hospedado com fila e contador por chave": (
+            "public sealed class Orquestrador : BackgroundService { private readonly Channel<Pedido> _fila = "
+            "Channel.CreateUnbounded<Pedido>(); private readonly Dictionary<Guid, int> _tentativas = new(); "
+            "protected override async Task ExecuteAsync(CancellationToken ct) { await foreach (var p in "
+            "_fila.Reader.ReadAllAsync(ct)) { _tentativas[p.Id]++; } } }", 2),
+        "campo static mutado": ("public static class Pendentes { private static readonly List<string> Itens = new(); "
+                                "public static void Marcar(string x) => Itens.Add(x); }", 1),
+        "Channel registrado como singleton": ("public static class Modulo { public static IServiceCollection AddFila("
+                                              "this IServiceCollection s) => s.AddSingleton(Channel.CreateBounded<Pedido>(100)); }", 1),
+        "BlockingCollection em campo": ("public sealed class Fila { private readonly BlockingCollection<Pedido> _itens = new(); }", 1),
+        "EF Core InMemory fora de teste": ("public static class Dependencias { public static void Configurar(IServiceCollection s) "
+                                           "=> s.AddDbContext<Ctx>(o => o.UseInMemoryDatabase(\"x\")); }", 1),
+        "MassTransit: outbox, saga e transporte em memória": (
+            "public static class M { public static void C(IServiceCollection s) => s.AddMassTransit(x => { x.AddInMemoryOutbox(); "
+            "x.AddSagaStateMachine<PedidoSaga, PedidoEstado>().InMemoryRepository(); x.UsingInMemory((c, b) => "
+            "b.ConfigureEndpoints(c)); }); }", 3),
+        "Hangfire em memória": ("public static class H { public static void C(IServiceCollection s) => "
+                                "s.AddHangfire(c => c.UseInMemoryStorage()); }", 1),
+        "new InMemorySagaRepository": ("public class X { private readonly ISagaRepository<E> _r = new InMemorySagaRepository<E>(); }", 1),
+    }
+    for nome, (codigo, quantos) in positivos.items():
+        checar(f"estado-em-memoria acusa: {nome}", len(acha(codigo)) == quantos, str(acha(codigo)))
+    negativos = {
+        "Channel local no método (pipeline da própria chamada)": (
+            "public class P { public async Task F(CancellationToken ct) { var c = Channel.CreateBounded<int>(10); "
+            "await c.Writer.WriteAsync(1, ct); } }"),
+        "cache por tipo (reflexão)": ("public static class Cache { private static readonly ConcurrentDictionary<Type, PropertyInfo[]> "
+                                      "_p = new(); public static PropertyInfo[] Obter(Type t) { _p.TryAdd(t, t.GetProperties()); "
+                                      "return _p[t]; } }"),
+        "cache com GetOrAdd": ("public sealed class GerenciadorDeProcessos { private readonly ConcurrentDictionary<string, Regex> "
+                               "_r = new(); public Regex Obter(string p) => _r.GetOrAdd(p, x => new Regex(x)); }"),
+        "tabela constante static": ("public static class Mapa { private static readonly Dictionary<string, string> Codigos = "
+                                    "new() { [\"a\"] = \"b\" }; public static string Obter(string c) => Codigos[c]; }"),
+        "classe scoped com lista mutada": ("public class Servico { private readonly List<string> _erros = new(); "
+                                           "public void Validar() => _erros.Add(\"x\"); }"),
+        "preenchido só no construtor": ("public sealed class GerenciadorDeProcessos { private readonly Dictionary<string, int> _m = "
+                                        "new(); public GerenciadorDeProcessos() { _m[\"a\"] = 1; } public int Obter(string c) => _m[c]; }"),
+        "serviço hospedado sem coleção": ("public sealed class W : BackgroundService { private int _n; protected override Task "
+                                          "ExecuteAsync(CancellationToken ct) { _n++; return Task.CompletedTask; } }"),
+    }
+    for nome, codigo in negativos.items():
+        checar(f"estado-em-memoria ignora: {nome}", acha(codigo) == [], str(acha(codigo)))
+    checar("estado-em-memoria: teste (InMemory, fila) é isento",
+           acha(positivos["EF Core InMemory fora de teste"][0], "tests/App.Tests/DependenciasTests.cs") == [])
+    checar("estado-em-memoria: singleton só conta com o registro (fato do repositório)",
+           rc.detectar(positivos["singleton registrado com ConcurrentDictionary mutado"][0], "src/App/A.cs",
+                       "estado-em-memoria", {**rc.config_regras(None), "_fatos": {}}) == [])
+    checar("fatos: implementação registrada (genérico, um tipo, hospedado e typeof)",
+           [rc._implementacao_registrada(x) for x in ("AddSingleton<IGerenciador, Gerenciador>", "AddSingleton<Relogio>",
+                                                       "AddHostedService<Ns.Orquestrador>",
+                                                       "AddSingleton(typeof(IFila), typeof(Infra.FilaEmMemoria")]
+           == ["Gerenciador", "Relogio", "Orquestrador", "FilaEmMemoria"])
+    soltos = {
+        "_ = Task.Run": "class A { void F() { _ = Task.Run(async () => await X()); } }",
+        "Task.Factory.StartNew": "class A { void F() { Task.Factory.StartNew(() => X()); } }",
+        "ThreadPool.QueueUserWorkItem": "class A { void F() { ThreadPool.QueueUserWorkItem(_ => X()); } }",
+        "Task.Run<T> descartado": "class A { void F() { _ = Task.Run<int>(() => 1); } }",
+    }
+    for nome, codigo in soltos.items():
+        checar(f"fire-and-forget acusa: {nome}", len(rc.detectar(codigo, "src/App/A.cs", "fire-and-forget")) == 1,
+               str(rc.detectar(codigo, "src/App/A.cs", "fire-and-forget")))
+    checar("hora-local acusa DateTime.Today (data local do servidor)",
+           len(rc.detectar("class A { bool F() => DateTime.Today > DateTime.UtcNow; }", "a.cs", "hora-local")) == 1)
+
+
+def filtros_nomeados(cc, rc, cfg, consulta) -> None:
+    """EF Core 10: filtro global nomeado e IgnoreQueryFilters(["Nome"]) desligam só aquele filtro."""
+    contexto = ("public class LojaContext : DbContext {\n public DbSet<Conta> Contas { get; set; }\n"
+                " protected override void OnModelCreating(ModelBuilder modelBuilder) {\n"
+                "  modelBuilder.Entity<Conta>().HasQueryFilter(\"ExclusaoLogica\", c => !c.Excluida)\n"
+                "   .HasQueryFilter(Filtros.Inquilino, c => c.TenantId == _tenant);\n"
+                "  modelBuilder.Entity<Conta>().HasIndex(c => new { c.TenantId, c.Documento }).IsUnique();\n }\n}\n")
+    entradas = cc.indices_do_fonte("Infra/LojaContext.cs", contexto)
+    conhecidos = cc.consolidar_indices(entradas, cc.dbsets_do_fonte(contexto))
+    nomes = [(g.get("nome"), g.get("nome_literal")) for g in conhecidos.get("Conta", {}).get("filtros_globais") or []]
+    checar("filtro nomeado: nome em texto e nome por constante guardados",
+           nomes == [("ExclusaoLogica", True), ("Inquilino", False)], str(nomes))
+    cfg_nomeado = {**cfg, "_indices": (cc.dbsets_do_fonte(contexto), conhecidos)}
+    chave = "c => c.TenantId == t && c.Documento == k"
+    casos = [
+        (f"_context.Contas.FirstOrDefaultAsync({chave}, ct)", True, "sem desligar nada, a exclusão lógica esconde a linha"),
+        (f"_context.Contas.IgnoreQueryFilters([\"ExclusaoLogica\"]).FirstOrDefaultAsync({chave}, ct)", False,
+         "desliga só a exclusão lógica; o inquilino está no escopo do índice (o conserto do EF 10)"),
+        (f"_context.Contas.IgnoreQueryFilters([nameof(Filtros.ExclusaoLogica)]).AnyAsync({chave}, ct)", False,
+         "nameof vale como o texto do nome"),
+        (f"_context.Contas.IgnoreQueryFilters([Filtros.Inquilino]).FirstOrDefaultAsync({chave}, ct)", True,
+         "desligar só o inquilino deixa a exclusão lógica escondendo a linha"),
+        (f"_context.Contas.IgnoreQueryFilters(new[] {{ \"Outro\" }}).FirstOrDefaultAsync({chave}, ct)", True,
+         "nome que não é de filtro desta entidade não desliga nada"),
+        (f"_context.Contas.IgnoreQueryFilters(nomes).FirstOrDefaultAsync({chave}, ct)", False,
+         "lista em variável: só a execução diz — não acusa no escuro"),
+        (f"_context.Contas.IgnoreQueryFilters().FirstOrDefaultAsync({chave}, ct)", False, "sem argumento desliga todos"),
+    ]
+    for trecho, esperado, descricao in casos:
+        achados = rc.detectar(consulta.format(trecho), "src/App/Q.cs", "chave-unica-sob-filtro", cfg_nomeado)
+        checar(f"filtro nomeado {'acusa' if esperado else 'ignora'}: {descricao}", bool(achados) == esperado, str(achados))
+    checar("conserto do C6 ensina o filtro nomeado do EF Core 10",
+           "IgnoreQueryFilters([\"NomeDoFiltro\"])" in cc.CONSERTO_CHAVE_SOB_FILTRO)
+    sobrescrito = rc.detectar("class C : DbContext { protected override void OnModelCreating(ModelBuilder b) {\n"
+                              " b.Entity<Conta>().HasQueryFilter(c => !c.Excluida);\n"
+                              " b.Entity<Conta>().HasQueryFilter(c => c.TenantId == _t); } }",
+                              "src/Infra/C.cs", "filtro-global-sobrescrito")
+    checar("filtro-global-sobrescrito aponta a linha do segundo e cita o que deixa de valer",
+           len(sobrescrito) == 1 and sobrescrito[0][0] == 3 and "linha 2" in sobrescrito[0][1]
+           and "!c.Excluida" in sobrescrito[0][1], str(sobrescrito))
+
+
 def chave_unica_sob_filtro() -> None:
     """C6 (CL-573): índice único parcial (só EstaAtivo) × HasQueryFilter de acesso — a leitura de idempotência não vê a
     linha que bloqueia o INSERT. Extração do filtro do índice (configuração, snapshot, migração, SQL, SQL bruto em
@@ -1504,6 +1667,7 @@ def chave_unica_sob_filtro() -> None:
     for trecho, esperado, descricao in casos:
         achados = rc.detectar(consulta.format(trecho), "src/App/Q.cs", "chave-unica-sob-filtro", cfg)
         checar(f"chave-unica-sob-filtro {'acusa' if esperado else 'ignora'}: {descricao}", bool(achados) == esperado, str(achados))
+    filtros_nomeados(cc, rc, cfg, consulta)
     achado = rc.detectar(consulta.format(casos[0][0]), "src/App/Q.cs", "chave-unica-sob-filtro", cfg)
     checar("a mensagem cita o índice, o HasQueryFilter (arquivo:linha) e a coluna além do escopo",
            achado and "IX_CacheInfos_Chave_Ativa" in achado[0][1] and "DataContext.cs:7" in achado[0][1]
@@ -1571,6 +1735,18 @@ def regras_arquitetura() -> None:
          "class A { async Task F() { await Task.Run(() => X()); var t = Task.Run(() => 1); } }"),
         ("hora-local", "class A { void F() { var d = DateTime.Now; } }",
          "class A { void F() { var d = DateTime.UtcNow; var o = DateTimeOffset.Now; } }"),
+        ("estado-em-memoria", "public sealed class Orquestrador : BackgroundService { private readonly Channel<Pedido> _fila = "
+                              "Channel.CreateUnbounded<Pedido>(); protected override Task ExecuteAsync(CancellationToken ct) "
+                              "=> Task.CompletedTask; }",
+         "public class P { private static readonly Dictionary<string, string> Codigos = new() { [\"a\"] = \"b\" }; "
+         "public async Task F(CancellationToken ct) { var c = Channel.CreateBounded<int>(10); await c.Writer.WriteAsync(1, ct); } }"),
+        ("filtro-global-sobrescrito",
+         "class C : DbContext { protected override void OnModelCreating(ModelBuilder b) {\n"
+         " b.Entity<Conta>().HasQueryFilter(c => !c.Excluida);\n b.Entity<Conta>().HasQueryFilter(c => c.TenantId == _t); } }",
+         "class C : DbContext { protected override void OnModelCreating(ModelBuilder b) {\n"
+         " b.Entity<Conta>().HasQueryFilter(\"ExclusaoLogica\", c => !c.Excluida)"
+         ".HasQueryFilter(Filtros.Inquilino, c => c.TenantId == _t);\n"
+         " b.Entity<Nota>().HasQueryFilter(n => !n.Excluida && n.TenantId == _t); b.Entity<Cupom>().HasQueryFilter(c => c.Ativo); } }"),
         ("dynamic", "class A { dynamic d; void F(dynamic y) { var l = new List<dynamic>(); } }",
          "class A { void F() { var dynamico = 1; } }"),
         ("region", "class A {\n#region Coisas\nvoid F() {}\n#endregion\n}", "class A { // #region só no comentário\n void F() {} }"),
@@ -1624,6 +1800,7 @@ def regras_arquitetura() -> None:
         checar(f"detector {detector}: ignora o negativo", rc.detectar(negativo, caminho, detector) == [],
                str(rc.detectar(negativo, caminho, detector)))
     detectores_do_agregado(rc)
+    estado_em_memoria(rc)
     achados_erro = rc.detectar(casos[[c[0] for c in casos].index("erro-sem-campo")][1], "src/Api/A.cs", "erro-sem-campo")
     checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
            len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)
@@ -2361,6 +2538,31 @@ public class PedidoConsultas(LojaDbContext _context, IPedidoRepository _repo, IM
                             "consumidor idempotente\n- saga: não precisa (um agregado, sem compensação)\n", encoding="utf-8")
         codigo, saida = validar(True)
         checar("fluxo: com a seção completa, segue", codigo == 0, saida[-400:])
+
+        processo = ("namespace Loja.App;\npublic sealed class GerenciadorDeProcessos : BackgroundService\n{\n"
+                    "    private readonly ConcurrentDictionary<Guid, int> _etapas = new();\n\n"
+                    "    protected override Task ExecuteAsync(CancellationToken stoppingToken)\n    {\n"
+                    "        _etapas[Guid.NewGuid()] = 1;\n        return Task.CompletedTask;\n    }\n}\n")
+        rel3 = "src/Loja.App/GerenciadorDeProcessos.cs"
+        (raiz / rel3).write_text(processo, encoding="utf-8")
+        lista3 = f"veredito: aprovado\n\n## Arquivos autorizados\n- `{rel}`\n- `{rel3}`\n"
+        trabalho.write_text(lista3, encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: processo em memória (sem commit nem broker) exige a seção com o estado do processo (8)",
+               codigo == 8 and "processo de fundo, fila ou estado de vida longa" in saida
+               and "estado do processo" in saida and "GerenciadorDeProcessos.cs:4" in saida, saida[-500:])
+        trabalho.write_text(lista3 + "\n## Consistência e cancelamento\n- transação: cada transição do processo fecha num "
+                            "SaveChangesAsync\n- cancelamento: stoppingToken até o commit da transição\n- idempotente: a etapa "
+                            "confere o estado antes de agir\n- saga: não (um serviço, sem compensação)\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: seção sem dizer de onde o processo retoma após reiniciar ainda sai 8",
+               codigo == 8 and "estado do processo" in saida, saida[-400:])
+        trabalho.write_text(lista3 + "\n## Consistência e cancelamento\n- transação: cada transição do processo fecha num "
+                            "SaveChangesAsync\n- cancelamento: stoppingToken até o commit da transição\n- idempotente: a etapa "
+                            "confere o estado antes de agir\n- saga: não (um serviço, sem compensação)\n- estado: tabela "
+                            "Processos; ao reiniciar, o worker retoma do banco os que estão em andamento\n", encoding="utf-8")
+        codigo, saida = validar(True)
+        checar("fluxo: com o estado do processo respondido, segue", codigo == 0, saida[-400:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 

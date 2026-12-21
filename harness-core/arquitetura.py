@@ -18,6 +18,8 @@ arquitetura.py — "como se faz AQUI": receitas geradas do código real, por pap
                                                 # decisão HUMANA: ratifica o contrato de um papel (proposto na seção 9)
 
 O que sai em arquitetura.md (GERADO — não editar):
+  0. Identidade e plataforma: unidades implantáveis, linguagens, o C# de cada projeto (TFM → versão padrão, ou LangVersion),
+     LangVersion latest/preview ou acima do TFM, e as versões dos pacotes que decidem que recurso se pode usar
   1. Idioma dos identificadores (pt / en / misto) com contagem e exemplos — "métodos ficam em português"
   2. Projetos e camadas (.csproj → ProjectReference): quem referencia quem
   3. Composição/DI: onde se registra (composition root), interface → implementação, lifetime, o que é injetado sem registro
@@ -105,9 +107,89 @@ def idioma(nos):
 RE_DI = re.compile(r"\.Add(Scoped|Transient|Singleton)\s*(?:<\s*([\w.]+)\s*(?:,\s*([\w.]+))?\s*>|\(\s*typeof\s*\(\s*([\w.<>]+)\s*\)\s*,\s*typeof\s*\(\s*([\w.<>]+)\s*\))")
 RE_SCAN = re.compile(r"\.(AddMediatR|AddValidatorsFromAssembly|AddAutoMapper|Scan\(|RegisterAssemblyTypes|AddHttpClient\s*<\s*([\w.]+)|AddHostedService\s*<\s*([\w.]+)|AddDbContext\s*<\s*([\w.]+))")
 
+# C# padrão de cada TFM (Microsoft, "Configure C# language version"): mudar o TFM muda o C#; versão acima da do TFM
+# "não é suportada" e `latest` muda de máquina para máquina.
+CSHARP_DO_TFM = (("net11", "15"), ("net10", "14"), ("net9", "13"), ("net8", "12"), ("net7", "11"), ("net6", "10"),
+                 ("net5", "9"), ("netcoreapp3", "8"), ("netstandard2.1", "8"), ("netstandard", "7.3"), ("netcoreapp", "7.3"),
+                 ("net4", "7.3"), ("net3", "7.3"), ("net2", "7.3"))
+PACOTES_DE_PLATAFORMA = (("EF Core", r"Microsoft\.EntityFrameworkCore(\.\w+)*$|Npgsql\.EntityFrameworkCore\.PostgreSQL$|"
+                                     r"Pomelo\.EntityFrameworkCore\.MySql$"),
+                         ("MassTransit", r"MassTransit$|MassTransit\.\w+"), ("MediatR", r"MediatR$"),
+                         ("Hangfire", r"Hangfire(\.\w+)*$"), ("Quartz", r"Quartz(\.\w+)*$"), ("Wolverine", r"WolverineFx(\.\w+)*$"),
+                         ("NServiceBus", r"NServiceBus(\.\w+)*$"), ("FluentValidation", r"FluentValidation(\.\w+)*$"),
+                         ("AutoMapper", r"AutoMapper(\.\w+)*$"), ("Polly", r"Polly(\.\w+)*$|Microsoft\.Extensions\.Http\.Resilience$"),
+                         ("HybridCache", r"Microsoft\.Extensions\.Caching\.Hybrid$"), ("Newtonsoft.Json", r"Newtonsoft\.Json$"),
+                         ("Dapper", r"Dapper$"))
+# Licença que muda a partir de uma versão maior (verificada no .nuspec/LICENSE.md publicado no nuget.org).
+LICENCA_A_PARTIR = {"MediatR": (13, "RPL-1.5 ou comercial"), "AutoMapper": (15, "RPL-1.5 ou comercial"),
+                    "MassTransit": (9, "comercial")}
+
+
+def _maior(versao: str) -> int:
+    m = re.match(r"\[?\s*(\d+)", versao or "")
+    return int(m.group(1)) if m else 0
+
+
+def _propriedade(txt: str, nome: str) -> str:
+    m = re.search(rf"<{nome}(?:\s[^>]*)?>\s*([^<]*?)\s*</{nome}>", txt)
+    return m.group(1) if m else ""
+
+
+def _props_herdadas(p: Path, raiz: Path) -> str:
+    """Texto do Directory.Build.props e do Directory.Packages.props mais próximos acima do .csproj (o MSBuild importa
+    os dois sozinho; há repositório que declara o TFM no segundo)."""
+    textos = []
+    for nome in ("Directory.Build.props", "Directory.Packages.props"):
+        for pasta in [p.parent, *p.parent.parents]:
+            alvo = pasta / nome
+            if alvo.is_file():
+                textos.append(alvo.read_text(encoding="utf-8", errors="replace"))
+                break
+            if pasta == raiz:
+                break
+    return "\n".join(textos)
+
+
+def _resolver(valor: str, *textos: str) -> str:
+    """`$(Propriedade)` simples trocado pelo valor declarado no .csproj ou nos props (um nível)."""
+    def troca(m):
+        return next((v for texto in textos if (v := _propriedade(texto, m.group(1))) and "$(" not in v), m.group(0))
+    return re.sub(r"\$\((\w+)\)", troca, valor or "")
+
+
+def _versoes_centrais(raiz: Path) -> dict[str, str]:
+    """Directory.Packages*.props (gestão central de pacotes, com os importados por TFM): {pacote: versão}."""
+    versoes = {}
+    for alvo in sorted(raiz.rglob("Directory.Packages*.props")):
+        if any(x in alvo.parts for x in ("bin", "obj", "node_modules", ".git", ".harness")):
+            continue
+        texto = alvo.read_text(encoding="utf-8", errors="replace")
+        for m in re.finditer(r'<PackageVersion\s+Include="([^"]+)"\s+Version="([^"]+)"', texto):
+            versoes.setdefault(m.group(1), m.group(2))
+    return versoes
+
+
+def csharp_padrao(tfm: str) -> str:
+    tfm = tfm.strip().lower()
+    return next((versao for prefixo, versao in CSHARP_DO_TFM if tfm.startswith(prefixo)), "?")
+
+
+def plataforma_do_projeto(txt: str, herdado: str) -> dict:
+    """TFM(s), LangVersion, Nullable e o C# que o compilador aceita (o .csproj manda sobre o Directory.Build.props)."""
+    valor = lambda nome: _resolver(_propriedade(txt, nome) or _propriedade(herdado, nome), txt, herdado)
+    tfms = [x for x in re.split(r"[;\s]+", valor("TargetFrameworks") or valor("TargetFramework")) if x]
+    lang = valor("LangVersion")
+    padroes = sorted({csharp_padrao(x) for x in tfms if "$(" not in x}, key=lambda v: [int(n) for n in v.split(".")] if v != "?" else [0])
+    menor = padroes[0] if padroes else "?"
+    return {"tfms": tfms, "langversion": lang, "nullable": valor("Nullable"),
+            "csharp": lang if re.fullmatch(r"\d+(\.\d+)?", lang or "") else menor,
+            "csharp_origem": "LangVersion" if re.fullmatch(r"\d+(\.\d+)?", lang or "") else "padrão do TFM"}
+
+
 def scan_projetos(raiz: Path):
     projs, roots, regs, scans, dbctx = [], [], [], [], []
     ign = {"bin", "obj", "node_modules", ".git", ".harness", "dist", "packages"}
+    centrais = _versoes_centrais(raiz)
     for p in raiz.rglob("*"):
         if any(x in p.parts for x in ign) or not p.is_file(): continue
         rel = str(p.relative_to(raiz)).replace("\\", "/")
@@ -115,7 +197,17 @@ def scan_projetos(raiz: Path):
             txt = p.read_text(encoding="utf-8", errors="replace")
             refs = [Path(r.replace("\\", "/")).stem for r in re.findall(r'ProjectReference\s+Include="([^"]+)"', txt)]
             pk = re.findall(r'PackageReference\s+Include="([^"]+)"', txt)
-            projs.append({"nome": p.stem, "arquivo": rel, "referencia": refs, "pacotes": pk,
+            versoes = {m.group(1): m.group(2) for m in re.finditer(
+                r'PackageReference\s+Include="([^"]+)"\s+Version="([^"]+)"', txt)}
+            versoes.update({m.group(1): m.group(2) for m in re.finditer(
+                r'PackageReference\s+Include="([^"]+)"\s*>\s*<Version>\s*([^<]+?)\s*</Version>', txt)})
+            for pacote in pk:
+                if pacote not in versoes and pacote in centrais:
+                    versoes[pacote] = centrais[pacote]
+            herdado = _props_herdadas(p, raiz)
+            versoes = {pacote: _resolver(v, txt, herdado) for pacote, v in versoes.items()}
+            projs.append({"nome": p.stem, "arquivo": rel, "referencia": refs, "pacotes": pk, "versoes": versoes,
+                          "plataforma": plataforma_do_projeto(txt, herdado),
                           "executavel": bool(re.search(r"<OutputType>\s*Exe|Microsoft\.NET\.Sdk\.Web", txt))})
         elif p.suffix == ".cs" and re.search(r"(Program|Startup|DependencyInjection|ServiceCollectionExtensions|Modulo|Module|Extensions)\.cs$", rel):
             txt = p.read_text(encoding="utf-8", errors="replace")
@@ -403,6 +495,50 @@ def patterns(cat, R, regs, scans, projs):
     if len(camadas) >= 3: P.append(("Camadas (Clean/Onion-like)", "sinais parciais", f"projetos nomeados por camada: {', '.join(camadas)}. Direção de dependência na seção 2 — nome de projeto sozinho não prova a regra de dependência"))
     if not P: P.append(("(nenhum)", "não encontrado", "no que o extrator lê. Não significa ausência."))
     return P
+
+def plataforma(projs) -> list[str]:
+    """Linhas da seção 0: o C# que cada grupo de projetos compila, o que pede atenção no LangVersion e as versões dos
+    pacotes que decidem o que se pode usar (EF Core 10 traz filtro nomeado e LeftJoin; o 8 não)."""
+    if not projs:
+        return []
+    grupos = defaultdict(list)
+    for p in projs:
+        info = p.get("plataforma") or {}
+        chave = (", ".join(info.get("tfms") or ["TFM não declarado"]), info.get("csharp", "?"), info.get("csharp_origem", ""))
+        grupos[chave].append(p["nome"])
+    L = ["- plataforma (use recurso de linguagem e de biblioteca só até a versão do projeto — §12.1 da referência):"]
+    for (tfms, csharp, origem), nomes in sorted(grupos.items(), key=lambda kv: -len(kv[1])):
+        L.append(f"  - `{tfms}` → **C# {csharp}** ({origem}) em {len(nomes)} projeto(s): "
+                 + ", ".join(f"`{n}`" for n in sorted(nomes)[:6]) + (" …" if len(nomes) > 6 else ""))
+    soltas, acima = defaultdict(list), []
+    for p in projs:
+        lang = ((p.get("plataforma") or {}).get("langversion") or "").lower()
+        if lang in ("latest", "preview", "latestmajor", "default"):
+            soltas[lang].append(p["nome"])
+        elif re.fullmatch(r"\d+(\.\d+)?", lang):
+            padroes = [csharp_padrao(x) for x in (p.get("plataforma") or {}).get("tfms") or []]
+            if padroes and all(v != "?" for v in padroes) and float(lang) > min(float(v) for v in padroes):
+                acima.append(f"`{p['nome']}` ({lang})")
+    for lang, nomes in soltas.items():
+        L.append(f"  - `LangVersion` = `{lang}` em {len(nomes)} projeto(s) ({', '.join(f'`{n}`' for n in sorted(nomes)[:4])}"
+                 f"{' …' if len(nomes) > 4 else ''}): a Microsoft desaconselha — `latest` muda de máquina para máquina e "
+                 "`preview` liga recurso sem suporte; o C# acima é o do TFM, e fixar o número é decisão do time")
+    if acima:
+        L.append(f"  - `LangVersion` acima do C# do TFM em {', '.join(acima[:4])}: \"não é suportado\" (Microsoft) — "
+                 "recurso que depende do runtime pode compilar e falhar")
+    achados, licencas = [], []
+    for rotulo, padrao in PACOTES_DE_PLATAFORMA:
+        versoes = sorted({v for p in projs for nome, v in (p.get("versoes") or {}).items() if re.match(padrao, nome)})
+        if versoes:
+            achados.append(f"{rotulo} {'/'.join(versoes[:3])}")
+        if rotulo in LICENCA_A_PARTIR and any(_maior(v) >= LICENCA_A_PARTIR[rotulo][0] for v in versoes):
+            licencas.append(f"{rotulo} {LICENCA_A_PARTIR[rotulo][0]}+ é {LICENCA_A_PARTIR[rotulo][1]}")
+    if achados:
+        L.append("  - pacotes: " + " · ".join(achados))
+    if licencas:
+        L.append(f"  - licença: {'; '.join(licencas)} — confirme com o time que há licença; subir, ficar ou trocar é decisão humana")
+    return L
+
 
 def identidade(cat, projs, roots, R, raiz: Path):
     langs = Counter(n.get("lang") for n in cat["nos"] if n.get("lang"))
@@ -1401,6 +1537,7 @@ def render(
     if idt["jobs"]:
         L.append(f"- jobs/workers: {idt['jobs']} (execução interna ou agendada; não contam como porta externa)")
     if idt["docker"]: L.append(f"- empacotamento: {', '.join(f'`{d}`' for d in idt['docker'])}")
+    L += plataforma(projs)
     L += [f"- {idt['nota']}", ""]
     # 1 idioma
     lang, c, ex = idioma(cat["nos"])

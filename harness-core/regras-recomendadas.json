@@ -1,6 +1,6 @@
 {
  "versao": 1,
- "descricao": "Regras de arquitetura que o instalador registra quando recebe o nome de quem decide (--quem / -Quem). Todas com conserto local e regime nao-piora: arquivo novo cumpre inteiro; arquivo existente tocado não pode aumentar as ocorrências. Regra já registrada (ativa ou desativada) nunca é sobrescrita.",
+ "descricao": "Regras de arquitetura que o instalador registra quando recebe o nome de quem decide (--quem / -Quem). Todas com conserto conhecido e regime nao-piora: arquivo novo cumpre inteiro; arquivo existente tocado não pode aumentar as ocorrências. Regra já registrada (ativa ou desativada) nunca é sobrescrita.",
  "regime": "nao-piora",
  "regras": [
   {
@@ -36,8 +36,8 @@
   {
    "id": "sem-fire-and-forget",
    "detector": "fire-and-forget",
-   "titulo": "Nada de Task.Run solto",
-   "conserto": "aguarde a tarefa; trabalho de fundo vai para BackgroundService/fila (Channel ou broker) com escopo, token e tratamento de erro"
+   "titulo": "Nada de tarefa solta (Task.Run, StartNew, ThreadPool)",
+   "conserto": "aguarde a tarefa; trabalho que precisa acontecer vai para fila durável (tabela de trabalho gravada no mesmo commit, outbox ou broker) consumida por BackgroundService com escopo, token, idempotência e tratamento de erro; Channel em memória só para o que pode se perder num restart"
   },
   {
    "id": "sem-httpclient-direto",
@@ -50,6 +50,18 @@
    "detector": "escrita-dupla",
    "titulo": "Commit e mensagem na mesma transação (outbox)",
    "conserto": "publique pela outbox (MassTransit AddEntityFrameworkOutbox + UseBusOutbox, ou tabela de outbox no mesmo SaveChanges); consumidor idempotente"
+  },
+  {
+   "id": "sem-estado-em-memoria",
+   "detector": "estado-em-memoria",
+   "titulo": "Estado de processo não vive só na memória",
+   "conserto": "trabalho aceito e estado de processo vão para o banco (tabela com estado, passo, tentativas e prazo, gravada no mesmo commit; outbox para a mensagem) e um BackgroundService com escopo retoma de lá; memória só para o que pode se perder num restart — cache reconstruível ou estado por conexão viram exceção registrada"
+  },
+  {
+   "id": "sem-filtro-global-sobrescrito",
+   "detector": "filtro-global-sobrescrito",
+   "titulo": "Filtro global não substitui outro (HasQueryFilter)",
+   "conserto": "junte as condições num HasQueryFilter só (&&) ou, no EF Core 10, dê nome a cada filtro (HasQueryFilter(\"ExclusaoLogica\", ...)) e desligue só o necessário com IgnoreQueryFilters([\"ExclusaoLogica\"])"
   }
  ],
  "analisadores": {

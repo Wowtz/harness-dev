@@ -196,14 +196,18 @@ def main() -> int:
                               ("FromSql", "consulta-sql-bruta"), ("ProblemDetails", "resultado"),
                               ("RowVersion", "concorrencia-otimista"), ("concorrência", "concorrencia-otimista"),
                               ("DbUpdateConcurrencyException", "concorrencia-otimista"), ("paginação", "paginacao-por-chave"),
-                              ("keyset", "paginacao-por-chave")):
+                              ("keyset", "paginacao-por-chave"), ("saga", "gerenciador-de-processo"),
+                              ("FaturamentoProcessManager", "gerenciador-de-processo"), ("supervisor", "gerenciador-de-processo"),
+                              ("202", "requisicao-assincrona"), ("polling", "requisicao-assincrona"),
+                              ("requisição assíncrona", "requisicao-assincrona")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
         secoes = m._secoes_exemplos((local / ".harness" / "exemplos-padrao.md").read_text(encoding="utf-8"))
         familia = {"marcadores", "command", "query", "handler-comando", "handler-query", "handler-evento", "evento-de-dominio",
                    "evento-de-integracao", "producer", "consumer", "worker", "job", "repositorio", "unidade-de-trabalho",
-                   "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario"}
+                   "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario",
+                   "gerenciador-de-processo", "requisicao-assincrona"}
         checar("a família inteira de papéis tem exemplo", familia <= set(secoes))
         checar("todo exemplo de C# diz o que não fazer",
                all("Não faça" in s for s in secoes.values()))

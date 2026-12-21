@@ -1683,17 +1683,32 @@ ITENS_CONSISTENCIA = (("fronteira da transação", r"transa|commit|unidade de tr
                       ("cancelamento (o token vale até o commit)", r"CancellationToken|cancel"),
                       ("outbox e idempotência", r"outbox|idempot|inbox|duplicad"),
                       ("saga (checklist respondido)", r"saga|compensa|orquestra|coreograf"))
+ITEM_ESTADO_DO_PROCESSO = ("estado do processo (onde vive e de onde retoma se reiniciar no meio)",
+                           r"reinic|restart|retom|checkpoint|sobreviv|deploy|dur[aá]vel|persistid")
+RE_PROCESSO = re.compile(r"\b(?:BackgroundService|IHostedService|IHostedLifecycleService|IJob|ISaga|IBackgroundJobClient|"
+                         r"IRecurringJobManager|SagaStateMachineInstance)\b|MassTransitStateMachine\s*<|"
+                         r"\b(?:BackgroundJob\.(?:Enqueue|Schedule)|RecurringJob\.AddOrUpdate)\b|"
+                         r"\b\w*(?:ProcessManager|Orchestrator|Orquestrador|GerenciadorDeProcesso)\w*\b")
 RE_UNIDADE_DE_TRABALHO = re.compile(r"\bSaveChanges(?:Async)?\s*\(|\.Commit(?:Async)?\s*\(")
 RE_MENSAGERIA = re.compile(r"\bIConsumer\s*<|\bConsumeContext\b|\bIHandleMessages\s*<|IIntegrationEventHandler|"
                            r"\b(?:_?(?:bus|publishEndpoint|sendEndpoint|producer|eventBus|capPublisher))\s*\.\s*"
                            r"(?:Publish|Send|Produce)\w*\s*\(", re.IGNORECASE)
 
 
-def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: list[str]) -> tuple[list[str], list[str]]:
-    """(arquivos que juntam unidade de trabalho e mensageria no plano, itens que `## Consistência e cancelamento` não
-    cobre). O plano que commita e publica (ou consome) precisa dizer onde a transação fecha, até onde o token vale,
-    como a mensagem não se perde nem duplica, e se precisa de saga."""
-    commit, mensagem = [], []
+def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: list[str]) -> tuple[list[str], list[str], str]:
+    """(arquivos envolvidos, itens que `## Consistência e cancelamento` não cobre, por que a seção é exigida).
+
+    Exigida quando o plano junta unidade de trabalho e mensageria (commit e publicação ou consumo) — onde a transação
+    fecha, até onde o token vale, como a mensagem não se perde nem duplica, e se precisa de saga — e também quando tem
+    processo de fundo, fila ou estado de vida longa (serviço hospedado, job, saga, gerenciador de processo, ou o que o
+    detector `estado-em-memoria` acha): aí entra o estado do processo — onde vive e de onde retoma se reiniciar no meio.
+    Vale mesmo sem a regra registrada: é a pergunta de arquitetura que o plano responde, não uma régua de estilo."""
+    try:
+        regras = _regras()
+        cfg = regras.config_regras(None, raiz)
+    except ImportError:
+        regras, cfg = None, {}
+    commit, mensagem, processo = [], [], []
     for rel in producao:
         if not rel.endswith(".cs"):
             continue
@@ -1705,16 +1720,26 @@ def consistencia_sem_secao(raiz: Path, pasta: Path, slug: str | None, producao: 
             commit.append(rel)
         if RE_MENSAGERIA.search(texto):
             mensagem.append(rel)
-    if not commit or not mensagem:
-        return [], []
+        try:
+            em_memoria = regras.detectar(texto, rel, "estado-em-memoria", cfg) if regras is not None else []
+        except Exception:  # sem tree-sitter a régua de estrutura já avisa; aqui sobra o RE_PROCESSO
+            em_memoria = []
+        if em_memoria:
+            processo.append(f"{rel}:{em_memoria[0][0]} ({em_memoria[0][1].split(':')[0][:60]})")
+        elif RE_PROCESSO.search(texto):
+            processo.append(rel)
+    motivos = (["commita e publica/consome mensagem"] if commit and mensagem else []) + \
+        (["tem processo de fundo, fila ou estado de vida longa"] if processo else [])
+    if not motivos:
+        return [], [], ""
+    itens = ITENS_CONSISTENCIA + ((ITEM_ESTADO_DO_PROCESSO,) if processo else ())
     caminho = pasta / "trabalhos" / f"{slug}.md" if slug else None
     texto = caminho.read_text(encoding="utf-8", errors="replace") if caminho and caminho.exists() else ""
     secao = SECAO_CONSISTENCIA.search(texto)
     corpo = secao.group(1) if secao else ""
-    envolvidos = list(dict.fromkeys(commit + mensagem))
-    if not corpo.strip():
-        return envolvidos, [nome for nome, _ in ITENS_CONSISTENCIA]
-    return envolvidos, [nome for nome, padrao in ITENS_CONSISTENCIA if not re.search(padrao, corpo, re.IGNORECASE)]
+    envolvidos = list(dict.fromkeys((commit + mensagem if commit and mensagem else []) + processo))
+    faltas = [nome for nome, padrao in itens if not corpo.strip() or not re.search(padrao, corpo, re.IGNORECASE)]
+    return envolvidos, faltas, " e ".join(motivos)
 
 
 # ---------------------------------------------------------------- estilo (régua do time: .editorconfig, eslint, prettier)
@@ -2110,10 +2135,10 @@ def _cascata(args) -> int:
             else:
                 L.append(f"consultas: {len(pendentes_c)} não tunada(s) registrada(s) em `## Consultas`")
         if args.trabalho:
-            envolvidos, faltas_consistencia = consistencia_sem_secao(raiz, pasta, args.trabalho, producao)
+            envolvidos, faltas_consistencia, motivo = consistencia_sem_secao(raiz, pasta, args.trabalho, producao)
             if envolvidos and faltas_consistencia:
                 aviso_consistencia = (
-                    f"CONSISTÊNCIA E CANCELAMENTO: o plano commita e publica/consome mensagem ({', '.join(envolvidos[:5])}) "
+                    f"CONSISTÊNCIA E CANCELAMENTO: o plano {motivo} ({', '.join(envolvidos[:5])}) "
                     f"e a seção `## Consistência e cancelamento` do trabalho não cobre: {', '.join(faltas_consistencia)}.")
                 if args.fechamento:
                     L.append(aviso_consistencia)

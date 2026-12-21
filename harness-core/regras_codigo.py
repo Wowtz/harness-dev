@@ -98,6 +98,18 @@ DETECTORES = {
                           "Exists* antes de Add/Adicionar/Insert, ou FirstOrDefault/Find/Get* com o Add dentro do if que "
                           "testa o resultado), sem upsert, trava ou tratamento da violação de unicidade: duas requisições "
                           "ao mesmo tempo passam pela verificação e as duas gravam — duplicata, soma perdida ou exceção",
+    "pipeline-fora-de-ordem": "middleware do ASP.NET Core fora da ordem que a Microsoft exige, no mesmo método: "
+                              "UseForwardedHeaders cedo; tratamento de exceção antes do resto; UseRouting explícito antes "
+                              "de CORS, autorização e cache; CORS → autenticação → autorização → cache de saída; tempo "
+                              "limite depois da exceção e do roteamento; limitador depois do roteamento (política por "
+                              "endpoint) e da autenticação (partição por usuário); nada depois de UseEndpoints — o "
+                              "middleware não vê o que precisa e falha calado",
+    "limitador-sem-429": "AddRateLimiter com limitador por cliente (janela fixa, deslizante ou balde de tokens) sem "
+                         "RejectionStatusCode: a rejeição sai 503, o padrão do .NET, que diz ao cliente e ao balanceador "
+                         "que o servidor caiu, sem Retry-After",
+    "telemetria-por-instancia": "new ActivitySource/new Meter fora de campo static ou de singleton registrado (em método, "
+                                "propriedade calculada, objeto com escopo): cada criação fica na lista global até o "
+                                "Dispose — vazamento e ouvinte em dobro; crie uma vez (static) ou, com DI, IMeterFactory",
 }
 SOLTOS = {"Task.Run", "System.Threading.Tasks.Task.Run", "Task.Factory.StartNew", "System.Threading.Tasks.Task.Factory.StartNew",
           "ThreadPool.QueueUserWorkItem", "ThreadPool.UnsafeQueueUserWorkItem", "System.Threading.ThreadPool.QueueUserWorkItem"}
@@ -205,6 +217,15 @@ def fatos_do_repositorio(raiz: Path | None) -> dict:
         except OSError:
             return False
         return r.returncode == 0 and bool(r.stdout.strip())
+    def tem_juntos(*padroes: str) -> bool:
+        argumentos = ["git", "grep", "-l", "-E", "--all-match"]
+        for padrao in padroes:
+            argumentos += ["-e", padrao]
+        try:
+            r = subprocess.run(argumentos + ["--", "*.cs"], cwd=raiz, capture_output=True)
+        except OSError:
+            return False
+        return r.returncode == 0 and bool(r.stdout.strip())
     def trechos(padrao: str) -> str:
         try:
             return subprocess.run(["git", "grep", "-h", "-o", "-E", padrao, "--", "*.cs"], cwd=raiz, capture_output=True,
@@ -224,6 +245,10 @@ def fatos_do_repositorio(raiz: Path | None) -> dict:
                                  r"QueryTrackingBehavior\s*=\s*QueryTrackingBehavior\.NoTracking"),
         "clientes_signalr": sorted({m.group(1) for m in re.finditer(r"<\s*(?:\w+\s*,\s*)?(\w+)\s*>", hubs)
                                     if m.group(1).startswith("I")}),
+        "metricas_global": tem(r"global\s+using\s+System\.Diagnostics\.Metrics\s*;"),
+        "limite_por_endpoint": tem(r"RequireRateLimiting|EnableRateLimiting"),
+        "limite_por_usuario": tem_juntos(r"RateLimitPartition|PartitionedRateLimiter",
+                                         r"\.User\??\.(Identity|FindFirst|Claims|GetUserId|IsInRole)"),
     }
     return _FATOS[chave]
 
@@ -1285,6 +1310,247 @@ def _verificar_e_gravar(raiz, src: bytes, caminho: str) -> list[tuple[object, st
     return achados
 
 
+# Ordem do pipeline (Microsoft: Middleware order, CORS, cache de saída, limite de taxa, tempo limite, proxy). Cada linha:
+# (deve vir antes, deve vir depois, condição, motivo) — acusa o "depois" chamado antes do "antes" no mesmo método.
+EXCECAO_NO_PIPELINE = ("UseExceptionHandler", "UseDeveloperExceptionPage")
+ORDEM_DO_PIPELINE = (
+    (("UseForwardedHeaders",), ("UseHsts", "UseHttpsRedirection", "UseRouting", "UseCors", "UseAuthentication",
+                                "UseAuthorization", "UseRateLimiter", "UseOutputCache", "UseResponseCaching"), None,
+     "X-Forwarded-For/Proto só vale para quem vem depois: antes, HSTS e redirecionamento erram o esquema e a "
+     "partição por IP junta todos no IP do proxy"),
+    (EXCECAO_NO_PIPELINE, ("UseRouting", "UseCors", "UseAuthentication", "UseAuthorization", "UseRateLimiter",
+                           "UseOutputCache", "UseResponseCaching", "UseAntiforgery", "UseSession"), None,
+     "o tratamento de exceção vem cedo: o que roda antes dele lança sem passar por ele (sem ProblemDetails, sem log)"),
+    (EXCECAO_NO_PIPELINE + ("UseRouting",), ("UseRequestTimeouts",), None,
+     "o tempo limite vem depois da exceção e do roteamento: antes da exceção o estouro sai 499 e não 504; antes do "
+     "roteamento o WithRequestTimeout do endpoint não vale"),
+    (("UseRouting",), ("UseCors", "UseAuthorization", "UseOutputCache"), None,
+     "com UseRouting explícito, CORS, autorização e cache de saída vêm depois dele: antes, não veem o endpoint e a "
+     "política, o [Authorize] e o CacheOutput dele não valem"),
+    (("UseCors",), ("UseAuthentication", "UseAuthorization", "UseResponseCaching", "UseOutputCache"), None,
+     "CORS vem antes da autenticação, da autorização e do cache: o preflight (OPTIONS) não leva credencial e a resposta "
+     "guardada sairia sem os cabeçalhos CORS"),
+    (("UseAuthentication",), ("UseAuthorization", "UseOutputCache", "UseAntiforgery"), None,
+     "a autenticação vem antes de quem usa o usuário: antes dela a autorização não tem usuário e o cache devolve a "
+     "versão anônima para quem está logado"),
+    (("UseAuthorization",), ("UseOutputCache", "UseAntiforgery"), None,
+     "o cache de saída vem depois da autorização: entre autenticação e autorização a resposta guardada sai para quem "
+     "não tem permissão, sem passar pela autorização"),
+    (("UseRouting",), ("UseRateLimiter",), "limite-por-endpoint",
+     "com política por endpoint (RequireRateLimiting, [EnableRateLimiting]) o UseRateLimiter vem depois do UseRouting "
+     "explícito: antes, o endpoint não é visto e o limite não vale"),
+    (("UseAuthentication",), ("UseRateLimiter",), "limite-por-usuario",
+     "limite particionado por usuário vem depois da autenticação: antes, todos são anônimos e caem na mesma partição — "
+     "um usuário esgota o limite de todos"),
+    (("UseRouting", "UseCors", "UseAuthentication", "UseAuthorization", "UseRateLimiter", "UseRequestTimeouts",
+      "UseOutputCache", "UseResponseCaching", "UseAntiforgery"), ("UseEndpoints",), None,
+     "UseEndpoints executa o endpoint casado: o que vem depois dele não roda para rota casada"),
+)
+MIDDLEWARE_ORDENADOS = frozenset(nome for antes, depois, _, _ in ORDEM_DO_PIPELINE for nome in antes + depois)
+ESCOPOS_DO_PIPELINE = ("method_declaration", "local_function_statement", "constructor_declaration", "lambda_expression",
+                       "anonymous_method_expression", "accessor_declaration", "compilation_unit")
+RE_LIMITE_POR_ENDPOINT = re.compile(r"RequireRateLimiting|EnableRateLimiting")
+RE_USUARIO_NA_PARTICAO = re.compile(r"\.User\??\.(?:Identity|FindFirst|Claims|GetUserId|IsInRole)")
+RE_LIMITADOR_POR_CLIENTE = re.compile(r"(?:Add|Get)(?:FixedWindow|SlidingWindow|TokenBucket)Limiter")
+RE_REJEICAO_DEFINIDA = re.compile(r"RejectionStatusCode|Status429TooManyRequests|TooManyRequests|\b429\b")
+
+
+def _chamadas(raiz, src: bytes, nomes) -> list[tuple[object, str]]:
+    """(invocação, nome) das chamadas `x.Nome(...)`/`x.Nome<T>(...)` cujo nome está em `nomes`."""
+    chamadas = []
+    for no in _nos(raiz):
+        if no.type != "invocation_expression":
+            continue
+        funcao = no.child_by_field_name("function")
+        if funcao is not None and funcao.type == "member_access_expression":
+            nome = re.sub(r"<.*$", "", _texto(funcao.child_by_field_name("name"), src)).strip()
+            if nome in nomes:
+                chamadas.append((no, nome))
+    return chamadas
+
+
+def _condicao_do_pipeline(condicao: str | None, raiz, src: bytes, texto: str, fatos: dict) -> bool:
+    if condicao == "limite-por-endpoint":
+        return bool(RE_LIMITE_POR_ENDPOINT.search(texto)) or bool(fatos.get("limite_por_endpoint"))
+    if condicao == "limite-por-usuario":
+        configuracoes = [_texto(no, src) for no, _ in _chamadas(raiz, src, {"AddRateLimiter"})]
+        if configuracoes:
+            return any(RE_USUARIO_NA_PARTICAO.search(c) for c in configuracoes)
+        return bool(fatos.get("limite_por_usuario"))
+    return True
+
+
+def _ramos_do_preprocessador(texto: str) -> list[tuple]:
+    """Ramo de #if/#elif/#else ativo em cada linha (índice 0 = linha 1): ramos diferentes do mesmo #if se excluem."""
+    caminhos, pilha, grupos = [], [], 0
+    for linha in texto.splitlines():
+        diretiva = re.match(r"\s*#\s*(if|elif|else|endif)\b", linha)
+        if diretiva and diretiva.group(1) == "if":
+            grupos += 1
+            pilha.append((grupos, 0))
+        elif diretiva and pilha and diretiva.group(1) in ("elif", "else"):
+            grupo, ramo = pilha.pop()
+            pilha.append((grupo, ramo + 1))
+        elif diretiva and pilha:
+            pilha.pop()
+        caminhos.append(tuple(pilha))
+    return caminhos
+
+
+def _pipeline_fora_de_ordem(raiz, src: bytes, texto: str, fatos: dict) -> list[tuple[object, str]]:
+    """Middleware chamado antes de outro que precisa vir antes dele, no mesmo método (ou nas instruções de topo) e em
+    ramos de #if que podem estar ativos juntos."""
+    ramos = _ramos_do_preprocessador(texto)
+
+    def juntos(x, y) -> bool:
+        ativo = dict(ramos[_linha(x) - 1] if _linha(x) <= len(ramos) else ())
+        return all(ativo.get(grupo, ramo) == ramo for grupo, ramo in (ramos[_linha(y) - 1] if _linha(y) <= len(ramos) else ()))
+
+    escopos: dict[tuple, dict[str, list]] = {}
+    for no, nome in _chamadas(raiz, src, MIDDLEWARE_ORDENADOS):
+        escopo = next((a for a in _ancestrais(no) if a.type in ESCOPOS_DO_PIPELINE), raiz)
+        chave = (escopo.start_byte, escopo.end_byte, escopo.type)
+        escopos.setdefault(chave, {}).setdefault(nome, []).append(no.child_by_field_name("function").child_by_field_name("name"))
+    achados = []
+    for chamadas in escopos.values():
+        for antes, depois, condicao, motivo in ORDEM_DO_PIPELINE:
+            pares = []
+            for a in (a for a in antes if a in chamadas):
+                for d in (d for d in depois if d in chamadas):
+                    for chamada in chamadas[d]:
+                        compativeis = [x for x in chamadas[a] if juntos(chamada, x)]
+                        depois_dela = [x for x in compativeis if x.start_byte > chamada.start_byte]
+                        if depois_dela and len(depois_dela) == len(compativeis):
+                            pares.append((a, d, chamada, min(depois_dela, key=lambda x: x.start_byte)))
+            if not pares or not _condicao_do_pipeline(condicao, raiz, src, texto, fatos):
+                continue
+            for a, d, chamada, outra in pares:
+                achados.append((chamada, f"{d} (linha {_linha(chamada)}) antes de {a} (linha {_linha(outra)}): {motivo}"))
+    return achados
+
+
+def _limitador_sem_429(raiz, src: bytes, texto: str) -> list[tuple[object, str]]:
+    """AddRateLimiter com limitador por cliente configurado ali e nenhum status de rejeição no arquivo (sai 503)."""
+    if RE_REJEICAO_DEFINIDA.search(texto):
+        return []
+    achados = []
+    for no, _ in _chamadas(raiz, src, {"AddRateLimiter"}):
+        argumentos = no.child_by_field_name("arguments")
+        if argumentos is None or not any(d.type in ("lambda_expression", "anonymous_method_expression")
+                                         for d in _nos(argumentos)):
+            continue
+        if RE_LIMITADOR_POR_CLIENTE.search(_texto(argumentos, src)):
+            achados.append((no, "AddRateLimiter sem RejectionStatusCode: a rejeição sai 503 (Service Unavailable), que "
+                                "diz ao cliente e ao balanceador que o servidor caiu, sem Retry-After — "
+                                "RejectionStatusCode = StatusCodes.Status429TooManyRequests e OnRejected com Retry-After"))
+    return achados
+
+
+def _mensagem_despachada(criacao, src: bytes) -> bool:
+    """`sender.Send(new ObterPedidoQuery(id))`: a mensagem despachada (CQRS) é dado, não serviço instanciado."""
+    argumento = criacao.parent
+    chamada = argumento.parent.parent if argumento is not None and argumento.type == "argument" and \
+        argumento.parent is not None else None
+    if chamada is None or chamada.type != "invocation_expression":
+        return False
+    funcao = chamada.child_by_field_name("function")
+    nome = funcao.child_by_field_name("name") if funcao is not None and funcao.type == "member_access_expression" else funcao
+    return re.sub(r"<.*$", "", _texto(nome, src)).strip() in BROKER_METODOS
+
+
+def _modificadores(no, src: bytes) -> set[str]:
+    return {_texto(c, src).strip() for c in no.children if c.type == "modifier"}
+
+
+def _tipo_criado(criacao, src: bytes) -> str:
+    """Tipo do `new X(...)`; no `new(...)`, o da declaração, propriedade ou campo que recebe o valor."""
+    if criacao.type == "object_creation_expression":
+        return _nome_simples(_texto(criacao.child_by_field_name("type"), src))
+    for ancestral in _ancestrais(criacao):
+        if ancestral.type in ("variable_declaration", "property_declaration"):
+            return _nome_simples(_texto(ancestral.child_by_field_name("type"), src))
+        if ancestral.type == "assignment_expression":
+            return _nome_simples(_tipo_na_classe(criacao, _campo_alvo(ancestral.child_by_field_name("left"), src), src))
+        if ancestral.type in ("argument", "return_statement", "expression_statement", "lambda_expression"):
+            return ""
+    return ""
+
+
+def _atribuido_a_static(criacao, dono, src: bytes) -> bool:
+    """`_fonte ??= new(...)` / `_fonte = new(...)` com `_fonte` static no tipo: inicialização preguiçosa, uma vez."""
+    atribuicao = next((a for a in _ancestrais(criacao) if a.type in ("assignment_expression", "expression_statement",
+                                                                     "local_declaration_statement")), None)
+    if atribuicao is None or atribuicao.type != "assignment_expression":
+        return False
+    alvo = _campo_alvo(atribuicao.child_by_field_name("left"), src)
+    corpo = next((c for c in dono.children if c.type == "declaration_list"), None)
+    for membro in corpo.named_children if corpo is not None else []:
+        if membro.type == "field_declaration":
+            declaracao = next((c for c in membro.named_children if c.type == "variable_declaration"), None)
+            nomes = [_texto(v.child_by_field_name("name"), src) for v in (declaracao.named_children if declaracao else [])
+                     if v.type == "variable_declarator"]
+        elif membro.type == "property_declaration":
+            nomes = [_texto(membro.child_by_field_name("name"), src)]
+        else:
+            continue
+        if alvo in nomes:
+            return "static" in _modificadores(membro, src)
+    return False
+
+
+def _onde_a_telemetria_nasce(criacao, src: bytes, singletons: set[str]) -> str:
+    """'' quando a fonte nasce uma vez por processo; senão, onde ela se repete."""
+    dono = next((a for a in _ancestrais(criacao) if a.type in ("class_declaration", "record_declaration",
+                                                               "struct_declaration")), None)
+    if dono is None:
+        return ""
+    nome_dono = _texto(dono.child_by_field_name("name"), src)
+    bases = {_nome_simples(_texto(c, src)) for lista in dono.children if lista.type == "base_list"
+             for c in lista.named_children}
+    uma_vez = "static" in _modificadores(dono, src) or nome_dono in singletons or bool(bases & BASES_HOSPEDADAS)
+    por_instancia = f"{nome_dono} não é singleton registrado nem serviço hospedado: cada instância cria a sua"
+    for ancestral in _ancestrais(criacao):
+        if ancestral.type == "field_declaration":
+            return "" if uma_vez or "static" in _modificadores(ancestral, src) else f"campo de instância — {por_instancia}"
+        if ancestral.type == "property_declaration":
+            if any(c.type in ("arrow_expression_clause", "accessor_list") and c.start_byte <= criacao.start_byte < c.end_byte
+                   for c in ancestral.children):
+                return f"propriedade {_texto(ancestral.child_by_field_name('name'), src)} cria outra a cada leitura"
+            return "" if uma_vez or "static" in _modificadores(ancestral, src) else \
+                f"propriedade de instância — {por_instancia}"
+        if ancestral.type == "constructor_declaration":
+            return "" if uma_vez or "static" in _modificadores(ancestral, src) else f"construtor — {por_instancia}"
+        if ancestral.type == "method_declaration":
+            nome_metodo = _texto(ancestral.child_by_field_name("name"), src)
+            registro = nome_metodo.startswith("Add") and re.search(r"IServiceCollection|\.Services\b",
+                                                                    _texto(ancestral, src))
+            if registro or _atribuido_a_static(criacao, dono, src):
+                return ""
+            return f"método {nome_metodo}: cada chamada cria outra"
+    return ""
+
+
+def _telemetria_por_instancia(raiz, src: bytes, texto: str, caminho: str, fatos: dict) -> list[tuple[object, str]]:
+    if RE_COMPOSICAO.search(caminho.replace("\\", "/")):
+        return []
+    metricas = "System.Diagnostics.Metrics" in texto or bool(fatos.get("metricas_global"))
+    singletons = set(fatos.get("singletons") or [])
+    achados = []
+    for no in _nos(raiz):
+        if no.type not in ("object_creation_expression", "implicit_object_creation_expression"):
+            continue
+        tipo = _tipo_criado(no, src)
+        if tipo not in ("ActivitySource", "Meter") or (tipo == "Meter" and not metricas):
+            continue
+        onde = _onde_a_telemetria_nasce(no, src, singletons)
+        if onde:
+            achados.append((no, f"{_texto(no, src)[:60]}: {onde} — a fonte fica na lista global até o Dispose "
+                                f"(vazamento) e o ouvinte recebe uma por criação; "
+                                + ("crie uma vez em campo static" if tipo == "ActivitySource" else
+                                   "com DI, receba IMeterFactory e crie o Meter no construtor; sem DI, campo static")))
+    return achados
+
+
 def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
              tipos_da_solucao: set[str] | None = None, regra: dict | None = None) -> list[tuple[int, str]]:
     """[(linha, trecho)] das ocorrências de `detector` no arquivo C#. Comentário e string não contam."""
@@ -1297,6 +1563,10 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         return [(linha, trecho[:240]) for linha, trecho in _chaves_sob_filtro(texto, cfg)]
     if detector == "filtro-global-sobrescrito":
         return _filtros_sobrescritos(texto, caminho) if "HasQueryFilter" in texto else []
+    if (detector == "pipeline-fora-de-ordem" and sum(nome in texto for nome in MIDDLEWARE_ORDENADOS) < 2) or \
+            (detector == "limitador-sem-429" and "AddRateLimiter" not in texto) or \
+            (detector == "telemetria-por-instancia" and not re.search(r"\b(?:ActivitySource|Meter)\b", texto)):
+        return []
     src = texto.encode("utf-8")
     raiz = _parser("cs").parse(src).root_node
     composicao = bool(RE_COMPOSICAO.search(caminho.replace("\\", "/")))
@@ -1312,6 +1582,13 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         return sorted({(_linha(no), trecho.replace("\n", " ")[:240]) for no, trecho in _estado_em_memoria(raiz, src, fatos)})
     if detector == "verificar-e-gravar":
         return sorted({(_linha(no), trecho.replace("\n", " ")[:240]) for no, trecho in _verificar_e_gravar(raiz, src, caminho)})
+    if detector == "pipeline-fora-de-ordem":
+        return sorted({(_linha(no), trecho[:240]) for no, trecho in _pipeline_fora_de_ordem(raiz, src, texto, fatos)})
+    if detector == "limitador-sem-429":
+        return sorted({(_linha(no), trecho[:240]) for no, trecho in _limitador_sem_429(raiz, src, texto)})
+    if detector == "telemetria-por-instancia":
+        return sorted({(_linha(no), trecho.replace("\n", " ")[:240])
+                       for no, trecho in _telemetria_por_instancia(raiz, src, texto, caminho, fatos)})
     ef6 = detector == "sql-concatenado" and re.search(r"^\s*using\s+System\.Data\.Entity\s*;", texto, re.M) is not None
 
     for no in _nos(raiz):
@@ -1332,7 +1609,7 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
             nome = _nome_simples(_texto(no.child_by_field_name("type"), src))
             if (nome != "HttpClient" and any(nome.endswith(s) for s in cfg["concreto_sufixos"])
                     and (tipos_da_solucao is None or nome in tipos_da_solucao)
-                    and not _no_composition_root(no, src, composicao)):
+                    and not _no_composition_root(no, src, composicao) and not _mensagem_despachada(no, src)):
                 achar(no)
         elif detector == "sync-over-async":
             if t == "member_access_expression" and _texto(no.child_by_field_name("name"), src) == "Result":

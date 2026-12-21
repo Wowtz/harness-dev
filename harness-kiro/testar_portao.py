@@ -10,7 +10,7 @@ O que este arquivo prova: que a LISTA de negados cobre (ou nao) cada canal.
 O que ele nao prova: que o Kiro casa os globs do mesmo jeito. Para isso, rode
 os comandos da secao ESCAPA_ESPERADO dentro do Kiro e veja o que acontece.
 
-Uso:  python testar_portao.py agents/
+Uso:  python testar_portao.py [pasta dos agents]   (padrão: kiro-harness/agents ao lado deste arquivo)
 """
 from __future__ import annotations
 
@@ -119,9 +119,13 @@ def regras_do_agent(caminho: Path) -> list[dict]:
 
 
 def main() -> int:
-    pasta = Path(sys.argv[1] if len(sys.argv) > 1 else "agents")
+    pasta = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent / "kiro-harness" / "agents"
+    agentes = sorted(pasta.glob("*.md"))
+    if not agentes:
+        print(f"nenhum agent em {pasta}: nada foi testado")
+        return 1
     falhas = 0
-    for caminho in sorted(pasta.glob("*.md")):
+    for caminho in agentes:
         regras = regras_do_agent(caminho)
         if not any(r.get("capability") == "shell" for r in regras):
             continue

@@ -202,7 +202,15 @@ def main() -> int:
                               ("requisição assíncrona", "requisicao-assincrona"), ("upsert", "escrita-atomica"),
                               ("on conflict", "escrita-atomica"), ("SKIP LOCKED", "escrita-atomica"),
                               ("race condition", "escrita-atomica"), ("ExecuteUpdate", "escrita-atomica"),
-                              ("bulk", "consulta-sql-bruta")):
+                              ("bulk", "consulta-sql-bruta"), ("pipeline", "pipeline"), ("PipelineBehavior", "behavior"),
+                              ("UseRouting", "pipeline"), ("X-Forwarded-For", "pipeline"), ("rate limit", "limite-de-taxa"),
+                              ("RateLimiter", "limite-de-taxa"), ("429", "limite-de-taxa"), ("throttling", "limite-de-taxa"),
+                              ("timeout", "tempo-limite"), ("RequestTimeout", "tempo-limite"), ("output cache", "cache-de-saida"),
+                              ("OutputCache", "cache-de-saida"), ("HybridCache", "cache-de-dados"), ("Redis", "cache-de-dados"),
+                              ("cache", "cache-de-dados"), ("OpenTelemetry", "observabilidade"), ("otel", "observabilidade"),
+                              ("métricas", "observabilidade"), ("traços", "observabilidade"), ("ActivitySource", "observabilidade"),
+                              ("LoggerMessage", "observabilidade"), ("Native AOT", "api-aot"), ("PublishAot", "api-aot"),
+                              ("trimming", "api-aot"), ("JsonSerializerContext", "api-aot")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
@@ -210,7 +218,8 @@ def main() -> int:
         familia = {"marcadores", "command", "query", "handler-comando", "handler-query", "handler-evento", "evento-de-dominio",
                    "evento-de-integracao", "producer", "consumer", "worker", "job", "repositorio", "unidade-de-trabalho",
                    "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario",
-                   "gerenciador-de-processo", "requisicao-assincrona", "escrita-atomica"}
+                   "gerenciador-de-processo", "requisicao-assincrona", "escrita-atomica", "pipeline", "limite-de-taxa",
+                   "tempo-limite", "cache-de-saida", "cache-de-dados", "observabilidade", "api-aot"}
         checar("a família inteira de papéis tem exemplo", familia <= set(secoes))
         checar("todo exemplo de C# diz o que não fazer",
                all("Não faça" in s for s in secoes.values()))

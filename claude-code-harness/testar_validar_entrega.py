@@ -340,6 +340,28 @@ def integracao_dotnet() -> None:
         codigo, saida = validar("--nova-unidade")
         checar("estilo: arquivo no padrão do time segue a cascata",
                codigo in (0, 3) and "conferido(s) com dotnet format" in saida, saida[-600:])
+
+        # 9) AOT: com o analisador ligado no projeto, aviso IL do arquivo tocado reprova o build; o do intocado não
+        (raiz / "Calc" / "Calc.csproj").write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework>'
+            "<Nullable>enable</Nullable><IsAotCompatible>true</IsAotCompatible></PropertyGroup></Project>\n", encoding="utf-8")
+        (raiz / "Calc" / "Exportar.cs").write_text(
+            "namespace Calc;\n\npublic static class Exportar\n{\n"
+            "    public static string Json(object valor) => System.Text.Json.JsonSerializer.Serialize(valor);\n}\n",
+            encoding="utf-8")
+        for comando in (["git", "add", "-A"], ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "passo 8"]):
+            subprocess.run(comando, cwd=raiz, **UTF8)
+        calc.write_text(CALCULADORA_OK.replace(
+            "=> a + b;\n", "=> b + a;\n\n    public string Texto(object valor) => System.Text.Json.JsonSerializer.Serialize(valor);\n"),
+            encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("AOT: aviso IL do arquivo tocado reprova o build, com linha e o exemplo api-aot",
+               codigo == 1 and "IL2026 (AOT/trimming)" in saida and "IL3050 (AOT/trimming)" in saida
+               and "Calc/Calculadora.cs:7" in saida and "harness_exemplo api-aot" in saida, saida[-900:])
+        checar("AOT: aviso do arquivo intocado não é cobrado", "Exportar.cs" not in saida, saida[-900:])
+        calc.write_text(CALCULADORA_OK.replace("=> a + b;", "=> b + a;"), encoding="utf-8")
+        codigo, saida = validar("--nova-unidade")
+        checar("AOT: sem aviso no tocado, a cascata segue", codigo in (0, 3) and "IL2026" not in saida, saida[-600:])
     finally:
         shutil.rmtree(raiz, ignore_errors=True)
 
@@ -375,6 +397,31 @@ def leitores() -> None:
         checar("tsc: os dois formatos de erro", len(erros) == 2 and erros[0]["linha"] == 14 and erros[1]["linha"] == 20)
         duplicado = "C:\\r\\A.cs(3,5): error CS1002: ; expected [C:\\r\\A.csproj]\n" * 2
         checar("msbuild: erro repetido conta uma vez", len(v.erros_de_build(duplicado, tmp)) == 1)
+        aviso = ("/r/App/Program.cs(3,19): warning IL2026: Using member 'X' which has 'RequiresUnreferencedCodeAttribute' "
+                 "can break functionality when trimming application code. JSON might break. [/r/App/App.csproj]\n"
+                 "C:\\r\\Lib\\A.cs(4,49): warning IL3050: Using member 'Y' can break AOT. [C:\\r\\Lib\\Lib.csproj]\n"
+                 "/r/App/B.cs(2,1): warning CS8618: Non-nullable property [/r/App/App.csproj]\n")
+        achados = [(m["cod"], m["lin"]) for m in v.RE_AVISO_IL.finditer(aviso)]
+        checar("msbuild: aviso IL2xxx/IL3xxx lido com linha, CS fica de fora",
+               achados == [("IL2026", "3"), ("IL3050", "4")], str(achados))
+        checar("msbuild: aviso IL não vira erro de build pelo leitor de erro", v.erros_de_build(aviso, tmp) == [])
+        aot = tmp / "aot"
+        (aot / "src" / "App").mkdir(parents=True)
+        (aot / "Directory.Build.props").write_text(
+            "<Project><PropertyGroup><IsTrimmable>true</IsTrimmable></PropertyGroup></Project>", encoding="utf-8")
+        app = aot / "src" / "App" / "App.csproj"
+        app.write_text('<Project Sdk="Microsoft.NET.Sdk"/>', encoding="utf-8")
+        checar("AOT: analisador ligado pelo Directory.Build.props", v.analisador_aot_ligado(app, aot))
+        app.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><IsTrimmable>false</IsTrimmable>'
+                       "</PropertyGroup></Project>", encoding="utf-8")
+        checar("AOT: o .csproj manda sobre o Directory.Build.props", not v.analisador_aot_ligado(app, aot))
+        (aot / "Directory.Build.props").unlink()
+        app.write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                       "<PublishAot Condition=\"'$(Configuration)' == 'Release'\">true</PublishAot></PropertyGroup></Project>",
+                       encoding="utf-8")
+        checar("AOT: PublishAot com Condition liga", v.analisador_aot_ligado(app, aot))
+        app.write_text('<Project Sdk="Microsoft.NET.Sdk"/>', encoding="utf-8")
+        checar("AOT: projeto comum não liga (sem rebuild extra)", not v.analisador_aot_ligado(app, aot))
 
         for caminho, teste in (("Calc/Calculadora.cs", False), ("Calc.Tests/CalculadoraTests.cs", True),
                                ("src/Versao/Latest.cs", False), ("src/Promo/Contest.cs", False),
@@ -630,6 +677,48 @@ def plataforma_dos_projetos(a, raiz: Path) -> None:
     checar("plataforma: versão maior com licença nova é avisada, a anterior não",
            "licença: MediatR 13+ é RPL-1.5 ou comercial" in linhas and "MassTransit 9+" not in linhas, linhas)
     checar("plataforma: sem projeto, nenhuma linha", a.plataforma([]) == [])
+    plataforma_aot(a, raiz)
+
+
+def plataforma_aot(a, raiz: Path) -> None:
+    herdado = "<Project><PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup></Project>"
+    checar("plataforma: AOT herdado do Directory.Build.props",
+           a.plataforma_do_projeto("<Project/>", herdado)["aot"] == ["IsAotCompatible"])
+    api = raiz / "src" / "Loja.Api" / "Loja.Api.csproj"
+    api.write_text(api.read_text(encoding="utf-8").replace(
+        "<ItemGroup>", "<PropertyGroup><PublishAot>true</PublishAot><InvariantGlobalization>true</InvariantGlobalization>"
+        "</PropertyGroup><ItemGroup>", 1).replace(
+        '<PackageReference Include="MassTransit" />', '<PackageReference Include="MassTransit" />'
+        '<PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.12.0" />'
+        '<PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.1" />'
+        '<ProjectReference Include="..\\Loja.Dominio\\Loja.Dominio.csproj" />'
+        '<ProjectReference Include="..\\Loja.Contratos\\Loja.Contratos.csproj" />'), encoding="utf-8")
+    (raiz / "src" / "Loja.Contratos").mkdir(parents=True)
+    (raiz / "src" / "Loja.Contratos" / "Loja.Contratos.csproj").write_text(
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><IsAotCompatible>true</IsAotCompatible></PropertyGroup></Project>',
+        encoding="utf-8")
+    for nome, alvo, extra in (("Loja.Api.Tests", "Loja.Api", ""), ("Loja.Dominio.Tests", "Loja.Dominio", ""),
+                              ("Loja.Api.Contrato", "Loja.Api",
+                               "<PropertyGroup><JsonSerializerIsReflectionEnabledByDefault>false"
+                               "</JsonSerializerIsReflectionEnabledByDefault></PropertyGroup>")):
+        (raiz / "tests" / nome).mkdir(parents=True)
+        (raiz / "tests" / nome / f"{nome}.csproj").write_text(
+            f'<Project Sdk="Microsoft.NET.Sdk">{extra}<ItemGroup>'
+            '<PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" /></ItemGroup><ItemGroup>'
+            f'<ProjectReference Include="..\\..\\src\\{alvo}\\{alvo}.csproj" /></ItemGroup></Project>', encoding="utf-8")
+    linhas = "\n".join(a.plataforma(a.scan_projetos(raiz)[0]))
+    checar("plataforma: projeto AOT apontado com o exemplo api-aot",
+           "AOT/trimming em `Loja.Api`, `Loja.Contratos` (PublishAot, IsAotCompatible)" in linhas
+           and "harness_exemplo api-aot" in linhas, linhas)
+    teste = next((l for l in linhas.splitlines() if "teste de projeto AOT" in l), "")
+    checar("plataforma: teste de projeto AOT sem a chave da reflexão é avisado; o com a chave e o de outro projeto não",
+           "`Loja.Api.Tests`" in teste and "Loja.Dominio.Tests" not in teste and "Loja.Api.Contrato" not in teste, teste)
+    biblioteca = next((l for l in linhas.splitlines() if "sem `IsAotCompatible`" in l), "")
+    checar("plataforma: biblioteca do app AOT sem IsAotCompatible é apontada; a que liga e o teste não",
+           "`Loja.Dominio`" in biblioteca and "Loja.Contratos" not in biblioteca and "Tests" not in biblioteca, biblioteca)
+    checar("plataforma: InvariantGlobalization avisa que pt-BR some",
+           "`InvariantGlobalization` em `Loja.Api`" in linhas and "CultureNotFoundException" in linhas, linhas)
+    checar("plataforma: OpenTelemetry e Redis entre os pacotes", "OpenTelemetry 1.12.0 · Redis 10.0.1" in linhas, linhas)
 
 
 def estrutura_solid(e, titulos) -> None:
@@ -1650,6 +1739,135 @@ def verificar_e_gravar(rc) -> None:
         checar(f"verificar-e-gravar ignora: {nome}", acha(codigo, caminho) == [], str(acha(codigo, caminho)))
 
 
+def borda_e_telemetria(rc) -> None:
+    """2.18: ordem do pipeline (provada no TestServer do ASP.NET Core 10: limite ignorado antes do UseRouting, partição
+    por usuário antes da autenticação, perfil de outro usuário servido pelo cache entre autenticação e autorização, 499
+    no lugar de 504), rejeição 503 do limitador e ActivitySource/Meter criados por instância (1000 criações = 1000
+    registradas depois do GC)."""
+    acha = lambda codigo, caminho="src/Api/Program.cs", detector="pipeline-fora-de-ordem", cfg=None: \
+        rc.detectar(codigo, caminho, detector, cfg)
+    certo = ("var app = builder.Build();\napp.UseForwardedHeaders();\napp.UseExceptionHandler();\napp.UseHsts();\n"
+             "app.UseHttpsRedirection();\napp.UseRouting();\napp.UseCors();\napp.UseAuthentication();\napp.UseAuthorization();\n"
+             "app.UseRateLimiter();\napp.UseRequestTimeouts();\napp.UseOutputCache();\n"
+             "app.MapGet(\"/\", () => \"oi\").RequireRateLimiting(\"fixo\");\napp.Run();\n")
+    positivos = {
+        "UseAuthorization antes de UseAuthentication": (
+            "var app = builder.Build();\napp.UseAuthorization();\napp.UseAuthentication();\n", 2, "UseAuthentication"),
+        "cache de saída entre autenticação e autorização": (
+            "var app = builder.Build();\napp.UseAuthentication();\napp.UseOutputCache();\napp.UseAuthorization();\n", 3,
+            "sem passar pela autorização"),
+        "limitador antes do UseRouting explícito com política por endpoint": (
+            "var app = builder.Build();\napp.UseRateLimiter();\napp.UseRouting();\n"
+            "app.MapGet(\"/\", () => 1).RequireRateLimiting(\"fixo\");\n", 2, "o limite não vale"),
+        "limitador por usuário antes da autenticação": (
+            "builder.Services.AddRateLimiter(o => o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(c =>\n"
+            "    RateLimitPartition.GetFixedWindowLimiter(c.User.Identity?.Name ?? \"anonimo\", _ => new() { PermitLimit = 2 })));\n"
+            "var app = builder.Build();\napp.UseRateLimiter();\napp.UseAuthentication();\n", 4, "mesma partição"),
+        "tempo limite antes do tratamento de exceção (499 no lugar de 504)": (
+            "var app = builder.Build();\napp.UseRequestTimeouts();\napp.UseExceptionHandler();\n", 2, "499"),
+        "UseForwardedHeaders depois do UseHsts": (
+            "var app = builder.Build();\napp.UseHsts();\napp.UseForwardedHeaders();\n", 2, "erram o esquema"),
+        "UseAuthorization depois do UseEndpoints (Startup)": (
+            "public class Startup\n{\n    public void Configure(IApplicationBuilder app)\n    {\n        app.UseRouting();\n"
+            "        app.UseEndpoints(e => e.MapControllers());\n        app.UseAuthorization();\n    }\n}", 6, "rota casada"),
+        "CORS depois da autenticação num método de extensão": (
+            "public static class Pipeline\n{\n    public static IApplicationBuilder UsePipeline(this IApplicationBuilder app)\n"
+            "    {\n        app.UseAuthentication();\n        app.UseCors();\n        return app;\n    }\n}", 5, "preflight"),
+    }
+    for nome, (codigo, linha, trecho) in positivos.items():
+        achados = acha(codigo)
+        checar(f"pipeline-fora-de-ordem acusa: {nome}", [a[0] for a in achados] == [linha] and trecho in achados[0][1],
+               str(achados))
+    com_fato = "var app = builder.Build();\napp.UseRateLimiter();\napp.UseRouting();\n"
+    checar("pipeline-fora-de-ordem: política por endpoint em outro arquivo vem do fato do repositório",
+           acha(com_fato) == [] and len(acha(com_fato, cfg={"_fatos": {"limite_por_endpoint": True}})) == 1,
+           str(acha(com_fato, cfg={"_fatos": {"limite_por_endpoint": True}})))
+    variantes = ("#if NEVER\n#elif PRIMEIRO\napp.UseAuthorization();\n#elif SEGUNDO\napp.UseAuthentication();\n"
+                 "app.UseAuthorization();\n#elif TERCEIRO\napp.UseAuthorization();\napp.UseAuthentication();\n#endif\n")
+    checar("pipeline-fora-de-ordem: ramos do mesmo #if se excluem; o ramo errado ainda é acusado",
+           [a[0] for a in acha(variantes)] == [8], str(acha(variantes)))
+    negativos = {
+        "ordem da Microsoft": certo,
+        "só limitador global por IP antes do roteamento e da autenticação": (
+            "builder.Services.AddRateLimiter(o => o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(c =>\n"
+            "    RateLimitPartition.GetFixedWindowLimiter(c.Connection.RemoteIpAddress!.ToString(), _ => new() { PermitLimit = 9 })));\n"
+            "var app = builder.Build();\napp.UseRateLimiter();\napp.UseRouting();\napp.UseAuthentication();\napp.UseAuthorization();\n"),
+        "roteamento implícito (sem UseRouting) com política por endpoint": (
+            "var app = builder.Build();\napp.UseRateLimiter();\napp.MapGet(\"/\", () => 1).RequireRateLimiting(\"fixo\");\n"),
+        "ramo do UseWhen é outro pipeline": (
+            "public static class P { public static WebApplication Use(this WebApplication app) { app.UseAuthentication(); "
+            "app.UseWhen(c => true, b => b.UseCors()); app.UseAuthorization(); return app; } }"),
+        "métodos diferentes não provam ordem": (
+            "public static class P { public static void A(IApplicationBuilder app) => app.UseAuthorization(); "
+            "public static void B(IApplicationBuilder app) => app.UseAuthentication(); }"),
+        "exceção em ramo de ambiente antes do resto": (
+            "var app = builder.Build();\nif (app.Environment.IsDevelopment()) app.UseDeveloperExceptionPage();\n"
+            "else { app.UseExceptionHandler(\"/Erro\"); app.UseHsts(); }\napp.UseHttpsRedirection();\napp.UseAuthentication();\n"
+            "app.UseAuthorization();\n"),
+        "arquivo de teste (TestServer monta o pipeline que quiser)": certo.replace(
+            "app.UseAuthentication();\napp.UseAuthorization();", "app.UseAuthorization();\napp.UseAuthentication();"),
+    }
+    for nome, codigo in negativos.items():
+        caminho = "tests/Api.Tests/PipelineTests.cs" if nome.startswith("arquivo de teste") else "src/Api/Program.cs"
+        checar(f"pipeline-fora-de-ordem ignora: {nome}", acha(codigo, caminho) == [], str(acha(codigo, caminho)))
+
+    limitador = lambda codigo: acha(codigo, "src/Api/Program.cs", "limitador-sem-429")
+    janela = "builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter(\"fixo\", f => { f.PermitLimit = 2; }));"
+    checar("limitador-sem-429: janela fixa sem RejectionStatusCode (sai 503)",
+           len(limitador(janela)) == 1 and "503" in limitador(janela)[0][1], str(limitador(janela)))
+    checar("limitador-sem-429: limitador global de balde de tokens também", len(limitador(
+        "builder.Services.AddRateLimiter(o => o.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(c => "
+        "RateLimitPartition.GetTokenBucketLimiter(\"x\", _ => new() { TokenLimit = 5 })));")) == 1)
+    for nome, codigo in {
+        "RejectionStatusCode = 429": "builder.Services.AddRateLimiter(o => { o.RejectionStatusCode = "
+                                     "StatusCodes.Status429TooManyRequests; o.AddFixedWindowLimiter(\"f\", f => f.PermitLimit = 2); });",
+        "OnRejected que põe 429": "builder.Services.AddRateLimiter(o => { o.OnRejected = (c, _) => { c.HttpContext.Response.StatusCode "
+                                  "= 429; return ValueTask.CompletedTask; }; o.AddSlidingWindowLimiter(\"s\", f => f.PermitLimit = 2); });",
+        "só limitador de concorrência (503 é capacidade do servidor)":
+            "builder.Services.AddRateLimiter(o => o.AddConcurrencyLimiter(\"c\", f => f.PermitLimit = 2));",
+        "opções em método (configuradas em outro lugar)": "builder.Services.AddRateLimiter(ConfigurarLimites);",
+    }.items():
+        checar(f"limitador-sem-429 ignora: {nome}", limitador(codigo) == [], str(limitador(codigo)))
+
+    telemetria = lambda codigo, caminho="src/App/Pedidos/AprovarPedidoHandler.cs", fatos=None: acha(
+        codigo, caminho, "telemetria-por-instancia", {"_fatos": fatos or {}})
+    usings = "using System.Diagnostics;\nusing System.Diagnostics.Metrics;\n"
+    for nome, (codigo, linha) in {
+        "campo de instância em handler com escopo": (usings + "public sealed class AprovarPedidoHandler\n{\n"
+                                                     "    private readonly ActivitySource _fonte = new(\"Loja.Pedidos\");\n}", 5),
+        "Meter criado a cada chamada": (usings + "public sealed class Relatorio\n{\n    public void Gerar()\n    {\n"
+                                        "        using var meter = new Meter(\"Loja\");\n    }\n}", 7),
+        "propriedade calculada": (usings + "public sealed class Telemetria\n{\n"
+                                  "    public ActivitySource Fonte => new ActivitySource(\"Loja\");\n}", 5),
+        "construtor de classe com escopo": (usings + "public sealed class Metricas\n{\n    private readonly Meter _meter;\n"
+                                            "    public Metricas() { _meter = new Meter(\"Loja\"); }\n}", 6),
+    }.items():
+        achados = telemetria(codigo)
+        checar(f"telemetria-por-instancia acusa: {nome}", [a[0] for a in achados] == [linha], str(achados))
+    for nome, (codigo, caminho, fatos) in {
+        "campo static": (usings + "public static class Telemetria { public static readonly ActivitySource Fonte = new(\"Loja\"); "
+                         "private static readonly Meter Medidor = new(\"Loja\"); }", None, None),
+        "singleton registrado": (usings + "public sealed class Metricas { private readonly Meter _meter = new(\"Loja\"); }",
+                                 None, {"singletons": ["Metricas"]}),
+        "serviço hospedado": (usings + "public sealed class Coletor : BackgroundService { private readonly Meter _m = "
+                              "new(\"Loja\"); protected override Task ExecuteAsync(CancellationToken ct) => Task.CompletedTask; }",
+                              None, None),
+        "IMeterFactory": (usings + "public sealed class Metricas(IMeterFactory fabrica) { private readonly Meter _meter = "
+                          "fabrica.Create(\"Loja\"); }", None, None),
+        "inicialização preguiçosa em campo static": (usings + "public static class T { private static Meter? _m; "
+                                                     "public static Meter M() => _m ??= new Meter(\"Loja\"); }", None, None),
+        "Meter do domínio (sem System.Diagnostics.Metrics)": ("public class Leitura { public Meter Medidor() => "
+                                                              "new Meter(\"kWh\"); }", None, None),
+        "composition root": (usings + "var fonte = new ActivitySource(\"Loja\");\nbuilder.Services.AddSingleton(fonte);",
+                             "src/Api/Program.cs", None),
+        "registro em método Add* de IServiceCollection": (usings + "public static class DI { public static IServiceCollection "
+                                                          "AddTelemetria(this IServiceCollection s) => s.AddSingleton(new "
+                                                          "ActivitySource(\"Loja\")); }", "src/App/Telemetria.cs", None),
+    }.items():
+        achados = telemetria(codigo, caminho or "src/App/Pedidos/AprovarPedidoHandler.cs", fatos)
+        checar(f"telemetria-por-instancia ignora: {nome}", achados == [], str(achados))
+
+
 def filtros_nomeados(cc, rc, cfg, consulta) -> None:
     """EF Core 10: filtro global nomeado e IgnoreQueryFilters(["Nome"]) desligam só aquele filtro."""
     contexto = ("public class LojaContext : DbContext {\n public DbSet<Conta> Contas { get; set; }\n"
@@ -1806,7 +2024,8 @@ def regras_arquitetura() -> None:
         ("service-locator", "public class A(IServiceProvider sp) { void F() { var x = sp.GetRequiredService<IFoo>(); } }",
          'public class A(IFoo f) { void F() { var s = "GetRequiredService"; /* sp.GetService<X>() */ } }'),
         ("concreto-instanciado", "class A { void F() { var s = new PedidoService(); var r = new PedidoRepository(); } }",
-         "class A { void F() { var p = new Pedido(); var h = new HttpClient(); } }"),
+         "class A { async Task F(ISender sender, CancellationToken ct) { var p = new Pedido(); var h = new HttpClient(); "
+         "var dto = await sender.Send(new ObterPedidoQuery(p.Id), ct); } }"),
         ("sync-over-async", "class A { void F() { var t = BuscarAsync(); var r = t.Result; BuscarAsync().Wait(); "
                             "X().GetAwaiter().GetResult(); } }",
          "class A { async Task F() { var r = resposta.Result; lista.Wait(); var x = await BuscarAsync(); } }"),
@@ -1824,6 +2043,15 @@ def regras_arquitetura() -> None:
          "public sealed class SomarPontos(LojaDbContext contexto) { public Task<int> Handle(Guid id, int pontos, "
          "CancellationToken ct) => contexto.Saldos.Where(s => s.ClienteId == id).ExecuteUpdateAsync(s => "
          "s.SetProperty(x => x.Pontos, x => x.Pontos + pontos), ct); }"),
+        ("pipeline-fora-de-ordem", "var app = builder.Build(); app.UseAuthorization(); app.UseAuthentication();",
+         "var app = builder.Build(); app.UseAuthentication(); app.UseAuthorization(); var s = \"app.UseCors()\";"),
+        ("limitador-sem-429", "class A { void F(IServiceCollection s) => s.AddRateLimiter(o => o.AddFixedWindowLimiter(\"f\", "
+                              "x => x.PermitLimit = 1)); }",
+         "class A { void F(IServiceCollection s) => s.AddRateLimiter(o => { o.RejectionStatusCode = 429; "
+         "o.AddFixedWindowLimiter(\"f\", x => x.PermitLimit = 1); }); }"),
+        ("telemetria-por-instancia", "using System.Diagnostics;\npublic sealed class H { private readonly ActivitySource _f = "
+                                     "new(\"Loja\"); }",
+         "using System.Diagnostics;\npublic sealed class H { private static readonly ActivitySource Fonte = new(\"Loja\"); }"),
         ("estado-em-memoria", "public sealed class Orquestrador : BackgroundService { private readonly Channel<Pedido> _fila = "
                               "Channel.CreateUnbounded<Pedido>(); protected override Task ExecuteAsync(CancellationToken ct) "
                               "=> Task.CompletedTask; }",
@@ -1891,6 +2119,7 @@ def regras_arquitetura() -> None:
     detectores_do_agregado(rc)
     estado_em_memoria(rc)
     verificar_e_gravar(rc)
+    borda_e_telemetria(rc)
     achados_erro = rc.detectar(casos[[c[0] for c in casos].index("erro-sem-campo")][1], "src/Api/A.cs", "erro-sem-campo")
     checar("erro-sem-campo: AddError de um argumento, Validar que devolve texto e BadRequest fora do envelope (3)",
            len(achados_erro) == 3 and any("AddError sem campo" in x[1] for x in achados_erro)

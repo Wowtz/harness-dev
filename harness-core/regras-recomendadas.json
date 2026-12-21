@@ -68,6 +68,24 @@
    "detector": "verificar-e-gravar",
    "titulo": "Escrita que depende de leitura é um comando atômico",
    "conserto": "índice único na chave e um comando só: upsert (INSERT ... ON CONFLICT no PostgreSQL, MERGE ... WITH (HOLDLOCK) no SQL Server), ExecuteUpdate com a condição no Where conferindo as linhas afetadas, ou tratar a violação de unicidade (23505/2627/2601) como 'já existe' — harness_exemplo escrita-atomica"
+  },
+  {
+   "id": "pipeline-na-ordem",
+   "detector": "pipeline-fora-de-ordem",
+   "titulo": "Middleware na ordem que a Microsoft exige",
+   "conserto": "UseForwardedHeaders → UseExceptionHandler → UseHsts/UseHttpsRedirection → UseRouting → UseCors → UseAuthentication → UseAuthorization → UseRateLimiter → UseRequestTimeouts → UseOutputCache → endpoints, num método só (harness_exemplo pipeline)"
+  },
+  {
+   "id": "limitador-responde-429",
+   "detector": "limitador-sem-429",
+   "titulo": "Limite de taxa rejeita com 429 e Retry-After",
+   "conserto": "no AddRateLimiter: RejectionStatusCode = StatusCodes.Status429TooManyRequests e OnRejected que copia o MetadataName.RetryAfter do lease para o cabeçalho Retry-After (harness_exemplo limite-de-taxa)"
+  },
+  {
+   "id": "sem-telemetria-por-instancia",
+   "detector": "telemetria-por-instancia",
+   "titulo": "ActivitySource e Meter criados uma vez",
+   "conserto": "ActivitySource em campo static readonly; Meter pelo IMeterFactory recebido no construtor (com DI) ou em campo static (sem DI); nunca new por chamada, por propriedade calculada ou em objeto com escopo (harness_exemplo observabilidade)"
   }
  ],
  "analisadores": {

@@ -119,7 +119,14 @@ PACOTES_DE_PLATAFORMA = (("EF Core", r"Microsoft\.EntityFrameworkCore(\.\w+)*$|N
                          ("NServiceBus", r"NServiceBus(\.\w+)*$"), ("FluentValidation", r"FluentValidation(\.\w+)*$"),
                          ("AutoMapper", r"AutoMapper(\.\w+)*$"), ("Polly", r"Polly(\.\w+)*$|Microsoft\.Extensions\.Http\.Resilience$"),
                          ("HybridCache", r"Microsoft\.Extensions\.Caching\.Hybrid$"), ("Newtonsoft.Json", r"Newtonsoft\.Json$"),
-                         ("Dapper", r"Dapper$"))
+                         ("Dapper", r"Dapper$"), ("OpenTelemetry", r"OpenTelemetry(\.\w+)*$"),
+                         ("Redis", r"StackExchange\.Redis$|Microsoft\.Extensions\.Caching\.StackExchangeRedis$|"
+                                   r"Microsoft\.AspNetCore\.OutputCaching\.StackExchangeRedis$"))
+# Propriedades que ligam o analisador de AOT/trimming no build (Microsoft, "Introduction to AOT warnings" e "Prepare
+# .NET libraries for trimming"): com qualquer uma em true, aviso IL2xxx/IL3xxx aponta onde o binário publicado pode quebrar.
+PROPRIEDADES_AOT = ("PublishAot", "IsAotCompatible", "PublishTrimmed", "IsTrimmable", "EnableAotAnalyzer", "EnableTrimAnalyzer")
+RE_PROJETO_DE_TESTE = re.compile(r"(Tests?|Specs?)$")
+RE_PACOTE_DE_TESTE = re.compile(r"Microsoft\.NET\.Test\.Sdk$|xunit(\.v3)?$|NUnit$|MSTest(\.\w+)*$|TUnit$", re.I)
 # Licença que muda a partir de uma versão maior (verificada no .nuspec/LICENSE.md publicado no nuget.org).
 LICENCA_A_PARTIR = {"MediatR": (13, "RPL-1.5 ou comercial"), "AutoMapper": (15, "RPL-1.5 ou comercial"),
                     "MassTransit": (9, "comercial")}
@@ -183,7 +190,10 @@ def plataforma_do_projeto(txt: str, herdado: str) -> dict:
     menor = padroes[0] if padroes else "?"
     return {"tfms": tfms, "langversion": lang, "nullable": valor("Nullable"),
             "csharp": lang if re.fullmatch(r"\d+(\.\d+)?", lang or "") else menor,
-            "csharp_origem": "LangVersion" if re.fullmatch(r"\d+(\.\d+)?", lang or "") else "padrão do TFM"}
+            "csharp_origem": "LangVersion" if re.fullmatch(r"\d+(\.\d+)?", lang or "") else "padrão do TFM",
+            "aot": [nome for nome in PROPRIEDADES_AOT if valor(nome).lower() == "true"],
+            "invariante": valor("InvariantGlobalization").lower() == "true",
+            "json_reflexao": valor("JsonSerializerIsReflectionEnabledByDefault").lower()}
 
 
 def scan_projetos(raiz: Path):
@@ -537,6 +547,51 @@ def plataforma(projs) -> list[str]:
         L.append("  - pacotes: " + " · ".join(achados))
     if licencas:
         L.append(f"  - licença: {'; '.join(licencas)} — confirme com o time que há licença; subir, ficar ou trocar é decisão humana")
+    return L + _linhas_de_aot(projs)
+
+
+def _nomes(projs, limite=4) -> str:
+    nomes = sorted(p["nome"] for p in projs)
+    return ", ".join(f"`{n}`" for n in nomes[:limite]) + (" …" if len(nomes) > limite else "")
+
+
+def _linhas_de_aot(projs) -> list[str]:
+    """AOT/trimming e InvariantGlobalization mudam o que o código pode usar; o teste de integração padrão não enxerga
+    a falta da reflexão (o binário nativo falha e o teste passa)."""
+    L = []
+    aot = [p for p in projs if (p.get("plataforma") or {}).get("aot")]
+    if aot:
+        ligadas = sorted({nome for p in aot for nome in p["plataforma"]["aot"]}, key=PROPRIEDADES_AOT.index)
+        L.append(f"  - AOT/trimming em {_nomes(aot)} ({', '.join(ligadas)}): JSON só por `JsonSerializerContext` registrado, "
+                 "sem reflexão nem varredura de assembly em tempo de execução; aviso IL2xxx/IL3xxx em arquivo tocado "
+                 "reprova o build no validador — `harness_exemplo api-aot`")
+        nomes_aot = {p["nome"] for p in aot}
+        testes = [p for p in projs if (RE_PROJETO_DE_TESTE.search(p["nome"])
+                                       or any(RE_PACOTE_DE_TESTE.match(x) for x in p.get("pacotes") or []))
+                  and nomes_aot & set(p.get("referencia") or [])
+                  and (p.get("plataforma") or {}).get("json_reflexao") != "false"]
+        if testes:
+            L.append(f"  - teste de projeto AOT sem `JsonSerializerIsReflectionEnabledByDefault` = `false` em {_nomes(testes)}: "
+                     "o `WebApplicationFactory` roda com reflexão e passa com tipo fora do `JsonSerializerContext`, "
+                     "enquanto o binário nativo responde 500 em todos os endpoints (provado) — a chave vai no projeto de teste")
+        apps = {p["nome"] for p in aot if {"PublishAot", "PublishTrimmed"} & set(p["plataforma"]["aot"])}
+        por_nome, sem_analisador, visitados, pendentes = {p["nome"]: p for p in projs}, [], set(apps), list(apps)
+        while pendentes:
+            for ref in por_nome.get(pendentes.pop(), {}).get("referencia") or []:
+                if ref in visitados or ref not in por_nome:
+                    continue
+                visitados.add(ref)
+                pendentes.append(ref)
+                if not (por_nome[ref].get("plataforma") or {}).get("aot"):
+                    sem_analisador.append(por_nome[ref])
+        if sem_analisador:
+            L.append(f"  - biblioteca do app AOT sem `IsAotCompatible` em {_nomes(sem_analisador)}: o analisador não roda nela "
+                     "no build, e o aviso só aparece no `dotnet publish` (provado) — ligar a chave é decisão humana")
+    invariantes = [p for p in projs if (p.get("plataforma") or {}).get("invariante")]
+    if invariantes:
+        L.append(f"  - `InvariantGlobalization` em {_nomes(invariantes)}: culturas desligadas — moeda sai `¤1,234.50`, data "
+                 "`12/21/2026`, e `new CultureInfo(\"pt-BR\")` lança `CultureNotFoundException` (provado no .NET 10); "
+                 "formatar por cultura pede desligar a chave, decisão humana")
     return L
 
 

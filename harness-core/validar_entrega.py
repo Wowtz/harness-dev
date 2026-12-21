@@ -782,6 +782,10 @@ def cauda(texto: str, n: int = 25) -> str:
 RE_ERRO_MSBUILD = re.compile(
     r"^\s*(?P<arq>[^\s(][^(]*?)\((?P<lin>\d+),(?P<col>\d+)(?:,\d+,\d+)?\):\s*error\s+(?P<cod>[A-Z]+\d+)\s*:\s*(?P<msg>.*?)(?:\s+\[[^\]]+\])?\s*$",
     re.MULTILINE)
+# Aviso do analisador de AOT/trimming (IL2xxx trimming, IL3xxx AOT e arquivo único), no formato do MSBuild.
+RE_AVISO_IL = re.compile(
+    r"^\s*(?P<arq>[^\s(][^(]*?)\((?P<lin>\d+),(?P<col>\d+)(?:,\d+,\d+)?\):\s*warning\s+(?P<cod>IL[23]\d{3})\s*:\s*(?P<msg>.*?)(?:\s+\[[^\]]+\])?\s*$",
+    re.MULTILINE)
 RE_ERRO_TSC = re.compile(
     r"^(?P<arq>[^\s(][^(]*?)\((?P<lin>\d+),(?P<col>\d+)\):\s*error\s+(?P<cod>TS\d+):\s*(?P<msg>.*)$", re.MULTILINE)
 RE_ERRO_TSC_PRETTY = re.compile(
@@ -1117,7 +1121,8 @@ def projetos_fora_da_solucao(raiz: Path, solucao: str, autorizados: list[str]) -
 
 
 def build_dotnet(raiz: Path, config: dict, autorizados: list[str] | None = None) -> list[dict]:
-    """Erros de compilação da solução e dos projetos da lista que ela não inclui; lista vazia = build ok."""
+    """Erros de compilação da solução e dos projetos da lista que ela não inclui e, sem erro, aviso de AOT/trimming
+    em arquivo da lista; lista vazia = build ok."""
     solucao = alvo_dotnet(raiz, config)
     fora, orfaos = projetos_fora_da_solucao(raiz, solucao, autorizados or [])
     erros = [{"arquivo": resolver(rel, raiz), "linha": 1,
@@ -1134,7 +1139,57 @@ def build_dotnet(raiz: Path, config: dict, autorizados: list[str] | None = None)
         if chave not in vistos:
             vistos.add(chave)
             unicos.append(erro)
-    return unicos
+    return unicos or avisos_aot_nos_tocados(raiz, autorizados or [])
+
+
+# As mesmas propriedades da seção 0 do arquitetura.md: com qualquer uma em true no projeto, o analisador de AOT/trimming
+# roda no build, e o aviso dele aponta onde o binário publicado pode quebrar (o do JSON derrubou o nativo, provado).
+PROPRIEDADES_AOT = ("PublishAot", "IsAotCompatible", "PublishTrimmed", "IsTrimmable", "EnableAotAnalyzer", "EnableTrimAnalyzer")
+
+
+def analisador_aot_ligado(projeto: Path, raiz: Path) -> bool:
+    """O .csproj ou o Directory.Build.props mais próximo acima dele liga o analisador (o .csproj manda)."""
+    textos = [projeto.read_text(encoding="utf-8", errors="replace")]
+    for pasta in [projeto.parent, *projeto.parent.parents]:
+        if (pasta / "Directory.Build.props").is_file():
+            textos.append((pasta / "Directory.Build.props").read_text(encoding="utf-8", errors="replace"))
+            break
+        if pasta == raiz:
+            break
+    for nome in PROPRIEDADES_AOT:
+        achados = (re.search(rf"<{nome}(?:\s[^>]*)?>\s*([^<]*?)\s*</{nome}>", texto) for texto in textos)
+        if next((m.group(1) for m in achados if m), "").lower() == "true":
+            return True
+    return False
+
+
+def avisos_aot_nos_tocados(raiz: Path, autorizados: list[str]) -> list[dict]:
+    """Aviso IL2xxx/IL3xxx num arquivo da lista, em projeto com o analisador ligado; o do arquivo intocado fica de fora.
+    Recompila só esse projeto: o build incremental sem mudança não repete aviso nenhum (provado)."""
+    raiz = raiz.resolve()
+    tocados = {resolver(rel, raiz) for rel in autorizados if rel.endswith(".cs")}
+    projetos = []
+    for rel in sorted(autorizados):
+        projeto = projeto_de_teste(raiz, rel) if rel.endswith(".cs") and (raiz / rel).is_file() else None
+        if projeto and projeto not in projetos and analisador_aot_ligado(projeto, raiz):
+            projetos.append(projeto)
+    avisos, vistos = [], set()
+    for projeto in projetos:
+        codigo, saida = rodar(["dotnet", "build", str(projeto.relative_to(raiz)), "-nologo", "-v", "q", "--no-incremental",
+                               "--no-dependencies", "-clp:NoSummary"], raiz)
+        if codigo != 0:
+            avisos.append({"titulo": f"recompilação de {projeto.relative_to(raiz)} para ler os avisos de AOT falhou — "
+                                     "cauda do console:\n" + cauda(saida)})
+        for m in RE_AVISO_IL.finditer(saida):
+            arquivo, chave = resolver(m["arq"].strip(), raiz), (m["arq"].strip(), m["lin"], m["cod"])
+            if arquivo in tocados and chave not in vistos:
+                vistos.add(chave)
+                avisos.append({"arquivo": arquivo, "linha": int(m["lin"]),
+                               "titulo": f"{m['cod']} (AOT/trimming): {m['msg'].strip().split('. ')[0]} — pode quebrar "
+                                         "no binário publicado (com JSON, quebrou: provado); conserte sem reflexão "
+                                         "(JsonSerializerContext, tipo conhecido na compilação) em vez de suprimir: "
+                                         "harness_exemplo api-aot"})
+    return avisos
 
 
 def testes_dotnet(raiz: Path, config: dict, tmp: Path, cobertura: bool):

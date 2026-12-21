@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · pipeline · limite-de-taxa · tempo-limite · cache-de-saida · cache-de-dados · observabilidade · api-aot · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -1459,6 +1459,470 @@ public sealed class BancoHealthCheck(LojaDbContext contexto) : IHealthCheck
 
 Não faça: health check que faz trabalho pesado ou grava; a mesma rota para liveness e readiness quando o orquestrador distingue os dois; detalhe interno exposto sem autenticação.
 
+## pipeline
+
+A ordem dos `Use*` é contrato (Microsoft, *Middleware order*): cada middleware só enxerga o que os anteriores já prepararam — o esquema e o IP de quem está atrás do proxy, o endpoint que o roteamento escolheu, o usuário da autenticação. Um método só monta o pipeline da API, e o `Program.cs` o chama (seção registro-di). O detector `pipeline-fora-de-ordem` acusa a ordem errada no mesmo método. O pipeline do MediatR, em volta de cada comando, é outra coisa: seção behavior.
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public static class PipelineDaApi
+{
+    public static WebApplication UsePipelineDaApi(this WebApplication app)
+    {
+        app.UseForwardedHeaders();
+        app.UseExceptionHandler();
+        if (!app.Environment.IsDevelopment())
+        {
+            app.UseHsts();
+        }
+
+        app.UseHttpsRedirection();
+        app.UseRouting();
+        app.UseCors();
+        app.UseAuthentication();
+        app.UseAuthorization();
+        app.UseRateLimiter();
+        app.UseRequestTimeouts();
+        app.UseOutputCache();
+        return app;
+    }
+}
+```
+
+Registro (no `AddApi`; a rede do proxy confiável vem da configuração):
+
+```csharp
+services.AddProblemDetails();
+services.AddExceptionHandler<TratadorDeExcecoes>();
+services.Configure<ForwardedHeadersOptions>(opcoes =>
+{
+    opcoes.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    foreach (var rede in configuration.GetSection("Proxy:Redes").Get<string[]>() ?? [])
+    {
+        opcoes.KnownIPNetworks.Add(System.Net.IPNetwork.Parse(rede));
+    }
+});
+services.AddCors(opcoes => opcoes.AddDefaultPolicy(politica => politica
+    .WithOrigins(configuration.GetSection("Cors:Origens").Get<string[]>() ?? [])
+    .AllowAnyHeader()
+    .AllowAnyMethod()));
+services.AddAuthentication();
+services.AddAuthorization();
+services.AddLimiteDeTaxa();
+services.AddTempoLimite();
+services.AddCacheDeSaida(configuration);
+```
+
+O que cada posição garante, com o que a Microsoft exige e o que foi provado no ASP.NET Core 10:
+- `UseForwardedHeaders` primeiro: antes do HSTS, do redirecionamento e de quem lê IP ou esquema. Só proxy e rede confiáveis (Microsoft: senão, falsificação de IP); o padrão aceita só o loopback e não lê cabeçalho nenhum (`ForwardedHeaders` = `None`, verificado), por isso o registro diz quais. A rede vai em `KnownIPNetworks` (`System.Net.IPNetwork`): o `KnownNetworks` ficou obsoleto no .NET 10 (ASPDEPR005, verificado).
+- `UseExceptionHandler` cedo: o que roda antes dele lança sem passar por ele.
+- `UseRouting` explícito antes de CORS, autorização e cache: depois dele, esses middlewares veem o endpoint e a política dele. Sem `UseRouting`, o `WebApplication` põe o roteamento no começo sozinho.
+- CORS → autenticação → autorização, nessa ordem (Microsoft): o preflight (`OPTIONS`) não leva credencial.
+- `UseRateLimiter` depois do `UseRouting` quando há política por endpoint (antes dele o limite foi ignorado: 200, 200, 200) e depois da autenticação quando a partição é por usuário (antes dela todos caíram na partição "anônimo").
+- `UseRequestTimeouts` depois do tratamento de exceção (antes dele o estouro saiu `499`, não `504`) e do roteamento.
+- `UseOutputCache` depois da autorização: entre a autenticação e a autorização, um anônimo recebeu o perfil de outro usuário com `200`.
+
+Não faça: `UseAuthorization` antes de `UseAuthentication`; `UseCors` depois da autenticação; `UseOutputCache` antes da autorização; `UseRateLimiter` antes do `UseRouting` explícito com política por endpoint; `UseRequestTimeouts` antes do `UseExceptionHandler`; pipeline espalhado em vários métodos (a ordem deixa de ser vista); `UseForwardedHeaders` sem a rede do proxy de verdade.
+
+## limite-de-taxa
+
+Limite por cliente (Microsoft, *Rate limiting middleware*): partição pelo usuário autenticado (ou pelo IP, com `UseForwardedHeaders` antes), rejeição `429` com `Retry-After`. O padrão do .NET rejeita com `503`, que diz ao cliente e ao balanceador que o servidor caiu (provado; o detector `limitador-sem-429` acusa).
+
+```csharp
+using System.Globalization;
+using System.Threading.RateLimiting;
+
+namespace Loja.Api.Infraestrutura;
+
+public static class LimiteDeTaxa
+{
+    public const string PorUsuario = "por-usuario";
+
+    public static IServiceCollection AddLimiteDeTaxa(this IServiceCollection services) =>
+        services.AddRateLimiter(opcoes =>
+        {
+            opcoes.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            opcoes.OnRejected = (contexto, _) =>
+            {
+                if (contexto.Lease.TryGetMetadata(MetadataName.RetryAfter, out var espera))
+                {
+                    contexto.HttpContext.Response.Headers.RetryAfter =
+                        ((int)Math.Ceiling(espera.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+                }
+
+                return ValueTask.CompletedTask;
+            };
+            opcoes.AddPolicy(PorUsuario, contexto => RateLimitPartition.GetTokenBucketLimiter(
+                contexto.User.Identity?.Name ?? contexto.Connection.RemoteIpAddress?.ToString() ?? string.Empty,
+                _ => new TokenBucketRateLimiterOptions
+                {
+                    TokenLimit = 20,
+                    TokensPerPeriod = 10,
+                    ReplenishmentPeriod = TimeSpan.FromSeconds(1),
+                    QueueLimit = 0,
+                }));
+        });
+}
+```
+
+No endpoint: `.RequireRateLimiting(LimiteDeTaxa.PorUsuario)` (ou `[EnableRateLimiting]`); `[DisableRateLimiting]` tira a política do endpoint, mas o limitador global ainda roda (Microsoft). Limite para a API inteira: `opcoes.GlobalLimiter` — e aí o `UseRateLimiter` pode vir antes do roteamento. O limitador de concorrência (`AddConcurrencyLimiter`) mede a capacidade do servidor, e nele o `503` faz sentido.
+
+Os contadores ficam na memória de cada instância: com N instâncias, o limite efetivo é N vezes o configurado (Microsoft). O limite que precisa valer no total (cota de cliente, API cara) vai para uma camada compartilhada, como o gateway; o do app protege a instância. Teste de carga antes de subir (Microsoft).
+
+Não faça: deixar o `503` padrão; partição por valor que o cliente escolhe (cabeçalho, query) — cada valor novo vira uma partição nova (Microsoft: abre para negação de serviço); partição por IP atrás de proxy sem `UseForwardedHeaders` (todos ficam no IP do proxy — provado); `QueueLimit` alto em API síncrona (a fila segura a conexão); contador próprio em `ConcurrentDictionary` (não expira nem particiona, e o detector `estado-em-memoria` acusa).
+
+## tempo-limite
+
+Tempo máximo da requisição (Microsoft, *Request timeouts middleware*): ao estourar, o middleware cancela o `HttpContext.RequestAborted` e responde `504`. Só funciona para quem repassa o token até o I/O: sem o token, o trabalho seguiu até o fim e a resposta saiu `200` depois de 2 s, com limite de 200 ms (provado). Com o depurador anexado, o middleware não dispara (Microsoft).
+
+```csharp
+using Microsoft.AspNetCore.Http.Timeouts;
+
+namespace Loja.Api.Infraestrutura;
+
+public static class TempoLimite
+{
+    public const string Relatorio = "relatorio";
+
+    public static IServiceCollection AddTempoLimite(this IServiceCollection services) =>
+        services.AddRequestTimeouts(opcoes =>
+        {
+            opcoes.DefaultPolicy = new RequestTimeoutPolicy { Timeout = TimeSpan.FromSeconds(10) };
+            opcoes.AddPolicy(Relatorio, TimeSpan.FromSeconds(60));
+        });
+}
+```
+
+No endpoint: `.WithRequestTimeout(TempoLimite.Relatorio)` ou `[RequestTimeout(TempoLimite.Relatorio)]`; `.DisableRequestTimeout()` em streaming e long polling. Ordem: depois de `UseExceptionHandler` e de `UseRouting` (seção pipeline).
+
+Não faça: tempo limite sem o token chegar ao I/O (não para nada); `CancellationTokenSource` com prazo montado à mão em cada endpoint para o mesmo fim; contar que o middleware corta a resposta (Microsoft: ele não chama `Abort()`, e quem ignora o token ainda responde).
+
+## cache-de-saida
+
+Resposta HTTP inteira guardada pelo servidor (Microsoft, *Output caching middleware*). Por padrão, só `GET`/`HEAD` com `200`, sem cookie e **sem usuário autenticado**; a chave é esquema, host, porta, caminho e query. Invalidação por *tag* depois que o comando gravou. Com mais de uma instância, o armazenamento vai para o Redis: em memória, a invalidação feita numa instância não chegou na outra, que seguiu com o preço antigo até expirar (provado).
+
+```csharp
+using Microsoft.AspNetCore.OutputCaching;
+
+namespace Loja.Api.Catalogo;
+
+public static class CatalogoEndpoints
+{
+    public const string TagDoCatalogo = "catalogo";
+
+    public static RouteGroupBuilder MapCatalogo(this IEndpointRouteBuilder app)
+    {
+        var grupo = app.MapGroup("/api/catalogo/produtos");
+        grupo.MapGet("/{id:guid}", ObterAsync)
+            .CacheOutput(politica => politica.Tag(TagDoCatalogo).Expire(TimeSpan.FromMinutes(5)));
+        grupo.MapPut("/{id:guid}/preco", AlterarPrecoAsync);
+        return grupo;
+    }
+
+    private static async Task<Results<Ok<ProdutoDto>, NotFound>> ObterAsync(
+        Guid id, ISender sender, CancellationToken cancellationToken) =>
+        await sender.Send(new ObterProdutoQuery(id), cancellationToken) is { } produto
+            ? TypedResults.Ok(produto)
+            : TypedResults.NotFound();
+
+    private static async Task<Results<NoContent, ProblemHttpResult>> AlterarPrecoAsync(
+        Guid id, AlterarPrecoRequest corpo, ISender sender, IOutputCacheStore cache, CancellationToken cancellationToken)
+    {
+        var resultado = await sender.Send(new AlterarPrecoCommand(id, corpo.Preco), cancellationToken);
+        if (!resultado.Sucesso)
+        {
+            return TypedResults.Problem(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
+        }
+
+        await cache.EvictByTagAsync(TagDoCatalogo, cancellationToken);
+        return TypedResults.NoContent();
+    }
+}
+```
+
+```csharp
+namespace Loja.Api.Catalogo;
+
+public static class CacheDeSaida
+{
+    public static IServiceCollection AddCacheDeSaida(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddStackExchangeRedisOutputCache(opcoes => opcoes.Configuration = configuration.GetConnectionString("Redis"));
+        return services.AddOutputCache();
+    }
+}
+```
+
+`AddOutputCache` sozinho não guarda nada: guarda o endpoint com `.CacheOutput(...)` (ou `[OutputCache]`), ou todos, com `AddBasePolicy`. A expiração padrão é de 60 s; o `304` da revalidação (`ETag`) e a trava que impede dez requisições iguais de executarem juntas já vêm ligados (Microsoft). Pacote do Redis: `Microsoft.AspNetCore.OutputCaching.StackExchangeRedis`.
+
+Não faça: política que guarda resposta autenticada sem variar por usuário ou inquilino (`VaryByValue`) — o perfil de um saiu para o outro (provado); invalidar antes do commit (o próximo `GET` guarda o valor velho de novo); `UseOutputCache` antes da autorização; armazenamento em memória com várias instâncias para dado que muda; `IDistributedCache` como armazenamento do cache de saída (Microsoft: falta a operação atômica que as tags exigem).
+
+## cache-de-dados
+
+Dado caro reaproveitado entre requisições (Microsoft, *HybridCache*): memória local (L1) mais o cache distribuído registrado (L2, o Redis), com proteção contra a enxurrada de chamadas simultâneas na mesma chave — só dentro da mesma instância (Microsoft). Na aplicação, só a abstração `HybridCache`; a ligação com o Redis fica no registro. A resposta HTTP inteira guardada é a seção cache-de-saida.
+
+```csharp
+using Microsoft.Extensions.Caching.Hybrid;
+
+namespace Loja.Application.Catalogo;
+
+public sealed class ObterProdutoQueryHandler(ICatalogoLeitura catalogo, HybridCache cache)
+    : IQueryHandler<ObterProdutoQuery, ProdutoDto?>
+{
+    public const string TagDoCatalogo = "catalogo";
+
+    public async Task<ProdutoDto?> Handle(ObterProdutoQuery query, CancellationToken cancellationToken) =>
+        await cache.GetOrCreateAsync(
+            $"produto:{query.ProdutoId:N}",
+            (catalogo, query.ProdutoId),
+            static async (estado, token) => await estado.catalogo.ObterAsync(estado.ProdutoId, token),
+            tags: [TagDoCatalogo],
+            cancellationToken: cancellationToken);
+}
+```
+
+Registro (no `AddInfrastructure`):
+
+```csharp
+services.AddStackExchangeRedisCache(opcoes => opcoes.Configuration = configuration.GetConnectionString("Redis"));
+services.AddHybridCache(opcoes => opcoes.DefaultEntryOptions = new HybridCacheEntryOptions
+{
+    Expiration = TimeSpan.FromMinutes(10),
+    LocalCacheExpiration = TimeSpan.FromSeconds(30),
+});
+```
+
+Quem altera o dado invalida depois do commit: `await cache.RemoveByTagAsync(ObterProdutoQueryHandler.TagDoCatalogo, cancellationToken)` (ou `RemoveAsync` da chave). Essa invalidação apaga o L2 e o L1 desta instância; o L1 das outras instâncias continua valendo até o `LocalCacheExpiration` (Microsoft), por isso o L1 é curto. Dado que não pode ficar velho nem por segundos não vai para cache. Pacotes: `Microsoft.Extensions.Caching.Hybrid` e `Microsoft.Extensions.Caching.StackExchangeRedis`.
+
+Não faça: `IMemoryCache` + `IDistributedCache` montados à mão (sem proteção contra a enxurrada); texto que o cliente mandou direto na chave (Microsoft: normalize, e a chave tem limite de 1024 caracteres); chave sem o inquilino ou o usuário quando o dado depende deles; valor que passa de 1 MB (limite padrão); tipo mutável no valor (use `record` `sealed`; com `[ImmutableObject(true)]` o HybridCache reaproveita a instância em vez de desserializar a cada leitura); cache como fonte da verdade.
+
+## observabilidade
+
+Traços, métricas e logs com as APIs do próprio .NET (`ActivitySource`, `Meter`, `ILogger`) na aplicação; o SDK do OpenTelemetry só no host, que coleta e exporta por OTLP (Microsoft, *.NET observability with OpenTelemetry*). O `ActivitySource` nasce uma vez, em campo `static`; o `Meter` vem do `IMeterFactory`. O detector `telemetria-por-instancia` acusa o resto: 1000 criações ficaram 1000 registradas depois do GC (provado).
+
+```csharp
+using System.Diagnostics;
+
+namespace Loja.Application.Abstracoes;
+
+public static class Telemetria
+{
+    public const string Nome = "Loja";
+
+    public static readonly ActivitySource Fonte = new(Nome);
+}
+```
+
+Um behavior dá a cada comando e consulta o seu traço, num lugar só:
+
+```csharp
+using System.Diagnostics;
+
+namespace Loja.Application.Comportamentos;
+
+public sealed class TelemetriaBehavior<TRequest, TResponse> : IPipelineBehavior<TRequest, TResponse>
+    where TRequest : notnull
+{
+    public async Task<TResponse> Handle(TRequest request, RequestHandlerDelegate<TResponse> next, CancellationToken cancellationToken)
+    {
+        using var atividade = Telemetria.Fonte.StartActivity(typeof(TRequest).Name);
+        try
+        {
+            var resposta = await next();
+            if (resposta is Resultado { Sucesso: false } falha)
+            {
+                atividade?.SetStatus(ActivityStatusCode.Error, falha.Erro?.Codigo);
+            }
+
+            return resposta;
+        }
+        catch (Exception excecao)
+        {
+            atividade?.AddException(excecao);
+            atividade?.SetStatus(ActivityStatusCode.Error, excecao.GetType().Name);
+            throw;
+        }
+    }
+}
+```
+
+Métrica de negócio atrás de interface da aplicação, com o medidor do `IMeterFactory` (registrado sozinho desde o .NET 8):
+
+```csharp
+namespace Loja.Application.Pedidos;
+
+public interface IMetricasDePedidos
+{
+    void PedidoAprovado(string canal, TimeSpan duracao);
+}
+```
+
+```csharp
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
+
+namespace Loja.Infrastructure.Observabilidade;
+
+public sealed class MetricasDePedidos : IMetricasDePedidos
+{
+    private readonly Counter<long> _aprovados;
+    private readonly Histogram<double> _duracaoDaAprovacao;
+
+    public MetricasDePedidos(IMeterFactory fabrica)
+    {
+        var medidor = fabrica.Create(Telemetria.Nome);
+        _aprovados = medidor.CreateCounter<long>("loja.pedidos.aprovados", unit: "{pedido}");
+        _duracaoDaAprovacao = medidor.CreateHistogram<double>("loja.pedidos.aprovacao.duracao", unit: "s");
+    }
+
+    public void PedidoAprovado(string canal, TimeSpan duracao)
+    {
+        var tags = new TagList { { "loja.pedido.canal", canal } };
+        _aprovados.Add(1, tags);
+        _duracaoDaAprovacao.Record(duracao.TotalSeconds, tags);
+    }
+}
+```
+
+Log de caminho quente pelo gerador (sem boxing nem alocação a cada chamada — Microsoft):
+
+```csharp
+using Microsoft.Extensions.Logging;
+
+namespace Loja.Application.Pedidos;
+
+public static partial class LogDePedidos
+{
+    [LoggerMessage(Level = LogLevel.Information, Message = "Pedido {PedidoId} aprovado por {AprovadorId}")]
+    public static partial void PedidoAprovado(this ILogger logger, Guid pedidoId, Guid aprovadorId);
+}
+```
+
+Registro no host (usings `OpenTelemetry`, `OpenTelemetry.Resources`, `OpenTelemetry.Trace`, `OpenTelemetry.Metrics`); o destino vem de `OTEL_EXPORTER_OTLP_ENDPOINT`, que o Aspire já preenche:
+
+```csharp
+services.AddSingleton<IMetricasDePedidos, MetricasDePedidos>();
+services.AddOpenTelemetry()
+    .ConfigureResource(recurso => recurso.AddService("Loja.Api"))
+    .WithTracing(rastros => rastros
+        .AddSource(Telemetria.Nome)
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation())
+    .WithMetrics(metricas => metricas
+        .AddMeter(Telemetria.Nome)
+        .AddAspNetCoreInstrumentation()
+        .AddHttpClientInstrumentation()
+        .AddRuntimeInstrumentation())
+    .WithLogging()
+    .UseOtlpExporter();
+```
+
+O teste da métrica lê o que foi medido, sem coletor de verdade (`Microsoft.Extensions.Diagnostics.Testing`):
+
+```csharp
+using System.Diagnostics.Metrics;
+using Microsoft.Extensions.Diagnostics.Metrics.Testing;
+using Loja.Infrastructure.Observabilidade;
+
+namespace Loja.Infrastructure.Tests.Observabilidade;
+
+public sealed class MetricasDePedidosTests
+{
+    [Fact]
+    public void PedidoAprovado_ContaComOCanal()
+    {
+        using var servicos = new ServiceCollection().AddMetrics().BuildServiceProvider();
+        var fabrica = servicos.GetRequiredService<IMeterFactory>();
+        using var coletor = new MetricCollector<long>(fabrica, Telemetria.Nome, "loja.pedidos.aprovados");
+        var metricas = new MetricasDePedidos(fabrica);
+
+        metricas.PedidoAprovado("site", TimeSpan.FromMilliseconds(120));
+
+        var medicao = Assert.Single(coletor.GetMeasurementSnapshot());
+        Assert.Equal(1, medicao.Value);
+        Assert.Equal("site", medicao.Tags["loja.pedido.canal"]);
+    }
+}
+```
+
+Nome de instrumento em minúsculas, com pontos (`loja.pedidos.aprovados`); unidade UCUM (`s`, `By`, `{pedido}`); duração em segundos, `double` (Microsoft). Tag de métrica com poucos valores: abaixo de umas 1000 combinações por instrumento é seguro, e no histograma de 10 a 100 vezes menos (Microsoft) — nunca id de pedido, usuário ou URL crua (esses vão no traço). O ASP.NET Core já mede a requisição (`http.server.request.duration`), o limitador (`aspnetcore.rate_limiting.*`), o Kestrel e as exceções: não duplique.
+
+Não faça: `new ActivitySource`/`new Meter` em handler, em serviço com escopo ou dentro de método (vaza — provado); `atividade.SetTag` sem `?.` (sem ouvinte, `StartActivity` devolve `null` — provado); pacote do OpenTelemetry na aplicação ou no domínio (só o host conhece o SDK); tag de métrica com id, e-mail ou URL; log com interpolação (`$"..."`) no caminho quente.
+
+## api-aot
+
+Native AOT (Microsoft, *ASP.NET Core support for Native AOT*): binário nativo, subida rápida e menos memória, ao preço de não ter reflexão em tempo de execução. Só API mínima (MVC, Blazor Server e sessão não são suportados; SignalR, em parte). JSON só pelo gerador: todo tipo de corpo e de resposta vai num `JsonSerializerContext` registrado. O analisador do build pega o `JsonSerializer` chamado direto (IL2026/IL3050), mas **não** pega o endpoint que devolve um tipo fora do contexto — e esse tipo derrubou todos os endpoints do binário com `500`, inclusive os certos (provado). Quem pega é o teste de integração rodando sem reflexão.
+
+```csharp
+using Loja.Api;
+using Loja.Api.Pedidos;
+
+var builder = WebApplication.CreateSlimBuilder(args);
+builder.Services.ConfigureHttpJsonOptions(opcoes =>
+    opcoes.SerializerOptions.TypeInfoResolverChain.Insert(0, LojaJsonContext.Default));
+builder.Services.AddSingleton<IPedidoLeitura, PedidoLeitura>();
+var app = builder.Build();
+app.MapPedidos();
+app.Run();
+```
+
+```csharp
+using System.Text.Json.Serialization;
+
+namespace Loja.Api;
+
+[JsonSerializable(typeof(PedidoDto))]
+[JsonSerializable(typeof(CriarPedidoRequest))]
+internal sealed partial class LojaJsonContext : JsonSerializerContext
+{
+}
+```
+
+```csharp
+namespace Loja.Api.Pedidos;
+
+public static class PedidosEndpoints
+{
+    public static RouteGroupBuilder MapPedidos(this IEndpointRouteBuilder app)
+    {
+        var grupo = app.MapGroup("/api/pedidos");
+        grupo.MapGet("/{id:guid}", ObterAsync);
+        grupo.MapPost("/", CriarAsync);
+        return grupo;
+    }
+
+    private static async Task<Results<Ok<PedidoDto>, NotFound>> ObterAsync(
+        Guid id, IPedidoLeitura pedidos, CancellationToken cancellationToken) =>
+        await pedidos.ObterAsync(id, cancellationToken) is { } pedido ? TypedResults.Ok(pedido) : TypedResults.NotFound();
+
+    private static async Task<Created<PedidoDto>> CriarAsync(
+        CriarPedidoRequest corpo, IPedidoLeitura pedidos, CancellationToken cancellationToken)
+    {
+        var pedido = await pedidos.CriarAsync(corpo.ClienteId, cancellationToken);
+        return TypedResults.Created($"/api/pedidos/{pedido.Id}", pedido);
+    }
+}
+```
+
+Projeto da API e projeto de teste:
+
+```xml
+<PropertyGroup>
+  <PublishAot>true</PublishAot>
+</PropertyGroup>
+```
+
+```xml
+<PropertyGroup>
+  <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+</PropertyGroup>
+```
+
+O `PublishAot` liga o analisador já no build e no editor, e grava no app a mesma chave que desliga a reflexão do JSON. Sem ela no projeto de teste, o `WebApplicationFactory` roda com reflexão, e o teste passa enquanto o binário falha (provado). Sem aviso de AOT no publish, o binário se comporta como o app compilado sob demanda (Microsoft): aviso se conserta, não se suprime. O `CreateSlimBuilder` não traz HTTPS nem HTTP/3 no Kestrel, nem as restrições de rota `regex` e `alpha`. O modelo `webapiaot` também liga o `InvariantGlobalization`, que desliga as culturas: a moeda sai `¤1,234.50` e `new CultureInfo("pt-BR")` lança `CultureNotFoundException` (provado); só ligue se nada formata data, número ou moeda por cultura. No Linux, o publish precisa do `clang`.
+
+Não faça: tipo de corpo ou resposta fora do `JsonSerializerContext`; `JsonSerializer.Serialize(objeto)` sem o `JsonTypeInfo`; teste de integração padrão como prova de AOT; controller/MVC, `Assembly.Load`, `Reflection.Emit` ou biblioteca que varre assembly em tempo de execução; `UnconditionalSuppressMessage` para calar aviso de AOT sem prova.
+
 ## autorizacao
 
 Regra de acesso por recurso num handler de autorização, não espalhada em `if` no controller.
@@ -1563,7 +2027,7 @@ Não faça: `IHttpContextAccessor` na Application ou no domínio; claim lida em 
 
 ## registro-di
 
-Um método de extensão por camada; o `Program.cs` só chama os três.
+Um método de extensão por camada; o `Program.cs` só chama os três e o pipeline (seção pipeline).
 
 ```csharp
 namespace Microsoft.Extensions.DependencyInjection;
@@ -1587,7 +2051,7 @@ builder.Services.AddApplication();
 builder.Services.AddInfrastructure(builder.Configuration);
 builder.Services.AddApi();
 var app = builder.Build();
-app.UseExceptionHandler();
+app.UsePipelineDaApi();
 app.MapPedidos();
 app.Run();
 ```

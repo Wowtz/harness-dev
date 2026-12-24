@@ -1,6 +1,6 @@
 # harness-dev
 
-Harness pessoal para Claude Code e Kiro: mapa determinístico do repositório, portão de escrita e régua de código (Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY — arquivo criado ou tocado sai no padrão).
+Harness pessoal para Claude Code e Kiro: mapa determinístico do repositório, portão de escrita e régua de código (Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY — arquivo criado ou tocado sai no padrão). Varre repositórios atrás de falha de segurança e mantém a base local de CVEs e fragilidades em dia (`harness-core/seguranca.py`).
 
 | Pasta | O que é |
 |---|---|
@@ -19,6 +19,7 @@ Edite aqui, no git. Mudou algo em `harness-core/`: suba `versao` em `harness-cor
 python claude-code-harness/testar_validar_entrega.py
 python claude-code-harness/testar_envelope.py
 python claude-code-harness/testar_mcp.py
+python claude-code-harness/testar_seguranca.py
 python claude-code-harness/.claude/hooks/testar_portao.py
 python harness-kiro/testar_portao.py            # precisa de PyYAML
 ```

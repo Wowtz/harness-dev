@@ -86,6 +86,9 @@ NAO_PODE_BLOQUEAR = [
     "ng build",
     "python .harness/planejar_mapeamento.py --aplicar .harness/eventos-1.jsonl",
     "python .harness/extrair.py",
+    "python .harness/seguranca.py --atualizar",
+    'python .harness/seguranca.py --adiar --quem "Ana"',
+    'python .harness/seguranca.py --pasta "C:\\Repos"',
     "Get-Content .harness/catalogo.json",
     "Get-ChildItem src",
 ]

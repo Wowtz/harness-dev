@@ -61,6 +61,7 @@ GERADOS = {
     "arquitetura.md",
     "saude.json",
     "saude.md",
+    "seguranca.md",
     "saude-historico.json",
     "saude-historico.md",
     "topologia-repos.json",
@@ -386,6 +387,18 @@ def relativo_ao_harness(alvo: Path, raiz: Path) -> str | None:
 _ARVORES: dict[str, object] = {}
 
 
+def pedido_do_mes(raiz: Path) -> str | None:
+    """O pedido de atualizar a base de fragilidades e CVEs, ou None: em dia, adiado hoje pelo humano, ou harness antigo."""
+    caminho = raiz / ".harness" / "base_seguranca.py"
+    if not caminho.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("base_seguranca_portao", caminho)
+    modulo = importlib.util.module_from_spec(spec)
+    sys.modules["base_seguranca_portao"] = modulo
+    spec.loader.exec_module(modulo)
+    return modulo.pendencia()
+
+
 def carregar_arvore(raiz: Path):
     """O `arvore_trabalhos.py` do núcleo instalado neste repositório (a leitura única da árvore), ou None sem ele."""
     caminho = raiz / ".harness" / "arvore_trabalhos.py"
@@ -703,6 +716,12 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
             + (f"Arvore do /reuso-granular: {da_arvore}. " if da_arvore else "")
             + "Rode /reuso ate `veredito: aprovado` com a lista fechada de arquivos e depois /implementar."
         )
+    try:
+        pedido = pedido_do_mes(raiz)
+    except Exception:  # defeito no lembrete não impede ninguém de trabalhar: aqui, e só aqui, erro libera (a sessão avisa ao abrir)
+        pedido = None
+    if pedido:
+        raise Bloqueio(f"{pedido} O código volta a ser liberado assim que um dos dois comandos rodar.")
     if pede_confirmacao(alvo, raiz, trabalho):
         return "ask", (f"portao do harness: {alvo.name} esta marcado [confirmar] em trabalhos/{trabalho.name}; "
                        "o humano revisa esta escrita")

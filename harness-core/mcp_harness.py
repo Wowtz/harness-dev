@@ -419,11 +419,14 @@ def _preflight(raiz: Optional[str] = None) -> str:
     if (h / "eventos-orfaos.md").exists(): prob.append("eventos-orfaos.md presente (hook recusou pipeline por envelope pendente)")
     for f in ("arquitetura.md", "saude.json", "transversais.md", "pendentes.md", "topologia-repos.md", "fluxos-e2e.md", "anotacoes.md", "regras.md"):
         info.append(f"{f}: {'ok' if (h / f).exists() else 'ausente'}")
+    pedido = None
+    try: pedido = _modulo_da_harness(h, "base_seguranca").pendencia()
+    except Exception as e: info.append(f"lista de fragilidades e CVEs: situação não conferida ({type(e).__name__}: {e})")
     nucleo = h / "nucleo.json"
     try: info.append(f"versão do harness: {json.loads(nucleo.read_text(encoding='utf-8-sig')).get('versao', '?')}")
     except Exception: info.append("versão do harness: nucleo.json ilegível ou ausente")
     estado = "obsoleto" if prob else "ok"
-    return f"{estado}\n" + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
+    return f"{estado}\n" + (f"- {pedido}\n" if pedido else "") + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
 
 @ferramenta()
 @guard
@@ -1114,6 +1117,32 @@ APELIDOS_EXEMPLO = {
     "aot": "api-aot", "nativeaot": "api-aot", "publishaot": "api-aot", "isaotcompatible": "api-aot", "trimming": "api-aot",
     "trim": "api-aot", "publishtrimmed": "api-aot", "jsonserializercontext": "api-aot", "sourcegenerator": "api-aot",
     "createslimbuilder": "api-aot", "il2026": "api-aot", "il3050": "api-aot", "invariantglobalization": "api-aot",
+    "template": "template-seguro", "templates": "template-seguro", "ssti": "template-seguro", "razor": "template-seguro",
+    "scriban": "template-seguro", "handlebars": "template-seguro", "dotliquid": "template-seguro", "fluid": "template-seguro",
+    "htmlrenderer": "template-seguro", "email": "template-seguro", "htmlparapdf": "template-seguro", "autenticacao": "autorizacao-padrao",
+    "authentication": "autorizacao-padrao", "login": "autorizacao-padrao", "jwt": "autorizacao-padrao", "jwtbearer": "autorizacao-padrao",
+    "bearer": "autorizacao-padrao", "fallbackpolicy": "autorizacao-padrao", "allowanonymous": "autorizacao-padrao",
+    "addauthentication": "autorizacao-padrao", "idor": "autorizacao", "bola": "autorizacao", "dono": "autorizacao", "dono-do-recurso": "autorizacao",
+    "iauthorizationservice": "autorizacao", "sessao": "sessao-no-navegador", "session": "sessao-no-navegador", "cookie": "sessao-no-navegador",
+    "cookies": "sessao-no-navegador", "csrf": "sessao-no-navegador", "xsrf": "sessao-no-navegador", "antiforgery": "sessao-no-navegador",
+    "localstorage": "sessao-no-navegador", "sessionstorage": "sessao-no-navegador", "bff": "sessao-no-navegador",
+    "cabecalhos": "cabecalhos-de-seguranca", "headers": "cabecalhos-de-seguranca", "securityheaders": "cabecalhos-de-seguranca",
+    "csp": "cabecalhos-de-seguranca", "contentsecuritypolicy": "cabecalhos-de-seguranca", "xss": "cabecalhos-de-seguranca",
+    "clickjacking": "cabecalhos-de-seguranca", "frameancestors": "cabecalhos-de-seguranca", "trustedtypes": "cabecalhos-de-seguranca",
+    "sri": "cabecalhos-de-seguranca", "innerhtml": "cabecalhos-de-seguranca", "nginx": "cabecalhos-de-seguranca", "processstart": "comando-seguro",
+    "processstartinfo": "comando-seguro", "shell": "comando-seguro", "cmd": "comando-seguro", "bash": "comando-seguro",
+    "comandodosistema": "comando-seguro", "arquivo": "arquivo-seguro", "upload": "arquivo-seguro", "download": "arquivo-seguro",
+    "iformfile": "arquivo-seguro", "filestream": "arquivo-seguro", "zip": "arquivo-seguro", "zipfile": "arquivo-seguro",
+    "pathtraversal": "arquivo-seguro", "s3": "arquivo-seguro", "ssrf": "http-de-saida", "antissrf": "http-de-saida", "imds": "http-de-saida",
+    "imdsv2": "http-de-saida", "urldefora": "http-de-saida", "webhook": "webhook-assinado", "webhooks": "webhook-assinado",
+    "hmac": "webhook-assinado", "assinatura": "webhook-assinado", "signature": "webhook-assinado", "segredo": "segredos", "secret": "segredos",
+    "secrets": "segredos", "usersecrets": "segredos", "secretsmanager": "segredos", "parameterstore": "segredos", "dataprotection": "segredos",
+    "connectionstring": "segredos", "credencial": "segredos", "cripto": "criptografia", "hash": "criptografia", "senha": "criptografia",
+    "password": "criptografia", "passwordhasher": "criptografia", "aes": "criptografia", "cifra": "criptografia", "random": "criptografia",
+    "argon2": "criptografia", "bcrypt": "criptografia", "pbkdf2": "criptografia", "desserializacao": "desserializacao-segura",
+    "deserializacao": "desserializacao-segura", "deserialization": "desserializacao-segura", "json": "desserializacao-segura",
+    "jsonpolymorphic": "desserializacao-segura", "newtonsoft": "desserializacao-segura", "binaryformatter": "desserializacao-segura",
+    "xml": "desserializacao-segura", "xxe": "desserializacao-segura", "xmlreader": "desserializacao-segura",
 }
 SUFIXO_EXEMPLO = {
     "IntegrationEventHandler": "consumer", "DomainEventHandler": "handler-evento", "NotificationHandler": "handler-evento",
@@ -1196,6 +1225,18 @@ def harness_exemplo(papel: str = "", raiz: Optional[str] = None) -> str:
 
 @ferramenta()
 @guard
+def harness_seguranca(assunto: str = "", raiz: Optional[str] = None) -> str:
+    """Segurança, pela base local (OSV, CISA KEV, CWE, OWASP, W3C): consulte ANTES de escrever endpoint, upload, e-mail, template, webhook, login,
+    chamada HTTP, SQL, criptografia, ou de acrescentar pacote. `assunto`: um tema em palavras ("upload", "webhook", "redirecionamento"), uma regra
+    (template-de-entrada), um CWE (CWE-918), um pacote com versão (NuGet/Newtonsoft.Json@12.0.1) ou uma folha da OWASP (folha File_Upload).
+    Sem assunto: a situação da base e a lista de regras. Para varrer o código: `python .harness/seguranca.py`."""
+    r = raiz_de(raiz); seguranca = _modulo_da_harness(r / ".harness", "seguranca")
+    if not assunto.strip():
+        return cortar("\n".join(seguranca.base.resumo_do_estado()) + "\n\nRegras: " + "; ".join(f"{nome} ({x.titulo})" for nome, x in seguranca.REGRAS.items()))
+    return cortar(seguranca.explicar(assunto)[1])
+
+@ferramenta()
+@guard
 def harness_arquitetura(raiz: Optional[str] = None, secoes: str = "0,1,3,4,7,8,9") -> str:
     """Resumo de arquitetura.md por seções: 0 identidade · 1 idioma dos identificadores · 2 projetos · 3 DI · 4 patterns com evidência · 6 intenção→receita · 7 perguntas abertas/respondidas · 8 regras de arquitetura e contratos ratificados (com o conserto) · 9 contratos por papel propostos pela convenção dominante do repo.
     Padrão 0,1,3,4,7,8,9. Use no início de /explicar, /reuso e /implementar em vez de reler o arquivo."""
@@ -1238,7 +1279,12 @@ def _modulo_da_harness(pasta: Path, nome: str):
         sys.path.insert(0, str(alvo.parent))
     spec = importlib.util.spec_from_file_location(f"_{nome}_{abs(hash(chave))}", alvo)
     modulo = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(modulo)
+    sys.modules[spec.name] = modulo  # sem o registro, `@dataclass` não acha o próprio módulo
+    try:
+        spec.loader.exec_module(modulo)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
     _PLANNERS[chave] = (alvo.stat().st_mtime_ns, modulo)
     return modulo
 

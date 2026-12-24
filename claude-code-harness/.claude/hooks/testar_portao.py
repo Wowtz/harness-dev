@@ -88,6 +88,10 @@ CASOS = [
     ("shell: python -c que grava", "Bash", {"command": 'python -c "open(\'a.cs\',\'w\')"'}, True),
     ("shell: IO.File", "Bash", {"command": "[IO.File]::WriteAllText('a.cs','x')"}, True),
     ("shell: escrita depois de comando legítimo", "Bash", {"command": "git status && cp /tmp/x src/Program.cs"}, True),
+    ("gerado: relatório de segurança", "Write", {"file_path": ".harness/seguranca.md"}, True),
+    ("shell: atualizar a lista do mês", "Bash", {"command": "python .harness/seguranca.py --atualizar"}, False),
+    ("shell: adiar com o nome de quem adiou", "Bash", {"command": 'python .harness/seguranca.py --adiar --quem "Ana" --motivo "reunião > 1h"'}, False),
+    ("shell: varrer uma pasta de repositórios", "Bash", {"command": 'python .harness/seguranca.py --pasta "C:\\Repos"'}, False),
     ("shell: build", "Bash", {"command": "dotnet build"}, False),
     ("shell: testes", "Bash", {"command": "dotnet test --filter Taxa"}, False),
     ("shell: planner", "Bash", {"command": "python .harness/planejar_mapeamento.py --aplicar .harness/eventos-1.jsonl"}, False),
@@ -616,6 +620,65 @@ def testar_requisitos() -> int:
     return falhas
 
 
+def testar_lembrete() -> int:
+    """Pedido mensal: com a lista vencida, código não se escreve; dossiê, comando e leitura seguem livres."""
+    import os
+    import shutil
+    from datetime import date, timedelta
+    falhas = 0
+    nucleo = HOOK.parents[3] / "harness-core" / "base_seguranca.py"
+    print("\n=== lista de fragilidades e CVEs do mês")
+    if not nucleo.is_file():
+        print("  (fora do repositório do harness: base_seguranca.py não está aqui, não verificado)")
+        return 0
+
+    def checar(descricao: str, ok: bool, detalhe: str = "") -> None:
+        nonlocal falhas
+        falhas += not ok
+        print(f"  [{'ok ' if ok else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not ok else ""))
+
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as casa:
+        raiz = Path(tmp)
+        montar_fixture(raiz)
+        (raiz / ".harness" / "catalogo.json").write_text('{"geracao": {"id": "ger-1", "head": "", "dirty": false}}', encoding="utf-8")
+        estado = Path(casa) / "harness" / "seguranca" / "estado.json"
+        env = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}, "HARNESS_HOME": casa}
+
+        def portao(ferramenta: str, argumentos: dict) -> tuple[int, str]:
+            r = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz)}), env=env, **UTF8)
+            return r.returncode, r.stderr
+
+        def situacao(dados: dict | None) -> None:
+            estado.parent.mkdir(parents=True, exist_ok=True)
+            estado.unlink(missing_ok=True) if dados is None else estado.write_text(json.dumps(dados), encoding="utf-8")
+
+        codigo = ("Write", {"file_path": "src/Program.cs"})
+        checar("instalação sem o módulo de segurança: o portão não muda", portao(*codigo)[0] == 0)
+        shutil.copy2(nucleo, raiz / ".harness")
+        saida, erro = portao(*codigo)
+        checar("nunca atualizada: escrita em código espera, e a recusa traz o comando", saida == 2 and "ATUALIZAR LISTA DE FRAGILIDADES DE CÓDIGO E CVEs" in erro and "seguranca.py --atualizar" in erro and "--adiar" in erro, erro)
+        checar("o dossiê do trabalho não espera", portao("Write", {"file_path": ".harness/trabalhos/novo.md"})[0] == 0)
+        checar("o próprio comando de atualizar não espera", portao("Bash", {"command": "python .harness/seguranca.py --atualizar"})[0] == 0)
+        hoje, mes_passado = date.today(), date.today().replace(day=1) - timedelta(days=1)
+        situacao({"atualizado_em": hoje.isoformat()})
+        checar("atualizada neste mês: escreve", portao(*codigo)[0] == 0)
+        situacao({"atualizado_em": mes_passado.isoformat()})
+        checar("atualizada no último dia do mês passado: vencida desde o dia 1", portao(*codigo)[0] == 2)
+
+        def abrir_sessao() -> str:
+            return subprocess.run([sys.executable, str(HOOK.parent / "estado_sessao.py")], input=json.dumps({"cwd": str(raiz)}), env=env, **UTF8).stdout
+
+        checar("a sessão já começa com o pedido", "ATUALIZAR LISTA DE FRAGILIDADES" in (inicio := abrir_sessao()), inicio[-300:])
+        situacao({"atualizado_em": mes_passado.isoformat(), "adiado": {"em": hoje.isoformat(), "quem": "Ana"}})
+        checar("adiada hoje por uma pessoa: escreve", portao(*codigo)[0] == 0)
+        situacao({"atualizado_em": mes_passado.isoformat(), "adiado": {"em": (hoje - timedelta(days=1)).isoformat(), "quem": "Ana"}})
+        checar("adiada ontem: pede de novo", portao(*codigo)[0] == 2)
+        (raiz / ".harness" / "base_seguranca.py").write_text("def pendencia(:\n", encoding="utf-8")
+        checar("defeito no módulo do lembrete não impede ninguém de escrever", portao(*codigo)[0] == 0)
+        checar("mas a sessão diz que a lista não foi conferida", "NÃO CONFERIDA (SyntaxError" in (inicio := abrir_sessao()), inicio[-300:])
+    return falhas
+
+
 def main() -> int:
     falhas = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -650,6 +713,7 @@ def main() -> int:
     falhas += testar_extras()
     falhas += testar_arvore()
     falhas += testar_requisitos()
+    falhas += testar_lembrete()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

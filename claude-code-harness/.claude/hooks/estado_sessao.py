@@ -194,6 +194,13 @@ def main() -> int:
     if not aprovados:
         linhas.append("- nenhum trabalho aprovado: o portão vai recusar escrita em código até /reuso fechar um plano")
 
+    try:
+        from portao_escrita import pedido_do_mes
+        if pedido := pedido_do_mes(raiz):
+            linhas.append(f"- {pedido} Até lá o portão recusa escrita em código.")
+    except Exception as erro:
+        linhas.append(f"- LISTA DE FRAGILIDADES E CVEs NÃO CONFERIDA ({erro.__class__.__name__}: {erro}): reinstale o harness")
+
     topo = h / "topologia-repos.md"
     if topo.exists() and (h / "catalogo.json").stat().st_mtime > topo.stat().st_mtime:
         linhas.append("- par topológico velho: não afirme relação entre repositórios até refederar")

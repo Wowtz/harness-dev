@@ -638,9 +638,11 @@ def _sem_token(metodo, src: bytes) -> str | None:
         return None
     corpo = metodo.child_by_field_name("body")
     if corpo is not None:
-        faz_io = any(n.type == "await_expression" or (
-            n.type == "invocation_expression" and re.search(r"Async$", re.sub(r"<.*$", "", _texto(
-                n.child_by_field_name("function"), src))) is not None) for n in _nos(corpo))
+        # A renderização do Blazor é assíncrona, mas não tem token para receber.
+        chamadas = [re.sub(r"<.*$", "", _texto(n.child_by_field_name("function"), src)) for n in _nos(corpo) if n.type == "invocation_expression"]
+        de_tela = [c for c in chamadas if re.search(r"(?:Dispatcher\.InvokeAsync|RenderComponentAsync)$", c)]
+        faz_io = any(c.endswith("Async") for c in chamadas if c not in de_tela) or \
+            sum(n.type == "await_expression" for n in _nos(corpo)) > len(de_tela)
         if not faz_io:
             return None
     return (f"{nome} é assíncrono e faz I/O sem CancellationToken: receba o token como último parâmetro e repasse "

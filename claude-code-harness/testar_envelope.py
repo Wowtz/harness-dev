@@ -860,14 +860,21 @@ def detectores_do_cl573() -> None:
 
 
 def main() -> int:
-    registros_do_extrator()
-    requisitos_do_bugfix()
-    detectores_do_cl573()
+    """A pasta pessoal do harness é trocada por uma temporária com a base do mês em dia: nada da máquina é lido nem escrito."""
+    from datetime import date
+    casa = Path(tempfile.mkdtemp(prefix="harness-casa-"))
+    os.environ["HARNESS_HOME"] = str(casa)
+    (casa / "harness" / "seguranca").mkdir(parents=True)
+    (casa / "harness" / "seguranca" / "estado.json").write_text(json.dumps({"atualizado_em": date.today().isoformat()}), encoding="utf-8")
     tmp = Path(tempfile.mkdtemp(prefix="harness-envelope-"))
     try:
+        registros_do_extrator()
+        requisitos_do_bugfix()
+        detectores_do_cl573()
         return executar(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(casa, ignore_errors=True)
 
 
 def executar(raiz: Path) -> int:

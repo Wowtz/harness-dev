@@ -182,6 +182,7 @@ permissions:
         - "**/.harness/deriva.md"
         - "**/.harness/saude.json"
         - "**/.harness/saude.md"
+        - "**/.harness/seguranca.md"
         - "**/.harness/topologia-repos.json"
         - "**/.harness/topologia-repos.md"
         - "**/.harness/eventos-orfaos.md"

@@ -39,7 +39,12 @@ de origem entra na seção "Vermelho alheio" do trabalho, uma linha por teste, c
 Só a MESMA falha é alheia (o trecho precisa estar na mensagem de hoje).
 
 Cascata: build → estrutura (Clean Architecture, SOLID, Clean Code, YAGNI e DRY medidos pelo
-estrutura_codigo.py) → testes direcionados → bateria completa → cobertura.
+estrutura_codigo.py) → consultas → segurança → estilo → testes direcionados → bateria completa → cobertura.
+
+Segurança: o repositório é comparado com o último commit. Falha nova, ou trecho antigo que a mudança expôs, reprova
+(saída 6); falha alta ou crítica que já estava no arquivo tocado, também. Candidato novo pede uma linha em `## Segurança`
+do trabalho (`- <chave>: <conclusão e o que a prova>`) antes do fechamento (saída 8). `"seguranca": false` em
+validacao.json desliga. A lista de fragilidades e CVEs vence no dia 1 de cada mês: vencida, sai 5 com o comando.
 
 Testes direcionados: antes da bateria completa, roda só os testes dos arquivos de teste da lista
 autorizada (.NET: o projeto de teste de cada um, filtrado pelas classes do arquivo; Jest: os
@@ -68,10 +73,11 @@ conta como falta de teste.
 
 Saída: 0 tudo verde · 1 build quebrado · 2 teste falhando · 3 cobertura abaixo da
 meta · 4 teto de rodadas atingido · 5 não foi possível validar (ambiente/config) ·
-6 estrutura fora do padrão (arquivo/tipo/método grande demais, nome ou pasta) ·
+6 estrutura, consulta, segurança ou estilo fora do padrão ·
 7 escopo: arquivo alterado fora da lista de todo trabalho aprovado ·
 8 rastreio: no --fechamento, critério de aceite (C1, C2…) sem teste autorizado que o cite, ou plano
-  que toca porta HTTP/validação de entrada sem a seção "Contrato de erro" (formato, campo, código, status, front).
+  que toca porta HTTP/validação de entrada sem a seção "Contrato de erro" (formato, campo, código, status, front),
+  ou item de segurança a confirmar sem resposta em "Segurança".
 
 Estilo: quando o repositório tem a configuração do time (`.editorconfig` para .NET; config de eslint ou
 prettier para JS/TS), os arquivos criados ou tocados passam por `dotnet format --verify-no-changes
@@ -1588,6 +1594,51 @@ def etapa_estrutura(raiz: Path, producao: list[str], config: dict,
     return violacoes, notas
 
 
+# ---------------------------------------------------------------- segurança (a mudança não abre porta nem deixa trecho frágil)
+SECAO_SEGURANCA = re.compile(r"^\s{0,3}#{1,2}\s*Seguran[cç]a\b.*?$(.*?)(?=^\s{0,3}#{1,2}\s|\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL)
+
+
+def etapa_seguranca(raiz: Path, config: dict, tocados: list[str], excecoes: dict[str, set[str]] | None = None
+                    ) -> tuple[list[dict], list[dict], list[str]]:
+    """(reprovam, a confirmar, notas). O repositório é comparado com o último commit: falha nova reprova; antiga, alta ou
+    crítica, reprova no arquivo tocado, a não ser que o humano a adie (`regra-adiada:<id>` nas Exceções estruturais)."""
+    if config.get("seguranca") is False:
+        return [], [], ["segurança: desligada em validacao.json"]
+    try:
+        import seguranca
+        from fragilidades import REGRAS, ROTULO
+    except (ImportError, SyntaxError) as exc:
+        return [], [], [f"segurança: não conferida ({exc}); rode `pip install -r .harness/requirements.txt` ou reinstale o harness"]
+    normalizar = lambda c: c.replace("\\", "/")
+    adiadas = {tipo.split(":", 1)[1]: {normalizar(c) for c in caminhos} for tipo, caminhos in (excecoes or {}).items() if tipo.startswith("regra-adiada:")}
+    try:
+        c = seguranca.conferir_mudanca(raiz, {normalizar(t) for t in tocados})
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return [], [], [f"segurança: não conferida ({exc.__class__.__name__}: {exc})"]
+
+    def item(a, antiga: bool) -> dict:
+        regra = REGRAS[a.regra]
+        return {"arquivo": raiz / a.arquivo, "linha": a.linha, "chave": a.chave, "regra": a.regra, "titulo":
+                f"{ROTULO[a.gravidade]} {regra.titulo} [{a.regra}, {regra.cwe}]{' — já existia neste arquivo' if antiga else ''}: {a.detalhe or a.trecho}"
+                + (f" Caminho: {' → '.join(a.caminho)}." if a.caminho else "") + f" Conserto: {regra.conserto}"
+                + (f" Exemplo: harness_exemplo {regra.exemplo}." if regra.exemplo else "")}
+    adiada = lambda a: a.arquivo in adiadas.get(a.regra, set())
+    postas_de_lado = sorted({f"{a.arquivo} ({a.regra})" for a in c.novos + c.herdados if adiada(a)})
+    notas = c.notas + ([f"segurança adiada por decisão humana: {', '.join(postas_de_lado)}"] if postas_de_lado else [])
+    if c.menores:
+        notas.append(f"segurança, de menor gravidade: {'; '.join(f'{REGRAS[a.regra].titulo.lower()} em {a.arquivo}:{a.linha} ({a.trecho[:60]})' for a in c.menores[:6])}")
+    return ([item(a, False) for a in c.novos if not adiada(a)] + [item(a, True) for a in c.herdados if not adiada(a)],
+            [item(a, False) for a in c.a_confirmar if not adiada(a)], notas)
+
+
+def conclusoes_de_seguranca(pasta: Path, slug: str | None, a_confirmar: list[dict]) -> dict[str, str]:
+    """{chave: conclusão} do que foi respondido em `## Segurança`: uma linha por item, com o que prova a conclusão."""
+    texto = "\n".join(m.group(1) for s in (slugs_da_validacao(pasta, slug) if slug else ()) if (arquivo := pasta / "trabalhos" / f"{s}.md").exists()
+                      for m in SECAO_SEGURANCA.finditer(arquivo.read_text(encoding="utf-8", errors="replace")))
+    return {i["chave"]: conclusao for i in a_confirmar for linha in texto.splitlines()
+            if i["chave"] in linha and len(conclusao := linha.split(i["chave"], 1)[1].strip(" `:—-·")) >= 15}
+
+
 # ---------------------------------------------------------------- consultas (N+1, sargabilidade, índice, verificadas)
 SECAO_CONSULTAS = re.compile(r"^\s{0,3}#{1,2}\s*Consultas\b.*?$(.*?)(?=^\s{0,3}#{1,2}\s|\Z)",
                              re.MULTILINE | re.DOTALL | re.IGNORECASE)
@@ -2001,10 +2052,22 @@ def executar(args) -> int:
     return codigo
 
 
+def pedido_do_mes() -> str | None:
+    """O pedido de atualizar a lista de fragilidades e CVEs. No Claude, o portão já o fez antes da escrita; no Kiro, que não
+    tem portão por código, a trava é esta. Defeito no lembrete não impede ninguém de entregar."""
+    try:
+        import base_seguranca
+        return base_seguranca.pendencia()
+    except Exception:
+        return None
+
+
 def _cascata(args) -> int:
     global TIMEOUT
     raiz = raiz_da_validacao(args)
     pasta = raiz / ".harness"
+    if pedido := pedido_do_mes():
+        raise Ambiente(f"{pedido} Depois, valide de novo. Não conta rodada.")
     config = carregar_config(pasta)
     limite = args.timeout if getattr(args, "timeout", None) else config.get("timeout_segundos")
     if limite:
@@ -2054,9 +2117,17 @@ def _cascata(args) -> int:
     L: list[str] = []
     rodada = 0
     registros_c: list[dict] = []
+    a_confirmar: list[dict] = []
+    respostas: dict[str, str] = {}
 
     def concluir_ok() -> int:
-        """Saída 0. No fechamento, as consultas criadas ou alteradas entram no registro das verificadas."""
+        """Saída 0. No fechamento, as consultas criadas ou alteradas entram no registro das verificadas, e o que se concluiu
+        sobre os candidatos de segurança vale na varredura."""
+        if args.trabalho and args.fechamento and respostas:
+            import seguranca
+            guardadas = seguranca.guardar_conclusoes(raiz, {i["chave"]: {"regra": i["regra"], "onde": f"{rel(i['arquivo'], raiz)}:{i['linha']}", "motivo": respostas[i["chave"]]}
+                                                            for i in a_confirmar if i["chave"] in respostas})
+            L.append(f"segurança: {guardadas} conclusão(ões) de `## Segurança` registrada(s) (só voltam a ser perguntadas se o trecho mudar)")
         if args.trabalho and args.fechamento and registros_c:
             gravadas = _consultas().registrar_verificadas(pasta, [{**r, "trabalho": args.trabalho} for r in registros_c])
             L.append(f"consultas verificadas registradas: {gravadas} (só voltam a ser checadas se mudarem ou se os "
@@ -2210,7 +2281,28 @@ def _cascata(args) -> int:
                     print("\n".join(L))
                     return SAIDA_RASTREIO
                 L.append(aviso_consistencia + " (no --fechamento isto reprova com a saída 8.)")
-        # 2b. estilo: a régua do time (.editorconfig / eslint / prettier) no que a unidade criou ou tocou
+        # 2b. segurança: o que a mudança abriu, e a falha grave que já estava no arquivo tocado
+        presentes = [i["caminho"] for i in itens if i["estado"] == "presente"] if args.trabalho else alterados_no_repositorio(raiz)
+        frageis, a_confirmar, notas_seguranca = etapa_seguranca(raiz, config, [rel for rel in presentes if not intocado_no_head(raiz, rel)], excecoes)
+        L += notas_seguranca
+        if frageis:
+            L += relatorio_erros("falha de segurança", frageis, raiz)
+            L.append("\nConserto no código, pelo caminho indicado em cada item. Se a falha já existia e corrigir agora muda contrato ou "
+                     "exige outra equipe, é decisão humana: `regra-adiada:<id>` nas Exceções estruturais, com quem, por quê e quando. "
+                     "Não contorne o detector: esconder o trecho deixa a falha no lugar.")
+            print("\n".join(L))
+            return SAIDA_ESTRUTURA
+        respostas = conclusoes_de_seguranca(pasta, args.trabalho, a_confirmar)
+        if sem_resposta := [i for i in a_confirmar if i["chave"] not in respostas]:
+            L.append(f"SEGURANÇA A CONFIRMAR ({len(sem_resposta)}): abra o trecho, siga de onde vem o valor e registre em `## Segurança` do trabalho uma linha por "
+                     "item: `- <chave>: <conclusão e o que a prova>`. Se for falha, conserte. Se depender do que o código não mostra (gateway, dado de "
+                     "produção), pergunte ao humano.")
+            L += [f"- {i['chave']} · {rel(i['arquivo'], raiz)}:{i['linha']}: {i['titulo']}" for i in sem_resposta]
+            if args.fechamento and args.trabalho:
+                print("\n".join(L))
+                return SAIDA_RASTREIO
+            L.append("(no --fechamento isto reprova com a saída 8.)")
+        # 2c. estilo: a régua do time (.editorconfig / eslint / prettier) no que a unidade criou ou tocou
         tocados = [rel for rel in producao + testes if not intocado_no_head(raiz, rel)]
         estilo, notas_estilo = etapa_estilo(raiz, pilha, tocados, config, autorizados)
         L += notas_estilo

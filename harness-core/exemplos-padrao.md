@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · pipeline · limite-de-taxa · tempo-limite · cache-de-saida · cache-de-dados · observabilidade · api-aot · autorizacao · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · pipeline · limite-de-taxa · tempo-limite · cache-de-saida · cache-de-dados · observabilidade · api-aot · autorizacao · autorizacao-padrao · sessao-no-navegador · cabecalhos-de-seguranca · template-seguro · comando-seguro · arquivo-seguro · http-de-saida · webhook-assinado · segredos · criptografia · desserializacao-segura · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -57,10 +57,10 @@ Dado imutável, sem comportamento, um por intenção de mudança. Nome no impera
 ```csharp
 namespace Loja.Application.Pedidos.AprovarPedido;
 
-public sealed record AprovarPedidoCommand(Guid PedidoId, Guid AprovadorId) : ICommand<Resultado>;
+public sealed record AprovarPedidoCommand(Guid PedidoId) : ICommand<Resultado>;
 ```
 
-Não faça: `set` público; método no command; command que carrega a entidade inteira em vez dos ids.
+Não faça: `set` público; método no command; command que carrega a entidade inteira em vez dos ids; o id de quem pede como campo (campo do corpo qualquer um preenche: vem do token, seção usuario-atual).
 
 ## query
 
@@ -73,7 +73,7 @@ public sealed record ListarPedidosDoClienteQuery(Guid ClienteId, int Pagina = 1,
     : IQuery<IReadOnlyList<PedidoResumo>>;
 ```
 
-Não faça: query que devolve a entidade ou `IQueryable`; query com efeito colateral (gravar, publicar); paginação sem tamanho máximo.
+Não faça: query que devolve a entidade ou `IQueryable`; query com efeito colateral (gravar, publicar); paginação sem tamanho máximo; `ClienteId` lido da rota ou da query string quando quem pede é o próprio cliente (vem do token, seção usuario-atual).
 
 ## handler-comando
 
@@ -82,18 +82,19 @@ Uma responsabilidade: carrega o agregado, chama o método de intenção dele, sa
 ```csharp
 namespace Loja.Application.Pedidos.AprovarPedido;
 
-public sealed class AprovarPedidoCommandHandler(IPedidoRepository pedidos, IUnitOfWork unidadeDeTrabalho, TimeProvider relogio)
+public sealed class AprovarPedidoCommandHandler(
+    IPedidoRepository pedidos, IUnitOfWork unidadeDeTrabalho, IUsuarioAtual usuario, TimeProvider relogio)
     : ICommandHandler<AprovarPedidoCommand, Resultado>
 {
     public async Task<Resultado> Handle(AprovarPedidoCommand comando, CancellationToken cancellationToken)
     {
         var pedido = await pedidos.ObterAsync(comando.PedidoId, cancellationToken);
-        if (pedido is null)
+        if (pedido is null || usuario.Id is not { } aprovadorId)
         {
             return Resultado.Falha("pedido.nao-encontrado", $"Pedido {comando.PedidoId} não encontrado.");
         }
 
-        pedido.Aprovar(comando.AprovadorId, relogio.GetUtcNow());
+        pedido.Aprovar(aprovadorId, relogio.GetUtcNow());
         await unidadeDeTrabalho.SalvarAsync(cancellationToken);
         return Resultado.Ok();
     }
@@ -171,10 +172,11 @@ public sealed class AprovarPedidoCommandValidator : AbstractValidator<AprovarPed
     public AprovarPedidoCommandValidator()
     {
         RuleFor(c => c.PedidoId).NotEmpty();
-        RuleFor(c => c.AprovadorId).NotEmpty();
     }
 }
 ```
+
+Todo número tem mínimo e máximo, todo texto e toda lista têm tamanho máximo (`GreaterThan(0)`, `LessThanOrEqualTo`, `MaximumLength`): quantidade negativa vira crédito, e lista sem teto derruba o serviço.
 
 Não faça: consultar o banco no validator para regra de negócio (unicidade fica no índice único e no handler); validator que altera o command; a mesma validação repetida no controller.
 
@@ -687,7 +689,7 @@ public sealed class ReservaDeEstoque(LojaDbContext contexto) : IReservaDeEstoque
 }
 ```
 
-A condição do `Where` é a invariante (nunca negativo) e as linhas afetadas são a resposta: 0 é estoque insuficiente. Medido: 50 reservas ao mesmo tempo para 30 unidades → 30 confirmadas e estoque 0; lendo a entidade, conferindo e gravando → 50 confirmadas e estoque 23. O `ExecuteUpdate` roda na hora, fora do rastreador e do agregado: entidade já carregada no mesmo contexto fica velha, o evento de domínio sai do handler, e dois `Execute*` (ou um `Execute*` e um `SaveChanges`) só ficam juntos dentro de `BeginTransaction`. O filtro global (`HasQueryFilter`) vale nele. Quando a regra é do agregado (várias invariantes), a resposta é a entidade com token de concorrência (seção concorrencia-otimista) e nova tentativa.
+A condição do `Where` é a invariante (nunca negativo) e as linhas afetadas são a resposta: 0 é estoque insuficiente. Quantidade negativa passaria na condição e aumentaria o estoque: o validator exige `GreaterThan(0)`. Medido: 50 reservas ao mesmo tempo para 30 unidades → 30 confirmadas e estoque 0; lendo a entidade, conferindo e gravando → 50 confirmadas e estoque 23. O `ExecuteUpdate` roda na hora, fora do rastreador e do agregado: entidade já carregada no mesmo contexto fica velha, o evento de domínio sai do handler, e dois `Execute*` (ou um `Execute*` e um `SaveChanges`) só ficam juntos dentro de `BeginTransaction`. O filtro global (`HasQueryFilter`) vale nele. Quando a regra é do agregado (várias invariantes), a resposta é a entidade com token de concorrência (seção concorrencia-otimista) e nova tentativa.
 
 Inserir ou somar (upsert): o EF Core não tem até a versão 11 (o `ExecuteUpsert` está previsto para o EF Core 12), e aqui o SQL bruto é o caminho:
 
@@ -1167,19 +1169,21 @@ Não faça: fila de trabalho aceito em `Channel`, `ConcurrentQueue` ou lista de 
 
 ## controller
 
-Só despacha: recebe, monta o command, manda, traduz o resultado em HTTP. Sem regra, sem repositório.
+Só despacha: recebe, monta o command, manda, traduz o resultado em HTTP. Sem regra, sem repositório. Login no controller inteiro e a política na ação que muda dado (seção autorizacao-padrao).
 
 ```csharp
 namespace Loja.Api.Pedidos;
 
 [ApiController]
+[Authorize]
 [Route("api/pedidos")]
 public sealed class PedidosController(ISender sender) : ControllerBase
 {
     [HttpPost("{id:guid}/aprovacao")]
-    public async Task<IActionResult> Aprovar(Guid id, AprovarPedidoRequest corpo, CancellationToken cancellationToken)
+    [Authorize(Policy = AutorizacaoPadrao.AprovarPedido)]
+    public async Task<IActionResult> Aprovar(Guid id, CancellationToken cancellationToken)
     {
-        var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
+        var resultado = await sender.Send(new AprovarPedidoCommand(id), cancellationToken);
         return resultado.Sucesso
             ? NoContent()
             : UnprocessableEntity(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
@@ -1187,11 +1191,11 @@ public sealed class PedidosController(ISender sender) : ControllerBase
 }
 ```
 
-Não faça: repositório, `DbContext` ou regra no controller; `try/catch` por ação (o tratador de exceções decide); devolver a entidade; rota ou verbo fora do padrão dos vizinhos.
+Não faça: repositório, `DbContext` ou regra no controller; `try/catch` por ação (o tratador de exceções decide); devolver a entidade; receber a entidade no corpo (o cliente preenche campo que não devia: receba o command ou um DTO); rota ou verbo fora do padrão dos vizinhos.
 
 ## endpoint
 
-API mínima agrupada por recurso, com `TypedResults` (o tipo da resposta vai para o OpenAPI).
+API mínima agrupada por recurso, com `TypedResults` (o tipo da resposta vai para o OpenAPI). O grupo exige login, e a ação que muda dado exige a política dela (seção autorizacao-padrao).
 
 ```csharp
 namespace Loja.Api.Pedidos;
@@ -1200,15 +1204,15 @@ public static class PedidosEndpoints
 {
     public static RouteGroupBuilder MapPedidos(this IEndpointRouteBuilder app)
     {
-        var grupo = app.MapGroup("/api/pedidos");
-        grupo.MapPost("/{id:guid}/aprovacao", AprovarAsync);
+        var grupo = app.MapGroup("/api/pedidos").RequireAuthorization();
+        grupo.MapPost("/{id:guid}/aprovacao", AprovarAsync).RequireAuthorization(AutorizacaoPadrao.AprovarPedido);
         return grupo;
     }
 
     private static async Task<Results<NoContent, ProblemHttpResult>> AprovarAsync(
-        Guid id, AprovarPedidoRequest corpo, ISender sender, CancellationToken cancellationToken)
+        Guid id, ISender sender, CancellationToken cancellationToken)
     {
-        var resultado = await sender.Send(new AprovarPedidoCommand(id, corpo.AprovadorId), cancellationToken);
+        var resultado = await sender.Send(new AprovarPedidoCommand(id), cancellationToken);
         return resultado.Sucesso
             ? TypedResults.NoContent()
             : TypedResults.Problem(resultado.Erro!.ParaProblemDetails(StatusCodes.Status422UnprocessableEntity));
@@ -1238,7 +1242,7 @@ public static class FaturamentoEndpoints
 
     public static RouteGroupBuilder MapFaturamento(this IEndpointRouteBuilder app)
     {
-        var grupo = app.MapGroup("/api/pedidos/{id:guid}/faturamento");
+        var grupo = app.MapGroup("/api/pedidos/{id:guid}/faturamento").RequireAuthorization();
         grupo.MapPost("/", SolicitarAsync);
         grupo.MapGet("/", ConsultarAsync);
         return grupo;
@@ -1284,9 +1288,28 @@ public static class FaturamentoEndpoints
 }
 ```
 
-A consulta de status é uma query comum (seção handler-query): projeta a linha do processo para `StatusDoFaturamento`, sem carregar o agregado. Retenção: o status e o resultado ocupam espaço — defina quanto tempo ficam (e avise com `Expires`); cancelamento pelo cliente, quando existir, é `DELETE` no status, que vira comando de cancelamento no processo (com compensação, se o passo já teve efeito).
+O status é a porta que costuma ficar sem dono: a consulta filtra por quem está logado, e pedido de outro cliente responde o mesmo `404` de pedido que não existe. É uma query comum (seção handler-query), sem carregar o agregado:
 
-Não faça: segurar a requisição até o processo terminar (timeout do proxy, conexão presa); `302` no fim (o cliente pode repetir o `POST`); `404` enquanto o resultado não existe (confunde com Id inválido — o status existe desde o `202`); status só em memória (o restart apaga e o cliente consulta para sempre); `Retry-After` ausente (o cliente consulta em laço apertado).
+```csharp
+namespace Loja.Infrastructure.Processos;
+
+public sealed class FaturamentosDoUsuario(LojaDbContext contexto, IUsuarioAtual usuario) : IFaturamentosDoUsuario
+{
+    public Task<StatusDoFaturamento?> ObterStatusAsync(Guid pedidoId, CancellationToken cancellationToken) =>
+        contexto.Set<ProcessoDeFaturamento>()
+            .AsNoTracking()
+            .Where(processo => processo.PedidoId == pedidoId
+                               && contexto.Pedidos.Any(pedido => pedido.Id == pedidoId && pedido.ClienteId == usuario.Id))
+            .Select(processo => new StatusDoFaturamento(
+                processo.PedidoId, processo.Estado.ToString(), processo.Passo,
+                processo.CriadoEm, processo.AtualizadoEm, processo.UltimoErro))
+            .FirstOrDefaultAsync(cancellationToken);
+}
+```
+
+O handler do `POST` faz a mesma conferência antes de gravar o processo: procura o pedido por `IPedidosDoUsuario` (seção autorizacao). Retenção: o status e o resultado ocupam espaço — defina quanto tempo ficam (e avise com `Expires`); cancelamento pelo cliente, quando existir, é `DELETE` no status, que vira comando de cancelamento no processo (com compensação, se o passo já teve efeito).
+
+Não faça: status ou resultado entregue só pelo id, sem conferir o dono; segurar a requisição até o processo terminar (timeout do proxy, conexão presa); `302` no fim (o cliente pode repetir o `POST`); `404` enquanto o resultado não existe (confunde com Id inválido — o status existe desde o `202`); status só em memória (o restart apaga e o cliente consulta para sempre); `Retry-After` ausente (o cliente consulta em laço apertado).
 
 ## middleware
 
@@ -1471,6 +1494,7 @@ public static class PipelineDaApi
     public static WebApplication UsePipelineDaApi(this WebApplication app)
     {
         app.UseForwardedHeaders();
+        app.UseCabecalhosDeSeguranca();
         app.UseExceptionHandler();
         if (!app.Environment.IsDevelopment())
         {
@@ -1507,8 +1531,7 @@ services.AddCors(opcoes => opcoes.AddDefaultPolicy(politica => politica
     .WithOrigins(configuration.GetSection("Cors:Origens").Get<string[]>() ?? [])
     .AllowAnyHeader()
     .AllowAnyMethod()));
-services.AddAuthentication();
-services.AddAuthorization();
+services.AddAutorizacaoPadrao(configuration);
 services.AddLimiteDeTaxa();
 services.AddTempoLimite();
 services.AddCacheDeSaida(configuration);
@@ -1615,8 +1638,9 @@ public static class CatalogoEndpoints
     {
         var grupo = app.MapGroup("/api/catalogo/produtos");
         grupo.MapGet("/{id:guid}", ObterAsync)
-            .CacheOutput(politica => politica.Tag(TagDoCatalogo).Expire(TimeSpan.FromMinutes(5)));
-        grupo.MapPut("/{id:guid}/preco", AlterarPrecoAsync);
+            .CacheOutput(politica => politica.Tag(TagDoCatalogo).Expire(TimeSpan.FromMinutes(5)))
+            .AllowAnonymous();
+        grupo.MapPut("/{id:guid}/preco", AlterarPrecoAsync).RequireAuthorization(AutorizacaoPadrao.GerenciarCatalogo);
         return grupo;
     }
 
@@ -1857,11 +1881,17 @@ Native AOT (Microsoft, *ASP.NET Core support for Native AOT*): binário nativo, 
 ```csharp
 using Loja.Api;
 using Loja.Api.Pedidos;
+using Microsoft.AspNetCore.Authorization;
 
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.Services.ConfigureHttpJsonOptions(opcoes =>
     opcoes.SerializerOptions.TypeInfoResolverChain.Insert(0, LojaJsonContext.Default));
-builder.Services.AddSingleton<IPedidoLeitura, PedidoLeitura>();
+builder.Services.AddAuthentication().AddJwtBearer();
+builder.Services.AddAuthorizationBuilder()
+    .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+builder.Services.AddHttpContextAccessor()
+    .AddScoped<IUsuarioAtual, UsuarioAtual>()
+    .AddScoped<IPedidosDoUsuario, PedidosDoUsuario>();
 var app = builder.Build();
 app.MapPedidos();
 app.Run();
@@ -1886,20 +1916,20 @@ public static class PedidosEndpoints
 {
     public static RouteGroupBuilder MapPedidos(this IEndpointRouteBuilder app)
     {
-        var grupo = app.MapGroup("/api/pedidos");
+        var grupo = app.MapGroup("/api/pedidos").RequireAuthorization();
         grupo.MapGet("/{id:guid}", ObterAsync);
         grupo.MapPost("/", CriarAsync);
         return grupo;
     }
 
     private static async Task<Results<Ok<PedidoDto>, NotFound>> ObterAsync(
-        Guid id, IPedidoLeitura pedidos, CancellationToken cancellationToken) =>
+        Guid id, IPedidosDoUsuario pedidos, CancellationToken cancellationToken) =>
         await pedidos.ObterAsync(id, cancellationToken) is { } pedido ? TypedResults.Ok(pedido) : TypedResults.NotFound();
 
     private static async Task<Created<PedidoDto>> CriarAsync(
-        CriarPedidoRequest corpo, IPedidoLeitura pedidos, CancellationToken cancellationToken)
+        CriarPedidoRequest corpo, IPedidosDoUsuario pedidos, CancellationToken cancellationToken)
     {
-        var pedido = await pedidos.CriarAsync(corpo.ClienteId, cancellationToken);
+        var pedido = await pedidos.CriarAsync(corpo, cancellationToken);
         return TypedResults.Created($"/api/pedidos/{pedido.Id}", pedido);
     }
 }
@@ -1919,7 +1949,7 @@ Projeto da API e projeto de teste:
 </PropertyGroup>
 ```
 
-O `PublishAot` liga o analisador já no build e no editor, e grava no app a mesma chave que desliga a reflexão do JSON. Sem ela no projeto de teste, o `WebApplicationFactory` roda com reflexão, e o teste passa enquanto o binário falha (provado). Sem aviso de AOT no publish, o binário se comporta como o app compilado sob demanda (Microsoft): aviso se conserta, não se suprime. O `CreateSlimBuilder` não traz HTTPS nem HTTP/3 no Kestrel, nem as restrições de rota `regex` e `alpha`. O modelo `webapiaot` também liga o `InvariantGlobalization`, que desliga as culturas: a moeda sai `¤1,234.50` e `new CultureInfo("pt-BR")` lança `CultureNotFoundException` (provado); só ligue se nada formata data, número ou moeda por cultura. No Linux, o publish precisa do `clang`.
+O dono do pedido vem do token, dentro de `IPedidosDoUsuario` (seção autorizacao): `CriarPedidoRequest` não tem `ClienteId`. O `PublishAot` liga o analisador já no build e no editor, e grava no app a mesma chave que desliga a reflexão do JSON. Sem ela no projeto de teste, o `WebApplicationFactory` roda com reflexão, e o teste passa enquanto o binário falha (provado). Sem aviso de AOT no publish, o binário se comporta como o app compilado sob demanda (Microsoft): aviso se conserta, não se suprime. O `CreateSlimBuilder` não traz HTTPS nem HTTP/3 no Kestrel, nem as restrições de rota `regex` e `alpha`. O modelo `webapiaot` também liga o `InvariantGlobalization`, que desliga as culturas: a moeda sai `¤1,234.50` e `new CultureInfo("pt-BR")` lança `CultureNotFoundException` (provado); só ligue se nada formata data, número ou moeda por cultura. No Linux, o publish precisa do `clang`.
 
 Não faça: tipo de corpo ou resposta fora do `JsonSerializerContext`; `JsonSerializer.Serialize(objeto)` sem o `JsonTypeInfo`; teste de integração padrão como prova de AOT; controller/MVC, `Assembly.Load`, `Reflection.Emit` ou biblioteca que varre assembly em tempo de execução; `UnconditionalSuppressMessage` para calar aviso de AOT sem prova.
 
@@ -1953,7 +1983,579 @@ public sealed class DonoDoPedidoHandler : AuthorizationHandler<DonoDoPedidoRequi
 }
 ```
 
-Não faça: `if` de dono do recurso no controller ou no handler; papel comparado por string espalhada (use política com nome); confiar no id que vem no corpo da requisição em vez da claim.
+Na leitura, o dono entra na própria consulta: "não existe" e "não é seu" dão a mesma resposta, `404`, sem confirmar que o id existe (OWASP API1).
+
+```csharp
+namespace Loja.Infrastructure.Pedidos;
+
+public sealed class PedidosDoUsuario(LojaDbContext contexto, IUsuarioAtual usuario) : IPedidosDoUsuario
+{
+    public Task<PedidoDto?> ObterAsync(Guid pedidoId, CancellationToken cancellationToken) =>
+        contexto.Pedidos
+            .AsNoTracking()
+            .Where(pedido => pedido.Id == pedidoId && pedido.ClienteId == usuario.Id)
+            .Select(pedido => new PedidoDto(pedido.Id, pedido.Status.ToString(), pedido.Itens.Count))
+            .FirstOrDefaultAsync(cancellationToken);
+}
+```
+
+Todo endpoint que recebe id tem o teste do intruso: o usuário B pede o recurso do usuário A e recebe `404`. Id difícil de adivinhar (`Guid`) não substitui a conferência: ele vaza em link, log e tela compartilhada.
+
+Não faça: buscar só pelo id que veio na rota; `if` de dono do recurso no controller ou no handler; papel comparado por string espalhada (use política com nome); confiar no id que vem no corpo da requisição em vez da claim.
+
+## autorizacao-padrao
+
+O host nasce fechado: a política padrão exige login em tudo, e cada porta pública declara `AllowAnonymous` e entra numa lista que um teste confere (OWASP A01 e API5; Microsoft, *Require authenticated users*). Sem ela, esquecer um `[Authorize]` publica o endpoint e ninguém percebe.
+
+```csharp
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
+
+namespace Loja.Api.Infraestrutura;
+
+public static class AutorizacaoPadrao
+{
+    public const string AprovarPedido = "aprovar-pedido";
+    public const string GerenciarCatalogo = "gerenciar-catalogo";
+
+    public static IServiceCollection AddAutorizacaoPadrao(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(opcoes =>
+        {
+            opcoes.Authority = configuration["Autenticacao:Emissor"];
+            opcoes.Audience = configuration["Autenticacao:Audiencia"];
+            opcoes.TokenValidationParameters.ValidAlgorithms = [SecurityAlgorithms.RsaSha256];
+        });
+        services.AddAuthorizationBuilder()
+            .SetFallbackPolicy(new AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())
+            .AddPolicy(AprovarPedido, politica => politica.RequireAuthenticatedUser().RequireRole("gerente"))
+            .AddPolicy(GerenciarCatalogo, politica => politica.RequireAuthenticatedUser().RequireRole("catalogo"));
+        return services;
+    }
+}
+```
+
+O teste que impede porta esquecida (uma linha nova na lista é decisão, com motivo na revisão):
+
+```csharp
+using Microsoft.AspNetCore.Routing;
+
+namespace Loja.Api.Tests;
+
+public sealed class PortasPublicasTests(WebApplicationFactory<Program> fabrica) : IClassFixture<WebApplicationFactory<Program>>
+{
+    private static readonly string[] Publicas = ["HTTP: GET /api/catalogo/produtos/{id:guid} => ObterAsync"];
+
+    [Fact]
+    public async Task SoAListaRespondeSemLogin()
+    {
+        var politica = await fabrica.Services.GetRequiredService<IAuthorizationPolicyProvider>().GetFallbackPolicyAsync();
+        var semLogin = fabrica.Services.GetRequiredService<EndpointDataSource>().Endpoints
+            .Where(porta => porta.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+            .Select(porta => porta.DisplayName);
+
+        Assert.NotNull(politica);
+        Assert.Equivalent(Publicas, semLogin, strict: true);
+    }
+}
+```
+
+A chave de assinatura vem do provedor, pelo `Authority`; assinatura, emissor, público e validade já são conferidos por padrão, basta não desligar. A política com nome não herda a padrão: cada uma repete `RequireAuthenticatedUser()`. Com a política padrão ligada, rota que não existe e arquivo servido depois da autorização também respondem `401` (provado): `UseStaticFiles` fica antes. Entre serviços também há login (token de cliente ou papel IAM); a rede fechada é a segunda camada. Pacote: `Microsoft.AspNetCore.Authentication.JwtBearer`.
+
+Não faça: `[AllowAnonymous]` na classe (vence qualquer `[Authorize]` de dentro: ASP0026); ler quem é o usuário de cabeçalho (`X-User-Id`) ou do corpo; `ValidateAudience`, `ValidateLifetime` ou `RequireSignedTokens` em `false`; chave simétrica fixa no código; `catch` da verificação que devolve `true` (na dúvida, nega); OpenAPI, painel de jobs ou diagnóstico publicados sem política.
+
+## sessao-no-navegador
+
+Quando o navegador guarda a sessão, ela vai num cookie que o JavaScript não lê, e toda escrita confere o token antifalsificação (OWASP *Session Management* e *CSRF Prevention*). Token em `localStorage` sai no primeiro XSS.
+
+```csharp
+services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(opcoes =>
+{
+    opcoes.Cookie.Name = "__Host-loja";
+    opcoes.Cookie.HttpOnly = true;
+    opcoes.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+    opcoes.Cookie.SameSite = SameSiteMode.Lax;
+    opcoes.ExpireTimeSpan = TimeSpan.FromMinutes(30);
+});
+services.AddAntiforgery(opcoes => opcoes.HeaderName = "X-XSRF-TOKEN");
+```
+
+```csharp
+using Microsoft.AspNetCore.Antiforgery;
+
+namespace Loja.Api.Infraestrutura;
+
+public sealed class AntiforgeryFiltro(IAntiforgery antiforgery) : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next) =>
+        await antiforgery.IsRequestValidAsync(context.HttpContext)
+            ? await next(context)
+            : TypedResults.Problem("Recarregue a página e tente de novo.", statusCode: StatusCodes.Status400BadRequest);
+}
+```
+
+```csharp
+using Microsoft.AspNetCore.Antiforgery;
+
+namespace Loja.Api.Sessao;
+
+public static class SessaoEndpoints
+{
+    public static RouteHandlerBuilder MapTokenAntifalsificacao(this IEndpointRouteBuilder app) =>
+        app.MapGet("/api/sessao/token", Emitir).RequireAuthorization();
+
+    private static NoContent Emitir(IAntiforgery antiforgery, HttpContext contexto)
+    {
+        var token = antiforgery.GetAndStoreTokens(contexto).RequestToken!;
+        contexto.Response.Cookies.Append("XSRF-TOKEN", token, new CookieOptions { Secure = true, SameSite = SameSiteMode.Strict });
+        return TypedResults.NoContent();
+    }
+}
+```
+
+O filtro vai no grupo inteiro (`grupo.AddEndpointFilter<AntiforgeryFiltro>()`): `GET`, `HEAD`, `OPTIONS` e `TRACE` passam sem token. O Angular lê o cookie `XSRF-TOKEN` e devolve o cabeçalho `X-XSRF-TOKEN` sozinho nas escritas para o mesmo domínio. O prefixo `__Host-` faz o navegador recusar o cookie sem `Secure`, com `Domain` ou fora da raiz. Sem sessão, endpoint com `TypedResults` ou `[ApiController]` responde `401` no .NET 10; antes dele, e no endpoint que devolve texto solto, sai `302` para a tela de login (provado): trate em `opcoes.Events.OnRedirectToLogin`. API que só aceita `Authorization: Bearer` não precisa de antiforgery: o navegador não manda esse cabeçalho sozinho.
+
+Não faça: token de acesso ou de renovação em `localStorage`/`sessionStorage`; `SameSite=None` sem outro site que precise do cookie; escrita por `GET` (o antiforgery não confere); `Domain` amplo no cookie (o subdomínio esquecido passa a lê-lo).
+
+## cabecalhos-de-seguranca
+
+Regras que o navegador faz valer (W3C: *Content Security Policy*, *Referrer Policy*, *Permissions Policy*), num lugar só. A API não serve página, então nega tudo; o host da página libera só o que ela usa.
+
+```csharp
+namespace Loja.Api.Infraestrutura;
+
+public static class CabecalhosDeSeguranca
+{
+    public static IApplicationBuilder UseCabecalhosDeSeguranca(this IApplicationBuilder app) =>
+        app.Use(async (contexto, proximo) =>
+        {
+            contexto.Response.OnStarting(() =>
+            {
+                var cabecalhos = contexto.Response.Headers;
+                cabecalhos.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
+                cabecalhos.XContentTypeOptions = "nosniff";
+                cabecalhos["Referrer-Policy"] = "no-referrer";
+                cabecalhos["Permissions-Policy"] = "camera=(), geolocation=(), microphone=()";
+                return Task.CompletedTask;
+            });
+            await proximo(contexto);
+        });
+}
+```
+
+O `OnStarting` é de propósito: o `UseExceptionHandler` limpa os cabeçalhos já escritos, e a resposta de erro sairia sem proteção (provado).
+
+O front (nginx na frente do Angular):
+
+```nginx
+server {
+    listen 8080;
+    server_tokens off;
+    root /usr/share/nginx/html;
+
+    add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), geolocation=(), microphone=()" always;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+```
+
+Um `add_header` dentro de um `location` apaga todos os de cima naquele caminho (nginx): repita o bloco ou use `include`. Estreie com `Content-Security-Policy-Report-Only` e leia o console antes de valer. O `unsafe-inline` é só para estilo (o Angular injeta a folha de cada componente); com `ngCspNonce` ele sai. Limpo o relatório, acrescente `require-trusted-types-for 'script'; trusted-types angular`. HTML de verdade vindo de fora passa por sanitizador: `HtmlSanitizer` no .NET, `DOMPurify` no navegador.
+
+Não faça: `unsafe-inline` ou `unsafe-eval` em `script-src`; `bypassSecurityTrust*`, `[innerHTML]` ou `Html.Raw` com texto de fora; `AllowAnyOrigin`, ou `SetIsOriginAllowed(_ => true)` com credencial, no CORS; script de outro domínio sem `integrity` e versão fixa; `X-XSS-Protection` (abandonado).
+
+## template-seguro
+
+Template é código do projeto: escolhido por uma chave de lista fechada, compilado no build, e o que vem de fora entra só como dado, já escapado (OWASP *Server-Side Template Injection*; CWE-1336). O `HtmlRenderer` renderiza componente Razor fora de requisição, sem motor de texto em tempo de execução.
+
+```razor
+@namespace Loja.Infrastructure.Recibos
+@using System.Globalization
+@using Microsoft.AspNetCore.Components
+
+<h1>Recibo @Dados.Numero</h1>
+<p>Recebemos de @Dados.Cliente o valor de @Dados.Valor.ToString("C", CultureInfo.GetCultureInfo("pt-BR")).</p>
+
+@code {
+    [Parameter, EditorRequired]
+    public required DadosDoRecibo Dados { get; set; }
+}
+```
+
+```csharp
+using Microsoft.AspNetCore.Components;
+using Microsoft.AspNetCore.Components.Web;
+
+namespace Loja.Infrastructure.Recibos;
+
+public sealed class RenderizadorDeRecibo(HtmlRenderer renderizador) : IRenderizadorDeRecibo
+{
+    private static readonly Dictionary<ModeloDeRecibo, Type> Modelos = new()
+    {
+        [ModeloDeRecibo.Pagamento] = typeof(ReciboDePagamento),
+    };
+
+    public Task<string> RenderizarAsync(ModeloDeRecibo modelo, DadosDoRecibo dados) =>
+        renderizador.Dispatcher.InvokeAsync(async () =>
+        {
+            var parametros = ParameterView.FromDictionary(new Dictionary<string, object?> { ["Dados"] = dados });
+            var pagina = await renderizador.RenderComponentAsync(Modelos[modelo], parametros);
+            return pagina.ToHtmlString();
+        });
+}
+```
+
+Registro: `services.AddScoped<HtmlRenderer>();`. Quando o negócio precisa editar o texto, troque o motor por campos de lista fechada: o texto guardado não executa nada.
+
+```csharp
+using System.Text.Encodings.Web;
+using System.Text.RegularExpressions;
+
+namespace Loja.Application.Recibos;
+
+public static partial class TextoComCampos
+{
+    public static string Preencher(string texto, IReadOnlyDictionary<string, string> campos) =>
+        Campo().Replace(texto, achado => campos.TryGetValue(achado.Groups[1].Value, out var valor)
+            ? HtmlEncoder.Default.Encode(valor)
+            : throw new RegraDeNegocioException($"Campo desconhecido no texto: {achado.Groups[1].Value}"));
+
+    [GeneratedRegex(@"\{\{(\w{1,40})\}\}", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 200)]
+    private static partial Regex Campo();
+}
+```
+
+Quem edita tem papel próprio, a mudança fica registrada (quem, quando, o texto antes) e o HTML salvo passa pelo `HtmlSanitizer`. Virar PDF é outra porta: o motor que converte HTML busca imagem e arquivo por conta própria, então bloqueie rede e `file:` e rode num processo sem credencial.
+
+Não faça: `Template.Parse(textoDaRequisicao)`, `RunCompile` ou `RazorEngine` com texto que veio de fora ou do banco; nome do template montado com valor da requisição; passar entidade ou serviço ao template (passe um DTO só com o que ele mostra); rota de prévia aberta (`/preview`, `/render`), mesmo em homologação; destinatário e assunto de e-mail vindos do corpo.
+
+## comando-seguro
+
+Primeiro, uma biblioteca no lugar do comando. Sem alternativa: executável fixo, sem shell, cada argumento num item da lista, prazo e fim garantido (OWASP *OS Command Injection Defense*; CWE-78 e CWE-88).
+
+```csharp
+using System.Diagnostics;
+
+namespace Loja.Infrastructure.Comprovantes;
+
+public sealed class LeitorDePdf(IOptions<LeitorDePdfOptions> opcoes) : ILeitorDePdf
+{
+    private static readonly TimeSpan Prazo = TimeSpan.FromSeconds(20);
+
+    public async Task<string> ExtrairTextoAsync(string caminho, CancellationToken cancellationToken)
+    {
+        var inicio = new ProcessStartInfo(opcoes.Value.Executavel, ["-enc", "UTF-8", "--", caminho, "-"]) { RedirectStandardOutput = true };
+        using var limite = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limite.CancelAfter(Prazo);
+        using var processo = Process.Start(inicio) ?? throw new InvalidOperationException("O leitor de PDF não iniciou.");
+        try
+        {
+            var texto = await processo.StandardOutput.ReadToEndAsync(limite.Token);
+            await processo.WaitForExitAsync(limite.Token);
+            return processo.ExitCode == 0 ? texto : throw new RegraDeNegocioException("O PDF não pôde ser lido.");
+        }
+        catch (OperationCanceledException)
+        {
+            processo.Kill(entireProcessTree: true);
+            throw;
+        }
+    }
+}
+```
+
+O `--` encerra as opções: um arquivo chamado `-opw` continua sendo arquivo (provado com o `pdftotext`). `UseShellExecute` já é `false` no .NET atual; no .NET Framework, declare. O executável vem da configuração, com caminho completo.
+
+Não faça: `cmd /c`, `bash -c` ou `powershell -Command` com valor dentro; `Arguments` com texto interpolado; extensão ou opção escolhida pelo cliente sem lista fechada; processo sem prazo (um arquivo malicioso prende o servidor).
+
+## arquivo-seguro
+
+O servidor escolhe o nome, reconhece o tipo pelos primeiros bytes, limita o tamanho e guarda fora da pasta pública (OWASP *File Upload*; CWE-434 e CWE-22). Depois disso, o cliente só conhece o id.
+
+```csharp
+namespace Loja.Application.Comprovantes;
+
+public static class TipoDeArquivo
+{
+    private static readonly (string Extensao, byte[] Assinatura)[] Aceitos =
+    [
+        (".pdf", "%PDF-"u8.ToArray()),
+        (".png", [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+        (".jpg", [0xFF, 0xD8, 0xFF]),
+    ];
+
+    public static async Task<string?> ReconhecerAsync(Stream conteudo, CancellationToken cancellationToken)
+    {
+        var inicio = new byte[8];
+        var lidos = await conteudo.ReadAtLeastAsync(inicio, inicio.Length, throwOnEndOfStream: false, cancellationToken);
+        conteudo.Position = 0;
+        return Array.Find(Aceitos, tipo => inicio.AsSpan(0, lidos).StartsWith(tipo.Assinatura)).Extensao;
+    }
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Comprovantes;
+
+public sealed class ArmazenamentoDeComprovantes(IOptions<ArmazenamentoOptions> opcoes) : IArmazenamentoDeComprovantes
+{
+    private readonly string _pasta = Path.GetFullPath(opcoes.Value.Pasta);
+
+    public async Task<string> GuardarAsync(Stream conteudo, string extensao, CancellationToken cancellationToken)
+    {
+        var nome = $"{Guid.CreateVersion7():N}{extensao}";
+        await using var destino = new FileStream(CaminhoDe(nome), FileMode.CreateNew, FileAccess.Write);
+        await conteudo.CopyToAsync(destino, cancellationToken);
+        return nome;
+    }
+
+    public Stream Abrir(string nome) => File.OpenRead(CaminhoDe(nome));
+
+    private string CaminhoDe(string nome)
+    {
+        var caminho = Path.GetFullPath(nome, _pasta);
+        return caminho.StartsWith(_pasta + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            ? caminho
+            : throw new RegraDeNegocioException("Arquivo inválido.");
+    }
+}
+```
+
+No endpoint: `IFormFile`, `[RequestSizeLimit(5 * 1024 * 1024)]` (o padrão do Kestrel aceita 30 MB) e a mesma autorização do dono do pedido, para enviar e para baixar. O download sai com `TypedResults.File(conteudo, "application/octet-stream", "comprovante.pdf")`: vira anexo, não página. Na AWS, o arquivo vai para bucket com bloqueio público, e o link é assinado e curto. `ZipFile.ExtractToDirectory` já recusa caminho que sai da pasta; num laço próprio, confira cada item como o `CaminhoDe` e limite a soma descompactada. Arquivo que outra pessoa vai abrir passa por antivírus.
+
+Não faça: `arquivo.FileName` no caminho (guarde só para mostrar); confiar no `ContentType` do cliente; `Path.Combine(pasta, nome)` sem conferir o resultado (caminho absoluto descarta a pasta); guardar em `wwwroot`; aceitar `.svg`, `.html` ou `.xml` como imagem.
+
+## http-de-saida
+
+Quando a URL, o host ou o começo dela vem de fora, quem está na internet passa a usar o seu servidor para chegar à rede interna e à credencial da máquina em `169.254.169.254` (OWASP *SSRF Prevention*; CWE-918). A primeira escolha é não aceitar URL: receba um id e monte o caminho sobre um endereço fixo.
+
+```csharp
+namespace Loja.Infrastructure.Transportadoras;
+
+public sealed class RastreioClient(HttpClient http) : IRastreioClient
+{
+    public Task<RastreioDto?> ObterAsync(string codigo, CancellationToken cancellationToken) =>
+        http.GetFromJsonAsync<RastreioDto>($"rastreios/{Uri.EscapeDataString(codigo)}", cancellationToken);
+}
+```
+
+Quando o cliente precisa informar a URL (webhook, imagem por link), o bloqueio é na conexão, depois do DNS. A biblioteca da Microsoft faz isso (`Microsoft.Security.AntiSSRF`, licença MIT, .NET 8+ e .NET Framework):
+
+```csharp
+using Microsoft.Security.AntiSSRF;
+
+namespace Loja.Infrastructure.Http;
+
+public static class ClienteParaUrlDeFora
+{
+    public const string Nome = "url-de-fora";
+
+    public static IServiceCollection AddClienteParaUrlDeFora(this IServiceCollection services)
+    {
+        services.AddHttpClient(Nome, http => http.Timeout = TimeSpan.FromSeconds(10))
+            .ConfigurePrimaryHttpMessageHandler(() =>
+            {
+                var bloqueio = new AntiSSRFPolicy(PolicyConfigOptions.ExternalOnlyLatest).GetHandler();
+                bloqueio.AllowAutoRedirect = false;
+                return bloqueio;
+            });
+        return services;
+    }
+}
+```
+
+Provado com `127.0.0.1`, `localhost`, `10.0.0.1`, `169.254.169.254` e `[::ffff:127.0.0.1]`: todos recusados antes de sair um byte. Só `https` passa. Domínio conhecido: `URIValidator.InDomain(url, "parceiro.com.br")` antes da chamada. Na AWS, exija IMDSv2 com salto 1 e feche a saída no security group.
+
+Não faça: conferir a URL com `Contains`, `StartsWith` sem a barra final (`https://api.loja.com.atacante.net`) ou expressão regular; resolver o DNS, conferir o IP e depois chamar pelo nome (o DNS muda entre as duas); `BaseAddress` fixo achando que segura (uma URL absoluta o substitui); devolver ao cliente o corpo ou o erro da chamada; `ServerCertificateCustomValidationCallback` que aceita tudo.
+
+## webhook-assinado
+
+Porta aberta por necessidade: quem chama prova quem é pela assinatura do corpo cru, com carimbo de tempo, e o id do evento impede repetição (OWASP *Webhook Security*; formato do *Standard Webhooks*, usado também por provedores prontos).
+
+```csharp
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Loja.Api.Webhooks;
+
+public sealed class AssinaturaDeWebhook(IOptions<WebhookOptions> opcoes, TimeProvider relogio)
+{
+    private static readonly TimeSpan Tolerancia = TimeSpan.FromMinutes(5);
+
+    public bool Confere(IHeaderDictionary cabecalhos, ReadOnlySpan<byte> corpo)
+    {
+        var (id, carimbo) = (cabecalhos["webhook-id"].ToString(), cabecalhos["webhook-timestamp"].ToString());
+        if (id.Length == 0 || !long.TryParse(carimbo, CultureInfo.InvariantCulture, out var segundos) || !Recente(segundos))
+        {
+            return false;
+        }
+
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, Convert.FromBase64String(opcoes.Value.Segredo));
+        hmac.AppendData(Encoding.UTF8.GetBytes($"{id}.{carimbo}."));
+        hmac.AppendData(corpo);
+        var esperada = Encoding.ASCII.GetBytes("v1," + Convert.ToBase64String(hmac.GetHashAndReset()));
+        return cabecalhos["webhook-signature"].ToString().Split(' ')
+            .Any(assinatura => CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(assinatura), esperada));
+    }
+
+    private bool Recente(long segundos)
+    {
+        var agora = relogio.GetUtcNow().ToUnixTimeSeconds();
+        return segundos >= agora - Tolerancia.TotalSeconds && segundos <= agora + Tolerancia.TotalSeconds;
+    }
+}
+```
+
+```csharp
+namespace Loja.Api.Webhooks;
+
+public static class PagamentosWebhook
+{
+    private const int TamanhoMaximo = 64 * 1024;
+
+    public static RouteHandlerBuilder MapPagamentosWebhook(this IEndpointRouteBuilder app) =>
+        app.MapPost("/webhooks/pagamentos", ReceberAsync)
+            .AllowAnonymous()
+            .RequireRateLimiting(LimiteDeTaxa.PorUsuario)
+            .WithMetadata(new RequestSizeLimitAttribute(TamanhoMaximo));
+
+    private static async Task<Results<Accepted, UnauthorizedHttpResult>> ReceberAsync(
+        HttpRequest requisicao, AssinaturaDeWebhook assinatura, ISender sender, CancellationToken cancellationToken)
+    {
+        using var corpo = new MemoryStream();
+        await requisicao.Body.CopyToAsync(corpo, cancellationToken);
+        if (!assinatura.Confere(requisicao.Headers, corpo.GetBuffer().AsSpan(0, (int)corpo.Length)))
+        {
+            return TypedResults.Unauthorized();
+        }
+
+        await sender.Send(new RegistrarWebhookCommand(requisicao.Headers["webhook-id"].ToString(), corpo.ToArray()), cancellationToken);
+        return TypedResults.Accepted((string?)null);
+    }
+}
+```
+
+O comando grava o id do evento com índice único (seção outbox-e-inbox): repetido responde `202` e não faz nada. A lista de assinaturas existe para a troca de chave: durante a troca chegam a velha e a nova. O provedor tem formato próprio (Stripe, GitHub)? Use a biblioteca dele.
+
+Não faça: ler o corpo como objeto e serializar de novo para conferir (qualquer espaço muda a assinatura); `==` na comparação; confiar no IP de origem; aceitar o valor pago do corpo sem buscar o pagamento no provedor; segredo na URL.
+
+## segredos
+
+Credencial não fica no repositório: nem em `appsettings.json`, nem em `Dockerfile`, nem no pipeline. Ela entra em tempo de execução, e o código lê pela configuração de sempre (OWASP *Secrets Management*). Na AWS, o papel IAM substitui a chave de acesso; o que sobra (senha de banco, chave de terceiro) fica no Secrets Manager ou no Parameter Store.
+
+| Onde roda | De onde vem |
+|---|---|
+| sua máquina | `dotnet user-secrets set "Pagamento:Chave" "<valor>"`, guardado fora da pasta do projeto |
+| ECS | `secrets` da task definition: a variável `Pagamento__Chave` aponta para o ARN do segredo |
+| Lambda e EC2 | papel IAM que lê só aquele segredo, na subida, com cache |
+| GitHub Actions | OIDC que assume um papel; nenhuma chave guardada |
+
+```json
+"secrets": [{ "name": "Pagamento__Chave", "valueFrom": "arn:aws:secretsmanager:sa-east-1:<conta>:secret:loja/pagamento" }]
+```
+
+O tipo que carrega o segredo não o deixa sair em log nem em JSON:
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
+
+namespace Loja.Infrastructure.Pagamentos;
+
+public sealed class CredencialDePagamento
+{
+    [Required]
+    [JsonIgnore]
+    public required string Chave { get; init; }
+
+    public override string ToString() => $"{nameof(CredencialDePagamento)} {{ {nameof(Chave)} = *** }}";
+}
+```
+
+Vazou? A ordem é: 1) troque a credencial; 2) veja no CloudTrail se foi usada; 3) tire do código. Apagar do código primeiro não protege ninguém: ela continua no histórico do git e em cada clone. As chaves do Data Protection também são segredo: `PersistKeysToAWSSystemsManager("/loja/data-protection")` (pacote `Amazon.AspNetCore.DataProtection.SSM`) guarda cifrado; `PersistKeysToFileSystem` ou `PersistKeysToDbContext` sozinhos guardam em texto claro. Um usuário de banco por aplicação, só com o que ela usa; migração roda com outro, no pipeline.
+
+Não faça: segredo com valor de exemplo que funciona; `.env` no repositório; a mesma senha em dois sistemas; registrar a cadeia de conexão ou o objeto de configuração inteiro no log; endpoint que mostra variáveis de ambiente.
+
+## criptografia
+
+Escolha pelo que você precisa, não pelo algoritmo (OWASP *Password Storage* e *Cryptographic Storage*):
+
+| Preciso de | Uso |
+|---|---|
+| guardar senha | `PasswordHasher<T>` com 220 mil iterações (PBKDF2-HMAC-SHA512), ou Argon2id (19 MiB, 2 iterações) |
+| convite, link, código, chave de API | `RandomNumberGenerator`; no banco, só o SHA-256 dele |
+| valor que a própria aplicação lê de volta | `IDataProtector` com finalidade no nome |
+| dado cifrado por anos ou entre sistemas | AES-GCM com nonce novo por mensagem e chave do KMS |
+| provar que não mudou | HMAC-SHA256 e `CryptographicOperations.FixedTimeEquals` |
+
+```csharp
+using System.Security.Cryptography;
+
+namespace Loja.Application.Convites;
+
+public sealed record TokenDeConvite(string Valor, byte[] Resumo)
+{
+    public static TokenDeConvite Gerar()
+    {
+        var valor = RandomNumberGenerator.GetHexString(64, lowercase: true);
+        return new TokenDeConvite(valor, ResumoDe(valor));
+    }
+
+    public static byte[] ResumoDe(string valor) => SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(valor));
+}
+```
+
+O `Valor` vai no link e não é guardado; o banco guarda o `Resumo`, com validade e uso único. A busca é pelo resumo: quem copiar a tabela não tem nenhum convite. Senha: `services.Configure<PasswordHasherOptions>(opcoes => opcoes.IterationCount = 220_000);` (o padrão do .NET é 100 mil). No login, `SuccessRehashNeeded` manda gravar de novo: é assim que a base antiga migra.
+
+Não faça: `Random` ou `Guid` como segredo; MD5, SHA-1 ou SHA-256 puro em senha; AES em ECB, ou CBC sem HMAC; nonce ou IV fixo; chave derivada de texto do código; algoritmo próprio; exigir maiúscula e símbolo na senha (OWASP e NIST pedem tamanho e conferência contra senha vazada).
+
+## desserializacao-segura
+
+O tipo é decidido pelo código, nunca pelo dado: `System.Text.Json` para um tipo fechado, e polimorfismo com a lista de derivados declarada (OWASP *Deserialization*; CWE-502).
+
+```csharp
+using System.Text.Json.Serialization;
+
+namespace Loja.Contratos.Pagamentos;
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "tipo")]
+[JsonDerivedType(typeof(PagamentoComPix), "pix")]
+[JsonDerivedType(typeof(PagamentoComCartao), "cartao")]
+public abstract record NovoPagamento(decimal Valor);
+```
+
+`tipo` fora da lista responde `400`. Sem `tipo` nenhum, o `System.Text.Json` lança `NotSupportedException` e a API responde `500` (provado): traduza para `400` no tratador de exceções. XML sem DTD e com teto:
+
+```csharp
+using System.Xml;
+using System.Xml.Linq;
+
+namespace Loja.Infrastructure.Notas;
+
+public static class LeitorDeXml
+{
+    private static readonly XmlReaderSettings Configuracao = new()
+    {
+        Async = true,
+        DtdProcessing = DtdProcessing.Prohibit,
+        XmlResolver = null,
+        MaxCharactersInDocument = 5_000_000,
+    };
+
+    public static async Task<XDocument> LerAsync(Stream conteudo, CancellationToken cancellationToken)
+    {
+        using var leitor = XmlReader.Create(conteudo, Configuracao);
+        return await XDocument.LoadAsync(leitor, LoadOptions.None, cancellationToken);
+    }
+}
+```
+
+Não faça: `BinaryFormatter`, `NetDataContractSerializer`, `SoapFormatter` ou `LosFormatter` (não há modo seguro; o `BinaryFormatter` saiu do .NET 9); `TypeNameHandling` diferente de `None` no Newtonsoft; `Type.GetType` com nome que veio na mensagem; `DtdProcessing.Parse`; `yaml.load` ou `pickle` no Python.
 
 ## hub
 
@@ -1971,6 +2573,7 @@ public interface IPedidosCliente
 ```csharp
 namespace Loja.Api.TempoReal;
 
+[Authorize]
 public sealed class PedidosHub : Hub<IPedidosCliente>
 {
 }
@@ -1978,7 +2581,7 @@ public sealed class PedidosHub : Hub<IPedidosCliente>
 
 Envio de fora do hub: `IHubContext<PedidosHub, IPedidosCliente>` injetado → `hub.Clients.Group($"pedido-{id}").PedidoAtualizado(id, status)`.
 
-Não faça: `Clients.All.SendAsync("NomeEmString", ...)`; regra de negócio no hub; estado em campo do hub (a instância é descartada a cada chamada).
+Não faça: hub sem `[Authorize]`; entrar num grupo (`AddToGroupAsync`) com id que o cliente mandou sem conferir de quem é; `Clients.All.SendAsync("NomeEmString", ...)`; regra de negócio no hub; estado em campo do hub (a instância é descartada a cada chamada).
 
 ## mapeamento
 
@@ -2053,6 +2656,7 @@ builder.Services.AddApi();
 var app = builder.Build();
 app.UsePipelineDaApi();
 app.MapPedidos();
+app.MapCatalogo();
 app.Run();
 ```
 
@@ -2074,9 +2678,9 @@ public sealed class AprovarPedidoCommandHandlerTests
         var relogio = new FakeTimeProvider(new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero));
         var pedido = Pedido.Abrir(Guid.NewGuid(), relogio.GetUtcNow());
         var repositorio = new PedidoRepositoryEmMemoria(pedido);
-        var handler = new AprovarPedidoCommandHandler(repositorio, repositorio, relogio);
+        var handler = new AprovarPedidoCommandHandler(repositorio, repositorio, new UsuarioFixo(Guid.NewGuid()), relogio);
 
-        var resultado = await handler.Handle(new AprovarPedidoCommand(pedido.Id, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        var resultado = await handler.Handle(new AprovarPedidoCommand(pedido.Id), TestContext.Current.CancellationToken);
 
         Assert.True(resultado.Sucesso);
         Assert.Equal(StatusPedido.Aprovado, pedido.Status);
@@ -2092,27 +2696,65 @@ Dublê de teste: classe pequena em memória que implementa a interface (ou a bib
 API de verdade em memória (`WebApplicationFactory`), banco de teste (Testcontainers ou o que o repositório usa), só pela fronteira HTTP.
 
 ```csharp
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.TestHost;
+
 namespace Loja.Api.Tests;
 
 public sealed class PedidosApiTests(WebApplicationFactory<Program> fabrica) : IClassFixture<WebApplicationFactory<Program>>
 {
+    private readonly string _aprovacao = $"/api/pedidos/{Guid.NewGuid()}/aprovacao";
+
     [Fact]
     [Trait("Criterio", "C2")]
     public async Task Aprovar_PedidoInexistente_Retorna422()
     {
-        var cliente = fabrica.CreateClient();
+        var gerente = fabrica.WithWebHostBuilder(host => host.ConfigureTestServices(servicos => servicos
+            .AddAuthentication(GerenteDeTeste.Esquema)
+            .AddScheme<AuthenticationSchemeOptions, GerenteDeTeste>(GerenteDeTeste.Esquema, null))).CreateClient();
 
-        var resposta = await cliente.PostAsJsonAsync(
-            $"/api/pedidos/{Guid.NewGuid()}/aprovacao", new { AprovadorId = Guid.NewGuid() }, TestContext.Current.CancellationToken);
+        var resposta = await gerente.PostAsync(_aprovacao, null, TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.UnprocessableEntity, resposta.StatusCode);
+    }
+
+    [Fact]
+    [Trait("Criterio", "C3")]
+    public async Task Aprovar_SemLogin_Retorna401()
+    {
+        var resposta = await fabrica.CreateClient().PostAsync(_aprovacao, null, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, resposta.StatusCode);
+    }
+}
+```
+
+O login de teste entra só no projeto de teste, como um esquema de autenticação (Microsoft, *Mock authentication*); o teste sem login usa o esquema de verdade:
+
+```csharp
+using System.Text.Encodings.Web;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Extensions.Logging;
+
+namespace Loja.Api.Tests;
+
+public sealed class GerenteDeTeste(IOptionsMonitor<AuthenticationSchemeOptions> opcoes, ILoggerFactory logs, UrlEncoder codificador)
+    : AuthenticationHandler<AuthenticationSchemeOptions>(opcoes, logs, codificador)
+{
+    public const string Esquema = "GerenteDeTeste";
+
+    protected override Task<AuthenticateResult> HandleAuthenticateAsync()
+    {
+        Claim[] claims = [new(ClaimTypes.NameIdentifier, Guid.NewGuid().ToString()), new(ClaimTypes.Role, "gerente")];
+        var gerente = new ClaimsPrincipal(new ClaimsIdentity(claims, Esquema));
+        return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(gerente, Esquema)));
     }
 }
 ```
 
 Com top-level statements, a API expõe `public partial class Program` para a fábrica; marque-a com `[ExcludeFromCodeCoverage]` (o validador entende).
 
-Não faça: provedor em memória do EF para testar consulta (traduz diferente do banco real); teste que depende da ordem de outro; chamar o handler direto (isso é teste unitário); chamada que aceita token sem `TestContext.Current.CancellationToken` (xUnit v3: xUnit1051).
+Não faça: endpoint novo sem o teste de `401` (sem login) e, quando recebe id, o do intruso (`404`); desligar a autorização no ambiente de teste; provedor em memória do EF para testar consulta (traduz diferente do banco real); teste que depende da ordem de outro; chamar o handler direto (isso é teste unitário); chamada que aceita token sem `TestContext.Current.CancellationToken` (xUnit v3: xUnit1051).
 
 ## teste-contagem-consultas
 

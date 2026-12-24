@@ -425,17 +425,10 @@ if topologia_json.exists():
         falhar("topologia-repos.md preservado não pode estar vazio")
 
 execucao = plan.get("modelos", {}).get("execucao", {})
-execucao_esperada = {"paralelismo": 4, "chars_por_token_estimado": 3,
-                     "chars_por_evento_estimado": 1000,
-                     "saida_tokens_maximo_particao": 12000}
+execucao_esperada = dict(contrato.EXECUCAO_ESPERADA)
 if execucao != execucao_esperada:
-    falhar("execução deve publicar somente paralelismo 4 e estimativa de 3 chars por token")
-contextos_tier = {
-    "forte": (120000, 150000),
-    "medio": (120000, 150000),
-    "economico": (120000, 150000),
-    "deterministico": (0, 0),
-}
+    falhar(f"execução deve publicar exatamente {execucao_esperada}")
+contextos_tier = dict(contrato.CONTEXTO_TOKENS_POR_TIER)
 modelos_tier = dict(contrato.MODELOS_POR_TIER)
 tiers_publicados = plan.get("modelos", {}).get("tiers", {})
 if set(tiers_publicados) != set(contextos_tier):
@@ -449,10 +442,8 @@ for tier, dados in tiers_publicados.items():
     if "lote" in dados or "contexto_chars_particao" in dados:
         falhar(f"tier {tier} publicou campos legados de lote ou contexto em chars")
 excepcional = plan.get("modelos", {}).get("escalonamento_excepcional")
-if excepcional != {"agente": "mapear-excepcional", "modelo": "claude-opus-5",
-                    "acionamento": "somente-escalonamento-sonnet", "concorrente": False,
-                    "contexto_tokens_alvo": 120000, "contexto_tokens_maximo": 150000}:
-    falhar("escalonamento excepcional deve publicar mapear-excepcional/Opus e orçamento 120k/150k")
+if excepcional != dict(contrato.EXCEPCIONAL_ESPERADO):
+    falhar("escalonamento excepcional deve publicar mapear-excepcional/Opus e o orçamento do contrato")
 
 nos = lista(catalogo_ast, "nos", "catalogo")
 itens = lista(plan, "itens", "plano")
@@ -544,19 +535,19 @@ if not isinstance(simbolos_tocados, list) or not all(isinstance(x, str) for x in
 if any(simbolo not in nos_por_id for simbolo in simbolos_tocados):
     falhar("deriva publicou símbolo tocado fora do catálogo atual")
 
-campos_contexto = {
-    "simbolo", "hash", "direcao", "tipo_aresta", "peso", "origem", "motivo",
-}
+campos_contexto = set(contrato.CAMPOS_CONTEXTO_RELACIONADO)
 def validar_contexto_relacionado(valor, origem):
     if not isinstance(valor, list):
         falhar(f"{origem} deve ser lista")
     for indice, contexto in enumerate(valor):
         item = f"{origem}[{indice}]"
         if not isinstance(contexto, dict) or set(contexto) != campos_contexto:
-            falhar(f"{item} deve conter exatamente os sete campos de contexto")
+            falhar(f"{item} deve conter exatamente os campos {sorted(campos_contexto)}")
         for campo in ("simbolo", "hash", "tipo_aresta", "origem", "motivo"):
             if not isinstance(contexto[campo], str) or not contexto[campo].strip():
                 falhar(f"{item}.{campo} deve ser texto não vazio")
+        if not isinstance(contexto.get("resumo_vizinho"), str):
+            falhar(f"{item}.resumo_vizinho deve ser texto, vazio quando não há leitura")
         if contexto["direcao"] not in {"entrada", "saida"}:
             falhar(f"{item}.direcao deve ser entrada ou saida")
         if isinstance(contexto["peso"], bool) or not isinstance(contexto["peso"], (int, float)):
@@ -617,15 +608,12 @@ for item in itens:
 
 modelos = plan.get("modelos", {})
 execucao = modelos.get("execucao", {})
-execucao_esperada = {"paralelismo": 4, "chars_por_token_estimado": 3,
-                     "chars_por_evento_estimado": 1000,
-                     "saida_tokens_maximo_particao": 12000}
+execucao_esperada = dict(contrato.EXECUCAO_ESPERADA)
 if execucao != execucao_esperada:
     falhar("configuração de execução diverge do contrato de paralelismo e estimativa em tokens")
 contextos = {
-    "forte": (120000, 150000),
-    "medio": (120000, 150000),
-    "economico": (120000, 150000),
+    tier: valor for tier, valor in contrato.CONTEXTO_TOKENS_POR_TIER.items()
+    if tier != "deterministico"
 }
 for tier, (alvo, maximo) in contextos.items():
     dados_tier = modelos.get("tiers", {}).get(tier, {})
@@ -1168,5 +1156,6 @@ if [ "${SEM_POWER:-0}" != "1" ] && [ -f "$AQUI/instalar-power.sh" ]; then
 fi
 
 etapa "instalação concluída"
+echo "segurança, uma vez por mês: python .harness/seguranca.py --atualizar   (varredura: /seguranca)"
 echo "ok. git status deve estar limpo:"
 git -C "$REPO" status --short | head -5

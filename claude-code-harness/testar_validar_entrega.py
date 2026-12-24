@@ -2992,18 +2992,121 @@ def contrato_de_erro_do_plano() -> None:
         shutil.rmtree(raiz, ignore_errors=True)
 
 
-if __name__ == "__main__":
-    leitores()
-    etapa_com_git()
-    lista_autorizada()
-    codigo_executavel()
-    executar_simulado()
-    direcionados()
-    consultas_do_banco()
-    chave_unica_sob_filtro()
-    contrato_de_erro_do_plano()
-    regras_arquitetura()
-    arvore_de_trabalhos()
-    integracao_dotnet()
+def seguranca_da_mudanca(casa: Path) -> None:
+    print("\n=== segurança no fluxo do validador: base vencida, falha nova, adiada, a confirmar e desligada")
+    import argparse
+    import io
+    from contextlib import redirect_stdout
+    spec = importlib.util.spec_from_file_location("validar_entrega", NUCLEO / "validar_entrega.py")
+    v = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(v)
+    raiz = Path(tempfile.mkdtemp(prefix="validar-seg-"))
+    estado = casa / "harness" / "seguranca" / "estado.json"
+    em_dia = estado.read_text(encoding="utf-8")
+    try:
+        pasta, trabalho = raiz / ".harness", raiz / ".harness" / "trabalhos" / "t.md"
+        trabalho.parent.mkdir(parents=True)
+        controller, selo = "src/Loja.Api/RecibosController.cs", "src/Loja.Api/Selo.cs"
+        cabeca = ("using Microsoft.AspNetCore.Authorization;\nusing Microsoft.AspNetCore.Mvc;\nnamespace Loja.Api;\n[ApiController]\n[Route(\"api/recibos\")]\n[Authorize]\n"
+                  "public sealed class RecibosController(LojaDb db) : ControllerBase\n{\n")
+        for rel, texto in (("src/Loja.Api/Loja.Api.csproj", '<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'),
+                           (controller, cabeca + "    [HttpGet]\n    public IActionResult Situacao() => Ok();\n}\n"), (selo, "namespace Loja.Api;\npublic static class Selo { }\n")):
+            (raiz / rel).parent.mkdir(parents=True, exist_ok=True)
+            (raiz / rel).write_text(texto, encoding="utf-8")
+        for comando in (["git", "init", "-q"], ["git", "add", "src"], ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+            subprocess.run(comando, cwd=raiz, check=True, **UTF8)
+        v.detectar_pilha = lambda *a, **k: "dotnet"
+        v.checar_ambiente = lambda *a, **k: None
+        v.build_dotnet = lambda *a, **k: []
+        v.fora_do_escopo = lambda *a, **k: []
+        v.testes_dotnet = lambda *a, **k: ([], 1, None)
+        v.testes_direcionados = lambda *a, **k: None
+        v.etapa_estrutura = lambda *a, **k: ([], [])
+        v.etapa_estilo = lambda *a, **k: ([], [])
+        v.etapa_consultas = lambda *a, **k: ([], [], [], [])
+
+        def plano(extra: str = "") -> None:
+            trabalho.write_text(f"veredito: aprovado\n\n## Arquivos autorizados\n- `{controller}`\n- `{selo}`\n\n## Contrato de erro\n- formato: ProblemDetails\n- campo: `errors[campo]`\n"
+                                f"- código: `RECIBO_INVALIDO`\n- status: 422\n- front: destaca o campo\n{extra}", encoding="utf-8")
+
+        def validar(fechamento: bool = False) -> tuple[int, str]:
+            (pasta / "trabalhos/t.rodadas.json").unlink(missing_ok=True)
+            saida = io.StringIO()
+            with redirect_stdout(saida):
+                codigo = v.executar(argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None, sem_cobertura=True, fechamento=fechamento))
+            return codigo, saida.getvalue()
+
+        plano()
+        estado.write_text(json.dumps({"atualizado_em": "2020-01-15"}), encoding="utf-8")
+        try:
+            v._cascata(argparse.Namespace(raiz=str(raiz), trabalho="t", unidade="u", nova_unidade=True, meta=None, sem_cobertura=True, fechamento=False))
+            motivo = ""
+        except v.Ambiente as exc:
+            motivo = str(exc)
+        checar("base vencida: para antes de tudo, com o comando", "ATUALIZAR LISTA DE FRAGILIDADES" in motivo and "seguranca.py --atualizar" in motivo, motivo)
+        checar("e não conta rodada", not (pasta / "trabalhos/t.rodadas.json").exists())
+        estado.write_text(em_dia, encoding="utf-8")
+
+        (raiz / selo).write_text("using System.Security.Cryptography;\nnamespace Loja.Api;\npublic static class Selo { public static byte[] Novo() { using var des = DES.Create(); return des.Key; } }\n", encoding="utf-8")
+        codigo, saida = validar()
+        checar("falha nova provada reprova com a saída 6, com regra, CWE, conserto e exemplo",
+               codigo == 6 and "cripto-fraca, CWE-" in saida and "Conserto:" in saida and "harness_exemplo criptografia" in saida, f"{codigo} {saida[-900:]}")
+        plano(f"\n## Exceções estruturais\n- `{selo}` — regra-adiada:cripto-fraca — integração antiga — decisão: Ana 2026-12-24\n")
+        codigo, saida = validar()
+        checar("adiada por uma pessoa no trabalho: passa e fica escrito", codigo == 0 and "adiada por decisão humana" in saida and selo in saida, f"{codigo} {saida[-700:]}")
+        subprocess.run(["git", "checkout", "-q", "--", selo], cwd=raiz, check=True, **UTF8)
+
+        plano()
+        (raiz / controller).write_text(cabeca + '    [HttpGet("{id:int}")]\n    public async Task<IActionResult> Obter(int id) => Ok(await db.Recibos.FirstOrDefaultAsync(r => r.Id == id));\n}\n', encoding="utf-8")
+        codigo, saida = validar()
+        chave = next((x.split(" ")[1] for x in saida.splitlines() if x.startswith("- ") and "objeto-sem-dono" in x), "")
+        checar("dúvida (id sem conferir o dono): a rodada passa e a pergunta sai com a chave", codigo == 0 and "SEGURANÇA A CONFIRMAR (1)" in saida and len(chave) == 10, f"{codigo} {saida[-900:]}")
+        checar("no fechamento, dúvida sem resposta reprova com a saída 8", validar(True)[0] == 8)
+        plano(f"\n## Segurança\n- {chave}: ok\n")
+        checar("resposta sem prova não vale", validar(True)[0] == 8)
+        plano(f"\n## Segurança\n- `{chave}`: recibo é público por contrato (docs/recibo.md:12), sem dado do cliente\n")
+        codigo, saida = validar(True)
+        checar("respondida com prova: fecha e registra a conclusão", codigo == 0 and "1 conclusão(ões)" in saida, f"{codigo} {saida[-700:]}")
+        plano()
+        codigo, saida = validar(True)
+        checar("registrada, não volta a perguntar enquanto o trecho não muda", codigo == 0 and "SEGURANÇA A CONFIRMAR" not in saida, f"{codigo} {saida[-700:]}")
+
+        (raiz / selo).write_text("using System.Security.Cryptography;\nnamespace Loja.Api;\npublic static class Selo { public static byte[] Novo() { using var des = DES.Create(); return des.Key; } }\n", encoding="utf-8")
+        (pasta / "validacao.json").write_text('{"seguranca": false}', encoding="utf-8")
+        codigo, saida = validar()
+        checar("desligada em validacao.json: não confere e diz que está desligada", codigo == 0 and "segurança: desligada" in saida, f"{codigo} {saida[-500:]}")
+    finally:
+        estado.write_text(em_dia, encoding="utf-8")
+        shutil.rmtree(raiz, ignore_errors=True)
+
+
+def main() -> int:
+    """A pasta pessoal do harness é trocada por uma temporária com a base em dia: nada da máquina é lido nem escrito."""
+    from datetime import date
+    sys.path.insert(0, str(NUCLEO))
+    casa = Path(tempfile.mkdtemp(prefix="validar-casa-"))
+    os.environ["HARNESS_HOME"] = str(casa)
+    (casa / "harness" / "seguranca").mkdir(parents=True)
+    (casa / "harness" / "seguranca" / "estado.json").write_text(json.dumps({"atualizado_em": date.today().isoformat()}), encoding="utf-8")
+    try:
+        leitores()
+        etapa_com_git()
+        lista_autorizada()
+        codigo_executavel()
+        executar_simulado()
+        direcionados()
+        consultas_do_banco()
+        chave_unica_sob_filtro()
+        contrato_de_erro_do_plano()
+        seguranca_da_mudanca(casa)
+        regras_arquitetura()
+        arvore_de_trabalhos()
+        integracao_dotnet()
+    finally:
+        shutil.rmtree(casa, ignore_errors=True)
     print(f"\nfalhas: {falhas}")
-    raise SystemExit(1 if falhas else 0)
+    return 1 if falhas else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -36,6 +36,7 @@ def carregar_com_stub(kiro_home: Path):
     servidor.fastmcp = fastmcp
     modulo_mcp.server = servidor
     sys.modules.update({"mcp": modulo_mcp, "mcp.server": servidor, "mcp.server.fastmcp": fastmcp})
+    os.environ.pop("HARNESS_HOME", None)  # a da máquina de quem roda a suíte venceria a pasta do teste
     os.environ["KIRO_HOME"] = str(kiro_home)
     spec = importlib.util.spec_from_file_location("mcp_harness_teste", ALVO)
     modulo = importlib.util.module_from_spec(spec)
@@ -159,6 +160,30 @@ def main() -> int:
         print("\n=== cortar (já existia, verificando que segue anunciando)")
         cortado = m.cortar("x" * (m.MAX + 500))
         checar("truncamento se anuncia", "cortado:" in cortado and "refine" in cortado)
+
+        print("\n=== segurança: pedido do mês e consulta pela base local")
+        import asyncio
+        import shutil
+        from datetime import date
+        estado = kiro / "harness" / "seguranca" / "estado.json"
+        seguro = Path(tmp) / "repo-seguro"
+        shutil.copytree(ALVO.parent, seguro / ".harness", ignore=shutil.ignore_patterns("__pycache__"))
+        (seguro / ".harness" / "catalogo.json").write_text(json.dumps(catalogo("seguro")), encoding="utf-8")
+        pedido = asyncio.run(m.harness_preflight(raiz=str(seguro)))
+        checar("base nunca baixada: o preflight pede a atualização, com o comando", "ATUALIZAR LISTA DE FRAGILIDADES DE CÓDIGO E CVEs" in pedido and "seguranca.py --atualizar" in pedido)
+        estado.parent.mkdir(parents=True)
+        estado.write_text(json.dumps({"atualizado_em": date.today().isoformat()}), encoding="utf-8")
+        checar("base do mês: o preflight não pede", "ATUALIZAR LISTA" not in asyncio.run(m.harness_preflight(raiz=str(seguro))))
+        inteiro = (seguro / ".harness" / "base_seguranca.py").read_text(encoding="utf-8")
+        (seguro / ".harness" / "base_seguranca.py").write_text("def pendencia(:\n", encoding="utf-8")
+        checar("módulo com defeito: o preflight sai inteiro e diz que não conferiu", "situação não conferida (SyntaxError" in asyncio.run(m.harness_preflight(raiz=str(seguro))))
+        (seguro / ".harness" / "base_seguranca.py").write_text(inteiro, encoding="utf-8")
+        checar("tema em palavras devolve regra, conserto e exemplo", all(x in m.harness_seguranca("upload", raiz=str(seguro)) for x in ("upload-sem-controle", "Conserto:", "harness_exemplo arquivo-seguro")))
+        checar("regra pelo nome", "CWE-1336" in m.harness_seguranca("template-de-entrada", raiz=str(seguro)))
+        checar("sem assunto: situação da base e a lista de regras", all(x in m.harness_seguranca(raiz=str(seguro)) for x in ("situação: em dia", "Regras: ", "sql-concatenado")))
+        checar("pacote sem base baixada: ensina o comando em vez de dizer que não há falha", "--atualizar" in m.harness_seguranca("NuGet/Newtonsoft.Json@12.0.1", raiz=str(seguro)))
+        for apelido, secao in (("ssti", "template-seguro"), ("webhook", "webhook-assinado"), ("idor", "autorizacao"), ("ssrf", "http-de-saida"), ("senha", "criptografia")):
+            checar(f"harness_exemplo {apelido} → {secao}", f"## {secao}" in m.harness_exemplo(apelido, raiz=str(seguro)))
 
         print("\n=== raiz fixada por outro agente (B4)")
         import asyncio
@@ -304,7 +329,7 @@ def main() -> int:
             escritoras = {"harness_gravar_eventos", "harness_curar_aresta", "harness_aprovar_padrao"}
             de_estado = {"harness_usar", "harness_preflight"}
             leitura = set(real) - escritoras - de_estado
-            checar("31 ferramentas publicadas", len(real) == 31)
+            checar("32 ferramentas publicadas", len(real) == 32)
             checar("leitura pura marcada read-only (paraleliza no cliente)",
                    all(real[n]["readOnlyHint"] is True for n in leitura))
             checar("escritoras e as que fixam a raiz ficam sequenciais",

@@ -65,13 +65,15 @@ Este pacote não precisa do repositório git: tudo o que os instaladores usam es
 
 ## Regras recomendadas
 
-Com `-Quem` (ou `--quem`), o instalador registra em seu nome as 8 regras de arquitetura de
+Com `-Quem` (ou `--quem`), o instalador registra em seu nome as {regras} regras de arquitetura de
 `harness-core/regras-recomendadas.json`: o token de cancelamento chega até o I/O, SQL nunca é
-montado com valor, transação manual fica dentro da estratégia de retry, e nada de `.Result`/`.Wait()`,
-de `catch` silencioso, de `Task.Run` solto, de `new HttpClient()` nem de commit + publicação sem
-outbox. Todas no regime **não piora**: arquivo novo cumpre inteiro; arquivo existente que a tarefa
-tocar não pode aumentar as ocorrências (o legado não trava ninguém). Regra já registrada, ativa ou
-desativada, nunca é sobrescrita; `-SemRegras` (ou `--sem-regras`) pula.
+montado com valor, transação manual fica dentro da estratégia de retry, nada de `.Result`/`.Wait()`,
+de `catch` silencioso, de `Task.Run` solto, de `new HttpClient()`, de commit + publicação sem outbox,
+de processo que só existe em memória nem de ler, decidir e gravar; pipeline na ordem da Microsoft,
+limite de taxa com `429` e telemetria criada uma vez. Todas no regime **não piora**: arquivo novo
+cumpre inteiro; arquivo existente que a tarefa tocar não pode aumentar as ocorrências (o legado não
+trava ninguém). Regra já registrada, ativa ou desativada, nunca é sobrescrita; `-SemRegras` (ou
+`--sem-regras`) pula.
 
 - ver as regras: `python .harness/arquitetura.py --regras`
 - desligar uma: `python .harness/arquitetura.py --desativar-regra <id> --quem "Seu Nome"`
@@ -80,7 +82,29 @@ desativada, nunca é sobrescrita; `-SemRegras` (ou `--sem-regras`) pula.
 O instalador também mostra o trecho de `.editorconfig` com os analisadores do .NET que cobrem o
 mesmo terreno no build (CA2016, CA1068, CA1849, CA2100, CA2254, xUnit1051); aplicar é decisão do time.
 
-## Atualizar
+## Segurança: a lista do mês e a varredura
+
+A máquina guarda uma base local de CVEs e fragilidades (OSV, CISA KEV, EPSS, MITRE CWE, OWASP, W3C e
+fim de suporte), uma só para todos os repositórios. Do dia 1 de cada mês em diante, o harness pede a
+atualização antes de escrever código. Ela só baixa arquivo público; nada da máquina é enviado.
+
+- atualizar, uma vez por mês:
+
+      python C:\\meusAgents\\harness-core\\seguranca.py --atualizar
+
+- varrer todos os repositórios raiz de uma pasta (worktree, pasta `wts` e segundo clone ficam de fora),
+  com aviso na tela a cada falha crítica e um relatório no fim:
+
+      python C:\\meusAgents\\harness-core\\seguranca.py --pasta C:\\Repo
+
+- com o agente lendo o código atrás do que o programa não vê: `/seguranca C:\\Repo`, no Claude Code ou no Kiro.
+
+A varredura não precisa do harness instalado nos repositórios e não altera nada neles; só precisa das
+dependências (`python -m pip install -r C:\\meusAgents\\harness-core\\requirements.txt`). O relatório fica
+na sua pasta pessoal, legível só por você, e o caminho sai no fim da varredura. É confidencial: não vai
+para commit, PR nem ticket.
+
+## Atualizar o harness
 
 Descompacte a versão nova por cima (ou em outra pasta) e rode a instalação de novo. O núcleo
 só sobe de versão, nunca rebaixa, e o conhecimento humano de `.harness/` é preservado.
@@ -127,7 +151,8 @@ def empacotar(saida: Path) -> Path:
     saida.mkdir(parents=True, exist_ok=True)
     destino = saida / nome
     manifesto = "".join(f"{sha256(p)}  {p.relative_to(RAIZ).as_posix()}\n" for p in arquivos)
-    leia_me = LEIA_ME.format(versao=versao, quando=f"{agora:%Y-%m-%d %H:%M}", commit=commit,
+    regras = len(json.loads((RAIZ / "harness-core" / "regras-recomendadas.json").read_text(encoding="utf-8"))["regras"])
+    leia_me = LEIA_ME.format(versao=versao, regras=regras, quando=f"{agora:%Y-%m-%d %H:%M}", commit=commit,
                              sujo=" com alterações locais ainda não commitadas" if sujo else "")
     with zipfile.ZipFile(destino, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr("LEIA-ME.md", leia_me)

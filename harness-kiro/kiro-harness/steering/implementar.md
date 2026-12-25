@@ -59,6 +59,8 @@ Alternativa declarada: sem a MCP do harness na sessão, diga isso em uma linha e
 Quando tudo estiver completo, altere para `veredito: concluido` e registre:
 `bastão: o que ficou pronto | o que falta | o que foi explicitamente pulado`.
 
+**Envio.** Se o humano já pediu commit, push ou PR/MR, faça agora, por `python .harness/enviar.py` (§10); sem pedido, ofereça em uma linha. Antes do `concluido` ele recusa os arquivos da lista (o validador compara com o último commit), e o `/topo` vem depois porque commit novo deixa o mapa obsoleto.
+
 Depois rode `/topo` e registre a telemetria com `python .harness/telemetria.py` (campos em `.harness/telemetria.md`; falha de telemetria nunca para o trabalho). Nunca conclua enquanto critério aprovado estiver sem comprovação.
 
 ## Quando parar — e só então

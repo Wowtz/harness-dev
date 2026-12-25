@@ -42,7 +42,7 @@ def podar_fotografias(h: Path) -> None:
 
 # O preflight tem acento e `·`; no Windows o locale e cp1252 e o texto sairia
 # em bytes que nao sao UTF-8 valido.
-for _fluxo in (sys.stdout, sys.stderr):
+for _fluxo in (sys.stdin, sys.stdout, sys.stderr):
     try:
         _fluxo.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, OSError):

@@ -297,9 +297,17 @@ def _gravar(pasta: Path, decisoes: dict) -> None:
     temporario.replace(caminho)
 
 
+RE_NAO_E_PESSOA = re.compile(r"(?i)\?*|humano|(?:agente|kiro)\b.*|claude(?:\s+(?:code|ai|agent\w*|opus|sonnet|haiku)\b.*)?")
+
+
+def e_pessoa(quem: str | None) -> bool:
+    """O nome que assina uma decisão é de gente: `Claudete` é; `Claude` e `agente-x` não."""
+    return not RE_NAO_E_PESSOA.fullmatch((quem or "").strip())
+
+
 def _quem_humano(quem: str | None) -> str:
     quem = (quem or "").strip()
-    if not quem or quem.lower() in ("humano", "?") or quem.lower().startswith(("agente", "claude", "kiro")):
+    if not e_pessoa(quem):
         raise RegraInvalida("regra de arquitetura é decisão humana: --quem <nome da pessoa que decidiu> é "
                             "obrigatório (nunca um agente)")
     return quem

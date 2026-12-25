@@ -54,28 +54,50 @@ RE_URL_COM_SENHA = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20})://([^\s/:@\"'<>]*
 RE_CHAVE_PRIVADA = re.compile(r"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?)PRIVATE KEY(?: BLOCK)?-----(?=[\s\\n]*[A-Za-z0-9+/=\\]{20,})")
 # (âncoras literais, padrão, o que é, gravidade): a âncora poupa a expressão regular; RE_TOKENS cobre os mesmos formatos para mascarar
 CREDENCIAIS = (
-    (("AKIA",), re.compile(r"\bAKIA[A-Z0-9]{16}\b"), "Chave de acesso da AWS", "critica"),
+    (("AKIA", "ABIA", "ACCA"), re.compile(r"\b(?:AKIA|ABIA|ACCA)[A-Z0-9]{16}\b"), "Chave de acesso da AWS", "critica"),
     (("ASIA",), re.compile(r"\bASIA[A-Z0-9]{16}\b"), "Chave temporária da AWS", "media"),
     (("secret", "Secret", "SECRET"), re.compile(r"(?i)aws_?secret_?(?:access_?)?key[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])"), "Chave secreta da AWS", "critica"),
     (("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"), re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b|\bgithub_pat_\w{40,}"), "Token do GitHub", "critica"),
-    (("glpat-", "gldt-", "glrt-"), re.compile(r"\bglpat-[\w-]{18,}|\bgldt-[\w-]{18,}|\bglrt-[\w-]{18,}"), "Token do GitLab", "critica"),
+    (("glpat-", "gldt-", "glrt-", "gloas-", "glptt-", "glcbt-", "glimt-", "glagent-", "glsoat-", "glffct-", "glft-", "GR1348941"),
+     re.compile(r"\bgl(?:pat|dt|rt|oas|ptt|cbt|imt|agent|soat|ffct|ft)-[\w-]{18,}|\bGR1348941[\w-]{20}"), "Token do GitLab", "critica"),
     (("ATATT3", "ATBB"), re.compile(r"\bATATT3[\w=-]{50,}|\bATBB[A-Za-z0-9]{28,}"), "Token da Atlassian ou do Bitbucket", "critica"),
-    (("xox",), re.compile(r"\bxox[abprs]-\d[\w-]{15,}"), "Token do Slack", "critica"),
+    (("xox", "xapp-"), re.compile(r"\bxox[abeoprs]-\d[\w-]{15,}|\bxapp-\d-[A-Z0-9]+-\d+-\w{20,}"), "Token do Slack", "critica"),
     (("hooks.slack.com", "webhook.office.com", "/api/webhooks/"), re.compile(r"https://hooks\.slack\.com/services/T\w+/B\w+/\w{16,}|https://(?:\w+\.)?webhook\.office\.com/webhookb2/[\w@-]+/|https://discord(?:app)?\.com/api/webhooks/\d+/[\w-]+"),
      "Webhook de mensageria (quem tem a URL publica no canal)", "media"),
     (("k_live_",), re.compile(r"\b[sr]k_live_[A-Za-z0-9]{16,}|\bak_live_[A-Za-z0-9]{16,}"), "Chave de produção de pagamento", "critica"),
+    (("k_test_",), re.compile(r"\b[sr]k_test_[A-Za-z0-9]{16,}"), "Chave de teste de pagamento", "baixa"),
+    (("whsec_",), re.compile(r"\bwhsec_[A-Za-z0-9+/=]{24,}"), "Segredo de assinatura de webhook", "alta"),
     (("APP_USR-",), re.compile(r"\bAPP_USR-\d{10,}-\d{6}-[a-f0-9]{32}-\d+"), "Token de produção do Mercado Pago", "critica"),
     (("$aact_",), re.compile(r"\$aact_(?:prod_)?[A-Za-z0-9+/=:]{40,}"), "Chave do Asaas", "critica"),
     (("SG.",), re.compile(r"\bSG\.[\w-]{16,}\.[\w-]{30,}"), "Chave do SendGrid", "critica"),
     (("key-",), re.compile(r"\bkey-[0-9a-f]{32}\b"), "Chave do Mailgun", "critica"),
     (("npm_",), re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"), "Token do npm", "critica"),
+    (("pypi-AgEI", "rubygems_", "dckr_pat_", "dckr_oat_"), re.compile(r"\bpypi-AgEI[\w-]{50,}|\brubygems_[a-f0-9]{48}\b|\bdckr_[po]at_[\w-]{20,}"), "Token de repositório de pacotes", "critica"),
+    (("AKCp", "cmVmd"), re.compile(r"\bAKCp[A-Za-z0-9]{69}\b|\bcmVmd[A-Za-z0-9]{59}\b"), "Token do Artifactory", "critica"),
     (("oy2",), re.compile(r"\boy2[a-z0-9]{43}\b"), "Chave do nuget.org", "critica"),
     (("AIza",), re.compile(r"\bAIza[\w-]{35}\b"), "Chave de API do Google", "media"),
+    (("GOCSPX-",), re.compile(r"\bGOCSPX-[\w-]{28}\b"), "Client secret do Google", "critica"),
+    (("Q~",), re.compile(r"(?<![\w~.-])[\w~.]{3}\dQ~[\w~.-]{31,34}(?![\w~.-])"), "Client secret do Entra ID (Azure)", "critica"),
     (("ya29.",), re.compile(r"\bya29\.[\w-]{60,}"), "Token do Google", "alta"),
-    (("sk-",), re.compile(r"\bsk-ant-[\w-]{30,}|\bsk-proj-[\w-]{30,}|\bsk-[A-Za-z0-9]{48}\b"), "Chave de modelo de IA", "critica"),
-    (("hvs.",), re.compile(r"\bhvs\.[\w-]{40,}"), "Token do Vault", "critica"),
+    (("sk-", "ABSK", "hf_", "pplx-"), re.compile(r"\bsk-(?:ant|proj|svcacct|admin)-[\w-]{30,}|\bsk-[A-Za-z0-9]{48}\b|\bABSK[A-Za-z0-9+/]{100,}={0,2}|\bhf_[A-Za-z]{34}\b|\bpplx-[A-Za-z0-9]{48}\b"),
+     "Chave de modelo de IA", "critica"),
+    (("hvs.", "hvb."), re.compile(r"\bhv[sb]\.[\w-]{40,}"), "Token do Vault", "critica"),
+    ((".atlasv1.", "pul-", "dop_v1_", "doo_v1_", "dor_v1_", "HRKU-", "pscale_"), re.compile(
+        r"\b[A-Za-z0-9]{14}\.atlasv1\.[\w=-]{60,}|\bpul-[a-f0-9]{40}\b|\bdo[opr]_v1_[a-f0-9]{64}\b|\bHRKU-[\w-]{50,}|\bpscale_(?:tkn|pw|oauth)_[\w=.-]{32,}"), "Token de provedor de nuvem", "critica"),
+    (("glsa_", "glc_", "sntrys_", "sntryu_", "dt0c01."), re.compile(
+        r"\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b|\bglc_[A-Za-z0-9+/]{32,}|\bsntrys_eyJ[\w+/=]{40,}|\bsntryu_[a-f0-9]{64}\b|\bdt0c01\.[A-Za-z0-9]{24}\.[A-Za-z0-9]{64}\b"), "Token de monitoramento", "alta"),
+    (("squ_", "sqp_", "sqa_", "API-", "PMAK-"), re.compile(r"\bsq[upa]_[a-f0-9]{40}\b|\bAPI-[A-Z0-9]{26}\b|\bPMAK-[a-f0-9]{24}-[a-f0-9]{34}\b"), "Token de ferramenta do time (SonarQube, Octopus, Postman)", "alta"),
+    (("shpat_", "shpca_", "shppa_", "shpss_", "sq0atp-", "sq0csp-", "xkeysib-"), re.compile(r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b|\bsq0(?:atp|csp)-[\w-]{22,}|\bxkeysib-[a-f0-9]{64}-\w{16}"),
+     "Token de loja, pagamento ou e-mail", "critica"),
+    (("-us",), re.compile(r"\b[a-f0-9]{32}-us\d{1,2}\b"), "Chave do Mailchimp", "critica"),
+    (("SK",), re.compile(r"\bSK[0-9a-f]{32}\b"), "Chave da Twilio", "alta"),
+    (("lin_api_", "ntn_"), re.compile(r"\blin_api_[A-Za-z0-9]{40}\b|\bntn_\d{11}[A-Za-z0-9]{35}\b"), "Token do Linear ou do Notion", "alta"),
+    # chave privada sem o cabeçalho PEM: o começo do DER em base64 é sempre o mesmo
+    (("IBADANBgkqhkiG9w0BAQEFAASC", "IBAAKC", "AgEAMBMGByqGSM49", "AgEAMBAGByqGSM49"), re.compile(
+        r"(?<![\w+/])MI[\w+/]{2,6}IBADANBgkqhkiG9w0BAQEFAASC[\w+/=]{40,}|(?<![\w+/])MII[\w+/]{2,4}IBAAKC[\w+/=]{60,}|(?<![\w+/])MI[\w+/]{1,3}AgEAMB[AM]GByqGSM49[\w+/=]{40,}"),
+     "Chave privada sem cabeçalho", "critica"),
     (("dapi",), re.compile(r"\bdapi[a-f0-9]{32}\b"), "Token do Databricks", "critica"),
-    (("NRAK-",), re.compile(r"\bNRAK-[A-Z0-9]{27}\b"), "Chave do New Relic", "alta"),
+    (("NRAK-", "NRII-"), re.compile(r"\bNRAK-[A-Z0-9]{27}\b|\bNRII-[\w-]{32}"), "Chave do New Relic", "alta"),
     ((":AA",), re.compile(r"\b\d{8,10}:AA[\w-]{33}\b"), "Token de bot do Telegram", "alta"),
     (("AccountKey=", "accountkey="), re.compile(r"(?i)\bAccountKey=([A-Za-z0-9+/]{60,}={0,2})"), "Chave de conta do Azure Storage", "critica"),
     (("SharedAccessKey=",), re.compile(r"(?i)\bSharedAccessKey=([A-Za-z0-9+/]{30,}={0,2})"), "Chave de acesso compartilhado do Azure", "critica"),
@@ -103,12 +125,12 @@ RE_ARQUIVO_PROIBIDO = (
 )
 
 
-def _palavras(chave: str) -> list[str]:
+def palavras_da_chave(chave: str) -> list[str]:
     return [p.lower() for p in RE_PALAVRAS.findall(chave.split(":")[-1].split(".")[-1])]
 
 
 def chave_secreta(chave: str) -> bool:
-    palavras = _palavras(chave)
+    palavras = palavras_da_chave(chave)
     return bool(palavras) and not {"public", "publica", "label", "title", "mandatory", "placeholder", "hint", "cancellation"} & set(palavras) and (palavras[-1] in PALAVRAS_SECRETAS or tuple(palavras[-2:]) in PARES_SECRETOS)
 
 
@@ -116,7 +138,7 @@ def e_marcador(valor: str) -> bool:
     return bool(RE_MARCADOR.search(valor.strip()))
 
 
-def _mistura(valor: str) -> bool:
+def tem_cara_de_segredo(valor: str) -> bool:
     """Tem cara de segredo, não de nome: letras com números ou símbolos, sem espaço."""
     return len(valor) >= 8 and " " not in valor and bool(re.search(r"[A-Za-z]", valor)) and bool(re.search(r"\d|[^\w.\-:/]", valor)) and \
         not re.fullmatch(r"(?:https?|wss?)://\S+|[\w.-]+\.(?:json|xml|txt|pem|key|crt|pfx|cs|ts|js|html?)|\d{4}-\d\d-\d\d.*|v?\d+(?:\.\d+)+\w*", valor)
@@ -158,7 +180,8 @@ def _corpo_da_chave(depois: str) -> str:
     return re.sub(r"\\[rn]|[\s\"'+,\\]", "", depois)[:40]
 
 
-def segredos(caminho: str, texto: str) -> list[Achado]:
+def segredos(caminho: str, texto: str, valores: dict[str, str] | None = None) -> list[Achado]:
+    """`valores` recebe marca → valor cru, só para quem compara com o que já está publicado; `Achado` nunca o leva."""
     achados: list[Achado] = []
     usados: list[tuple[int, int]] = []
 
@@ -167,7 +190,10 @@ def segredos(caminho: str, texto: str) -> list[Achado]:
             return
         usados.append((posicao, fim))
         gravidade, certeza = _ajustar(caminho, gravidade, certeza, generico)
-        achados.append(Achado("segredo-no-codigo", caminho, _linha(texto, posicao), trecho, detalhe, certeza, gravidade, marca=marcar(valor or texto[posicao:fim])))
+        cru = valor or texto[posicao:fim]
+        if valores is not None:
+            valores[marcar(cru)] = cru
+        achados.append(Achado("segredo-no-codigo", caminho, _linha(texto, posicao), trecho, detalhe, certeza, gravidade, marca=marcar(cru)))
 
     for m in RE_CHAVE_PRIVADA.finditer(texto):
         cifrada = "ENCRYPTED" in m.group(1)
@@ -211,11 +237,11 @@ def segredos(caminho: str, texto: str) -> list[Achado]:
     for inicio, fim, chave, valor in declaracoes:
         if not chave_secreta(chave) or e_marcador(valor) or RE_CONEXAO.search(valor):
             continue
-        valor, senha = valor.strip(), _palavras(chave)[-1] in ("senha", "password", "passwd", "pwd", "pass", "passphrase")
-        if codigo and (not _mistura(valor) or re.search(r"[\s{}()]", valor)):
+        valor, senha = valor.strip(), palavras_da_chave(chave)[-1] in ("senha", "password", "passwd", "pwd", "pass", "passphrase")
+        if codigo and (not tem_cara_de_segredo(valor) or re.search(r"[\s{}()]", valor)):
             continue
         padrao = valor.lower() in SENHAS_PADRAO
-        if not codigo and not padrao and not (_mistura(valor) or (senha and len(valor) >= 4 and not re.search(r"\s", valor))):
+        if not codigo and not padrao and not (tem_cara_de_segredo(valor) or (senha and len(valor) >= 4 and not re.search(r"\s", valor))):
             continue
         novo(inicio, fim, f"{chave} = \"{mascarar(valor)}\"", f"`{chave}` tem valor fixo" + (" e é senha padrão, a primeira que um ataque testa." if padrao else "."),
              "media" if padrao else "critica" if not codigo or senha or len(valor) >= 16 else "alta", CANDIDATO if padrao or codigo else PROVADO, True, "" if padrao else valor)
@@ -734,7 +760,7 @@ def segredos_de_linha(texto: str, caminho: str = "") -> list[tuple[str, str, str
             grupos = m.groupdict()
             chave = grupos.get("chave") or grupos.get("chave_xml") or grupos.get("chave_tag") or ""
             valor = (grupos.get("valor") or grupos.get("valor_xml") or grupos.get("valor_tag") or "").strip()
-            if chave_secreta(chave) and _mistura(valor) and not e_marcador(valor) and not RE_CONEXAO.search(valor) and valor.lower() not in SENHAS_PADRAO:
+            if chave_secreta(chave) and tem_cara_de_segredo(valor) and not e_marcador(valor) and not RE_CONEXAO.search(valor) and valor.lower() not in SENHAS_PADRAO:
                 novo(f"Valor de `{chave}`", valor, "critica")
                 break
     return achados

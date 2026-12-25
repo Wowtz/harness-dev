@@ -140,6 +140,11 @@ Abra `.harness\trabalhos\NOME-DA-TAREFA.md`. Leia o plano. Se concorda, troque a
 **Ponto incerto no meio:** se a implementação depende de um passo `(otimista)` ou de fluxo não confirmado, ele **para** e te dá 2–3 hipóteses de como aquilo funciona, cada uma com a evidência (arquivo:linha) e o que a derrubaria. Você escolhe uma ou escreve a sua. A resposta vai para o fluxo como `[humano]`; as descartadas ficam em `hipoteses:` — na próxima vez ele não parte do zero.
 **O que você vê:** o código, `veredito: concluído`, e a linha `bastão: o que ficou pronto | o que falta | o que assumi sem confirmar`. Leia o "assumi sem confirmar".
 
+### 4.3b Commit, push e PR/MR — conferidos
+`Kiro> pode commitar e abrir o PR`
+**O que ele faz:** confere o que vai subir (credencial, hash, client id, endereço de nuvem, dado pessoal, arquivo que não se versiona), faz o commit só dos arquivos da tarefa, o push do ramo de trabalho e abre o PR ou MR. Achou algo, ele **para** e mostra a linha, com o valor mascarado: ou conserta, ou você libera dizendo por quê. Nunca envia à força, e direto para a `main` só com o seu sim.
+**O que continua com você:** passar o olho no diff atrás de nome de cliente, endereço, salário, valor de contrato e print com dado na tela. Nenhum programa reconhece isso sozinho.
+
 ### 4.4 `/topo` — depois de mexer no código
 `Kiro> /topo`
 **O que ele faz:** roda o extrator, lê o `deriva.md` e propõe: mover anotação de símbolo renomeado, reconferir anotação de corpo que mudou, anotar os nós novos que você tocou. **Ele propõe, você aprova cada uma.** Nunca reescreve sozinho.
@@ -190,7 +195,7 @@ Ele registra sozinho em `.harness\telemetria.md`. A coluna que interessa é **pe
 
 ## PARTE 5 — Coisas que não são comando, mas você precisa saber
 
-- **`harness.md`** está sempre ligado, sem você chamar. É ele que obriga o agente a consultar o catálogo antes de abrir arquivos, proíbe escrever sem plano, proíbe inventar rota/tópico, exige build, e proíbe mencionar `.harness` em commit ou PR. Se você abrir um repo sem `.harness\`, ele se desliga sozinho.
+- **`harness.md`** está sempre ligado, sem você chamar. É ele que obriga o agente a consultar o catálogo antes de abrir arquivos, proíbe escrever sem plano, proíbe inventar rota/tópico, exige build, manda commit, push e PR/MR pelo envio conferido e proíbe mencionar `.harness` neles. Se você abrir um repo sem `.harness\`, ele se desliga sozinho.
 - **`dotnet.md` / `angular.md`** ligam sozinhos quando o arquivo aberto é `.cs` ou `.ts`. Convenções de reuso por stack.
 - **Não edite** `catalogo.md`, `catalogo.json`, `deriva.md`. São gerados; a próxima extração sobrescreve. Achou erro do parser? Anote em `.harness\erros-extrator.md`.
 - **Edite** `vocabulario.md` sempre que um termo de negócio novo aparecer. É o único arquivo que quebra sem avisar.

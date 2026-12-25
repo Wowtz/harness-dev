@@ -118,7 +118,19 @@ permissions:
         - "git clean *"
         - "git checkout *"
         - "git restore *"
-        - "git push *"
+        # envio: quem mapeia não publica nada
+        - "git push*"
+        - "git commit*"
+        - "git -C * push*"
+        - "git -C * commit*"
+        - "git send-email*"
+        - "gh *"
+        - "glab *"
+        - "hub *"
+        - "az repos *"
+        - "python .harness/enviar.py *"
+        - "python3 .harness/enviar.py *"
+        - "py .harness/enviar.py *"
         # privilégio
         - "sudo *"
         # ---- CANAIS DE ESCRITA PELO SHELL ----

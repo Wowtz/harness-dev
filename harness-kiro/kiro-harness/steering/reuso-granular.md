@@ -48,7 +48,8 @@ Confira pela saída dele; não repita à mão.
 ## Permissões e limites
 - O raiz escreve os briefs, e o humano abre cada sessão no modelo indicado. O raiz grava trabalho nos repositórios de `repositorios:` (criação de parte, respostas, estado) quando o workspace os alcança.
 - O raiz lê qualquer repositório da árvore e roda nele os scripts do harness (status, checagem, validação de integração).
-- Só o humano aprova, decide e commita. Aprovar em lote é permitido, mas é resposta explícita a uma pergunta.
+- Só o humano aprova e decide. Aprovar em lote é permitido, mas é resposta explícita a uma pergunta.
+- Commit, push e PR/MR são do raiz, a pedido do humano, por `python .harness/enviar.py` (§10), e só de onda integrada: antes disso ele recusa os arquivos das partes. Parte não envia.
 - Cada trabalho mora em `.harness/trabalhos/` do repositório dos arquivos dele. A parte nunca escreve no raiz nem em outra parte; o raiz escreve nas partes só o que este comando manda (criação, respostas, estado).
 - Antes de abrir parte num repositório, confira a versão do harness (`status` mostra): versões diferentes entre os repositórios param a abertura até o humano reinstalar.
 
@@ -144,7 +145,7 @@ Com a resposta registrada no raiz, escreva na parte, na decisão aberta correspo
 4. **Contrato entre repositórios.** Com os pipelines em dia, toda linha do contrato que cruza repositórios aparece ligada no mapa (HTTP: rota e verbo nos dois lados; mensageria: `publica-em` + `consome-de`). Sem ligação, leia os dois lados no `arquivo:linha` e registre a prova.
 5. Cada erro vai para a parte dona do arquivo. Registre em **Integração** `parte | rodada | saída e trecho | destino` (`na-fila` para correção na lista, `elaboracao` para escopo, e o raiz volta junto) e gere o brief só das partes atingidas.
 6. No máximo três rodadas de descida por parte; na quarta, replaneje a parte ou a partição e pergunte ao humano.
-7. Onda verde: registre `onda <n> integrada | data | comando | saída` e mostre ao humano o que commitar (o agente não commita). Abra a onda seguinte com `--abrir`. Última onda verde: `veredito: concluido` no raiz.
+7. Onda verde: registre `onda <n> integrada | data | comando | saída` e ofereça ao humano o commit dos arquivos da onda (§10); feito o commit, rode o pipeline de novo, porque o HEAD mudou. Abra a onda seguinte com `--abrir`. Última onda verde: `veredito: concluido` no raiz.
 
 ## Encerrar
 Bastão no raiz: pronto por parte | o que falta | o que foi assumido sem confirmar. Telemetria, uma linha por sessão, com `python .harness/telemetria.py`: as partes usam `task="<slug-parte>" papel=parte sessao=planejamento|implementacao modelo=<m> rodadas_descida=<n>` além dos campos do `/reuso` e do `/implementar`; o raiz, `task="<slug-raiz>" papel=raiz geracoes=<n> partes=<n> ondas=<n> modelos=<lista> perguntas=<total da árvore>`. Esses números calibram as regras de forma.

@@ -104,6 +104,28 @@ dependências (`python -m pip install -r C:\\meusAgents\\harness-core\\requireme
 na sua pasta pessoal, legível só por você, e o caminho sai no fim da varredura. É confidencial: não vai
 para commit, PR nem ticket.
 
+## Commit, push e PR/MR pelo agente
+
+Peça na conversa ("pode commitar e abrir o PR"). O agente só envia por `python .harness/enviar.py`, que
+confere antes de cada passo e para se achar, no código, na mensagem ou no corpo do PR/MR:
+
+- credencial: senha, token, chave de API, chave privada, cadeia de conexão, JWT, cookie;
+- hash de senha, sal, pepper, chave de HMAC;
+- client ID, tenant, conta, endereço e recurso de nuvem, IP, host interno;
+- CPF, CNPJ, cartão, RG, CNH, PIS, telefone, e-mail, conta bancária, chave PIX;
+- arquivo que não se versiona: `.env`, `.pfx`, cópia de banco, log, planilha, estado do Terraform;
+- menção ao harness e e-mail pessoal como autor do commit.
+
+`git commit`, `git push`, `gh pr create` e `glab mr create` diretos são recusados. Ele confere cada commit que
+o remoto ainda não tem, nunca envia à força e só vai direto para a `main` com o seu sim. Alarme falso se
+libera uma vez, com nome e motivo. O PR usa o `gh`; o MR, o `glab` ou o próprio push; sem eles, sai o link
+da página já preenchida.
+
+O que nenhum programa reconhece sozinho continua com quem lê o diff: nome de cliente, endereço, dado de
+saúde, salário, valor de contrato, print com dado na tela, detalhe de falha ainda aberta.
+
+Para ver antes o que subiria: `python .harness/enviar.py conferir`.
+
 ## Atualizar o harness
 
 Descompacte a versão nova por cima (ou em outra pasta) e rode a instalação de novo. O núcleo

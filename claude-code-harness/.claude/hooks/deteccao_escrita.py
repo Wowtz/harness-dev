@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 
-for _fluxo in (sys.stdout, sys.stderr):
+for _fluxo in (sys.stdin, sys.stdout, sys.stderr):
     try:
         _fluxo.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, OSError):

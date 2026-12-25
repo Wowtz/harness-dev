@@ -43,7 +43,8 @@ permissions:
       match: ["**"]
       effect: deny
     # Shell existe só para os scripts do harness (que regeneram gerados ou gravam decisão humana) e git de leitura.
-    # Aqui a allowlist estreita é aceitável: este agent é interativo e não tem partição para derrubar.
+    # Aqui a allowlist estreita é aceitável: este agent é interativo e não tem partição para derrubar. O que nenhuma regra
+    # cobre já pergunta; um `ask` para `*` venceria o allow abaixo (deny > ask > allow) e perguntaria até no `git status`.
     - capability: shell
       match:
         - "python .harness/*"
@@ -57,9 +58,6 @@ permissions:
         - "git branch*"
       effect: allow
     - capability: shell
-      match: ["*"]
-      effect: ask
-    - capability: shell
       match:
         - "rm *"
         - "del *"
@@ -68,7 +66,23 @@ permissions:
         - "git clean *"
         - "git checkout -- *"
         - "git restore *"
-        - "git push *"
+        # envio: o caminho é `python .harness/enviar.py`, que confere dado sensível antes de commit, push e PR/MR
+        - "git push*"
+        - "git commit*"
+        - "git -C * push*"
+        - "git -C * commit*"
+        - "git send-email*"
+        - "gh pr create*"
+        - "gh pr new*"
+        - "glab mr create*"
+        - "glab mr new*"
+        - "glab mr for*"
+        - "hub pull-request*"
+        - "az repos pr create*"
+        # quem consulta ou mapeia não envia
+        - "python .harness/enviar.py *"
+        - "python3 .harness/enviar.py *"
+        - "py .harness/enviar.py *"
         - "sudo *"
         # ---- CANAIS DE ESCRITA PELO SHELL ----
         # fs_write governa a ferramenta de arquivo, nao o shell. Sem estas linhas,

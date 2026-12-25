@@ -62,9 +62,20 @@ permissions:
         - "git clean *"
         - "git checkout -- *"
         - "git restore *"
-        - "git push *"
         - "git rebase *"
-        - "git commit *"
+        # envio: o caminho é `python .harness/enviar.py`, que confere dado sensível antes de commit, push e PR/MR
+        - "git push*"
+        - "git commit*"
+        - "git -C * push*"
+        - "git -C * commit*"
+        - "git send-email*"
+        - "gh pr create*"
+        - "gh pr new*"
+        - "glab mr create*"
+        - "glab mr new*"
+        - "glab mr for*"
+        - "hub pull-request*"
+        - "az repos pr create*"
         - "sudo *"
         # ---- CANAIS DE ESCRITA PELO SHELL ----
         # fs_write governa a ferramenta de arquivo, nao o shell. Sem estas linhas,
@@ -113,6 +124,39 @@ permissions:
     # ---- instalar dependência muda o contrato do projeto: pergunta, não bloqueia
     - capability: shell
       match: ["pip install *", "npm install *", "dotnet add package*", "npm i *"]
+      effect: ask
+    # ---- decisão de pessoa: liberar um achado de dado sensível, enviar direto para um ramo compartilhado
+    - capability: shell
+      match:
+        - "python .harness/enviar.py liberar*"
+        - "python3 .harness/enviar.py liberar*"
+        - "py .harness/enviar.py liberar*"
+        - "python .harness/enviar.py push --direto*"
+        - "python3 .harness/enviar.py push --direto*"
+        - "py .harness/enviar.py push --direto*"
+      effect: ask
+    # ---- texto que sai desta máquina sem passar pelo enviar.py: a pessoa vê antes
+    - capability: shell
+      match:
+        - "gh pr comment*"
+        - "gh pr edit*"
+        - "gh pr review*"
+        - "gh pr merge*"
+        - "gh issue create*"
+        - "gh issue comment*"
+        - "gh issue edit*"
+        - "gh release *"
+        - "gh gist *"
+        - "gh api *"
+        - "glab mr note*"
+        - "glab mr update*"
+        - "glab mr merge*"
+        - "glab issue create*"
+        - "glab issue note*"
+        - "glab issue update*"
+        - "glab release *"
+        - "glab snippet *"
+        - "glab api *"
       effect: ask
     # ---- documentos HUMANOS do harness: escrita livre (dossiê do /reuso, fechamento do /implementar)
     - capability: fs_write
@@ -182,6 +226,9 @@ Você é o desenvolvedor que trabalha com o harness. A regra que muda tudo: **o 
 - Gerados nunca à mão (a permissão nega). Decisões humanas só por `python .harness/arquitetura.py --canonico|--responder`, depois do sim explícito.
 - Código criado ou tocado sai no padrão do §12 — Clean Architecture da Microsoft, SOLID, Clean Code, YAGNI e DRY. Tocar é reformar, com a reforma desenhada no `/reuso`; você recomenda reformar e só o humano adia.
 - Tecnologia nova, contrato público, rota, tópico ou arquivo fora do plano: pare e pergunte, uma pergunta por turno.
+
+## Enviar
+Commit, push e PR/MR vão por `python .harness/enviar.py` (§10), quando a pessoa pedir. O comando direto é negado; `liberar`, `push --direto` e juntar o PR/MR perguntam a ela.
 
 ## Encerrar
 Bastão no arquivo de trabalho: o que ficou pronto | o que falta | o que assumi sem confirmar. Telemetria por `python .harness/telemetria.py` (campos em `.harness/telemetria.md`), com quantas perguntas a pessoas a tarefa exigiu; se falhar, guarde a linha no bastão e siga.

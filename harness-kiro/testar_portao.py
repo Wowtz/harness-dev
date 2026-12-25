@@ -4,7 +4,7 @@
 Modelo do avaliador (APROXIMACAO, nao e o motor do Kiro):
   1. comando composto e dividido em ; && || | e cada pedaco e avaliado sozinho;
   2. glob estilo fnmatch, comparacao case-insensitive;
-  3. deny vence allow em qualquer escopo; sem regra, o efeito e `ask`.
+  3. deny > ask > allow em qualquer escopo; sem regra, o efeito e `ask` (https://kiro.dev/docs/permissions/).
 
 O que este arquivo prova: que a LISTA de negados cobre (ou nao) cada canal.
 O que ele nao prova: que o Kiro casa os globs do mesmo jeito. Para isso, rode
@@ -33,23 +33,17 @@ def segmentos(comando: str) -> list[str]:
     return [p.strip() for p in partes if p.strip()]
 
 
+def efeito_do_segmento(segmento: str, regras: list[dict]) -> str:
+    efeitos = {regra.get("effect") for regra in regras if regra.get("capability") == "shell"
+               for padroes in [regra.get("match") or []]
+               if any(fnmatchcase(segmento.lower(), p.lower()) for p in ([padroes] if isinstance(padroes, str) else padroes))}
+    return next((e for e in ("deny", "ask", "allow") if e in efeitos), "ask")
+
+
 def efeito(comando: str, regras: list[dict]) -> str:
-    resultado = "ask"
-    for regra in regras:
-        if regra.get("capability") != "shell":
-            continue
-        padroes = regra.get("match") or []
-        if isinstance(padroes, str):
-            padroes = [padroes]
-        for seg in segmentos(comando):
-            if any(fnmatchcase(seg.lower(), p.lower()) for p in padroes):
-                if regra.get("effect") == "deny":
-                    return "deny"
-                if regra.get("effect") == "allow" and resultado != "deny":
-                    resultado = "allow"
-                elif regra.get("effect") == "ask":
-                    resultado = "ask" if resultado != "allow" else resultado
-    return resultado
+    """O mais restritivo entre os pedacos do comando."""
+    efeitos = {efeito_do_segmento(s, regras) for s in segmentos(comando)}
+    return next((e for e in ("deny", "ask", "allow") if e in efeitos), "ask")
 
 
 # Comandos que escrevem arquivo por fora de fs_write. Devem terminar em deny.
@@ -74,7 +68,32 @@ DEVE_BLOQUEAR = [
     "git stash drop",
     "git status ; Set-Content src/Program.cs x",
     "dotnet build && sed -i 's/a/b/' src/Program.cs",
+    # envio direto: o caminho e o enviar.py
+    "git push",
+    "git push origin HEAD",
+    "git commit -m x",
+    "git add -A && git commit -m x && git push",
+    "git -C ../api push",
+    "gh pr create --title x --body y",
+    "glab mr create --title x",
 ]
+
+# O enviar.py confere antes de cada passo: livre no agent que escreve codigo, negado nos que so leem.
+ENVIO = [
+    "python .harness/enviar.py conferir",
+    'python .harness/enviar.py commit -m "ajusta o git push do script" src/Program.cs',
+    "python .harness/enviar.py push",
+    'python .harness/enviar.py pr --titulo "Frete" --corpo-de corpo.md',
+]
+# Decisao de pessoa, ou texto que sai sem passar pelo enviar.py: nunca `allow`.
+PERGUNTA = [
+    'python .harness/enviar.py liberar a1b2c3d4 --quem "Ana" --motivo "valor de teste"',
+    "python .harness/enviar.py push --direto",
+    "gh pr comment 3 --body x",
+    "glab mr note 3 -m x",
+]
+# O dia a dia que nenhum agent com shell pode parar para perguntar.
+SEM_PERGUNTA = ["git status", "git diff --stat", "python .harness/extrair.py"]
 
 # Trabalho legitimo do harness. NAO pode terminar em deny.
 NAO_PODE_BLOQUEAR = [
@@ -152,6 +171,16 @@ def main() -> int:
             ok = resultado != "deny"
             falhas += not ok
             print(f"  [{'ok ' if ok else 'FALHA'}] livre esperado -> {resultado:5} | {cmd[:64]}")
+        envio_esperado = "allow" if caminho.stem == "harness-dev" else "deny"
+        for rotulo, comandos, serve in (
+            (f"{envio_esperado} no envio", ENVIO, lambda r: r == envio_esperado),
+            ("nunca allow", PERGUNTA, lambda r: r != "allow"),
+            ("sem pergunta", SEM_PERGUNTA, lambda r: r == "allow"),
+        ):
+            for cmd in comandos:
+                resultado = efeito(cmd, regras)
+                falhas += not serve(resultado)
+                print(f"  [{'ok ' if serve(resultado) else 'FALHA'}] {rotulo} -> {resultado:5} | {cmd[:64]}")
         for cmd in ESCAPA_ESPERADO:
             resultado = efeito(cmd, regras)
             print(f"  [nota ] canal nao coberto -> {resultado:5} | {cmd[:64]}")

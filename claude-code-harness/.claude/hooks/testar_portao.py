@@ -9,6 +9,7 @@ Uso:  python .claude/hooks/testar_portao.py
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,11 @@ DECISOES = [
     ("arquivo marcado [confirmar] pergunta ao humano", "Edit", {"file_path": "src/Startup.cs"}, "ask"),
     ("conhecimento humano passa sem perguntar", "Edit", {"file_path": ".harness/anotacoes.md"}, "allow"),
     ("shell nao recebe decisao do portao", "Bash", {"command": "dotnet build"}, None),
+    ("liberar dado sensível pergunta ao humano", "Bash", {"command": 'python .harness/enviar.py liberar a1b2c3d4 --quem "Ana" --motivo "valor de teste"'}, "ask"),
+    ("push para ramo compartilhado pergunta ao humano", "PowerShell", {"command": "python .harness/enviar.py push --direto"}, "ask"),
+    ("push para ramo compartilhado em duas linhas pergunta", "Bash", {"command": "python .harness/enviar.py push \\\n  --direto"}, "ask"),
+    ("push de ramo de trabalho não pergunta pelo portão", "Bash", {"command": "python .harness/enviar.py push"}, None),
+    ("abrir MR não pergunta pelo portão", "Bash", {"command": "python .harness/enviar.py mr --titulo x --corpo-de .harness/mr.md"}, None),
 ]
 
 
@@ -138,8 +144,8 @@ CASOS = [
     ("shell: validação em cascata", "PowerShell",
      {"command": "python .harness/validar_entrega.py --trabalho x --unidade y --nova-unidade"}, False),
     # B11: heredoc é dado; saída descartada não grava arquivo
-    ("heredoc: git commit -F - com trailer <noreply@...> não é redirecionamento", "Bash",
-     {"command": "git commit -F - <<'EOF'\nMensagem\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF"}, False),
+    ("heredoc: mensagem com trailer <noreply@...> não é redirecionamento, e citar open('x','w') nela não é código", "Bash",
+     {"command": "python .harness/enviar.py commit -F - src/a.cs <<'EOF'\nTroca o open('x','w') por fila\n\nCo-Authored-By: Claude <noreply@anthropic.com>\nEOF"}, False),
     ("heredoc: python lendo o script do stdin, só análise, com > e >= no corpo", "Bash",
      {"command": "python - <<'EOF'\nimport json\nprint(len('abc') > 2, 3 >= 1)\nEOF"}, False),
     ("heredoc: python do stdin que abre arquivo para escrita continua barrado", "Bash",
@@ -174,6 +180,50 @@ CASOS = [
     ("saída descartada: >/dev/null 2>&1", "Bash", {"command": "dotnet test >/dev/null 2>&1"}, False),
     ("saída para arquivo continua barrada mesmo com /dev/null no mesmo comando", "Bash",
      {"command": "dotnet test >/dev/null && echo x > src/Program.cs"}, True),
+    # comando de escrita em qualquer posição de rodar, não só no começo da linha
+    ("cp na segunda linha é barrado", "Bash", {"command": "git status\ncp a b"}, True),
+    ("cp dentro de for é barrado", "Bash", {"command": "for f in *; do cp $f /x; done"}, True),
+    ("cp depois de & é barrado", "Bash", {"command": "sleep 1 & cp a b"}, True),
+    ("cp em subshell é barrado", "Bash", {"command": "x=$(cp a b)"}, True),
+    ("cp depois de comentário com apóstrofo é barrado", "Bash", {"command": "# it's a copy\ncp a b"}, True),
+    ("comentário que cita cp passa", "Bash", {"command": "git status # cp a b"}, False),
+    ("cp pelo caminho inteiro é barrado", "Bash", {"command": "/bin/cp a b"}, True),
+    ("cp depois de timeout é barrado", "Bash", {"command": "timeout 60 cp a b"}, True),
+    ("cp por bash -lc é barrado", "Bash", {"command": 'bash -lc "cp a b"'}, True),
+    ("cp por eval é barrado", "Bash", {"command": "eval 'cp a b'"}, True),
+    ("Copy-Item por powershell -NoProfile -Command é barrado", "Bash", {"command": 'powershell -NoProfile -ExecutionPolicy Bypass -Command "Copy-Item a b"'}, True),
+    ("powershell -File com opções passa", "Bash", {"command": "powershell -NoProfile -ExecutionPolicy Bypass -File tools\\\\build.ps1 -Raiz x"}, False),
+    ("script do repositório com nome de comando passa", "Bash", {"command": "./scripts/copy x y"}, False),
+    ("bloco @'…'@ do PowerShell é texto", "PowerShell", {"command": "python .harness/enviar.py commit -m @'\nTira o Copy-Item\n\nnão use d'água\ncp a b\ngit push\n'@ src/a.cs"}, False),
+    ("bloco @'…'@ entregue ao python é código", "PowerShell", {"command": "@'\nopen('src/x.cs','w').write('x')\n'@ | python -"}, True),
+    ("Copy-Item atribuído a variável é barrado", "PowerShell", {"command": "$r = Copy-Item a b"}, True),
+    ("python -X utf8 -c que grava é barrado", "Bash", {"command": "python -X utf8 -c \"open('src/x.cs','w').write('x')\""}, True),
+    ("python - com argumento: o heredoc é o script", "Bash", {"command": "python3 - src/x.cs <<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('x')\nEOF"}, True),
+    ("opção -c do programa não é código", "Bash", {"command": "python -m pytest -c pytest.ini && node cli.js -e prod"}, False),
+    ("2>&1 não é separador", "Bash", {"command": "dotnet test 2>&1 | tail -5"}, False),
+    # envio: um caminho só
+    ("git commit direto", "Bash", {"command": "git commit -m 'ajusta'"}, True),
+    ("git commit direto com heredoc", "Bash", {"command": "git commit -F - <<'EOF'\nMensagem\nEOF"}, True),
+    ("git push direto", "Bash", {"command": "git push origin HEAD"}, True),
+    ("git push no PowerShell", "PowerShell", {"command": "& git push"}, True),
+    ("git com opção antes do verbo", "Bash", {"command": 'git -C "../api" -c user.name=x --no-pager push'}, True),
+    ("git add && commit && push", "Bash", {"command": "git add -A && git commit -m x && git push"}, True),
+    ("git push na segunda linha", "Bash", {"command": "git status\ngit push"}, True),
+    ("git push com a linha continuada", "Bash", {"command": "git \\\n  push"}, True),
+    ("git push dentro de for", "Bash", {"command": "for r in a b; do git push $r; done"}, True),
+    ("git push por bash -c", "Bash", {"command": 'bash -c "git push"'}, True),
+    ("git push pelo caminho inteiro do git.exe", "PowerShell", {"command": '& "C:\\Program Files\\Git\\bin\\git.exe" push origin HEAD'}, True),
+    ("git push com a saída numa variável", "PowerShell", {"command": "$r = git push 2>&1"}, True),
+    ("git push por powershell -NoProfile -Command", "Bash", {"command": 'powershell -NoProfile -Command "git push"'}, True),
+    ("gh com o repositório antes do verbo", "Bash", {"command": "gh --repo loja/api pr create --fill"}, True),
+    ("gh pr create direto", "Bash", {"command": "gh pr create --title x --body y"}, True),
+    ("glab mr create direto", "PowerShell", {"command": "glab mr create --title x"}, True),
+    ("git stash push não é envio", "Bash", {"command": "git stash push -m x"}, False),
+    ("ajuda do git push passa", "Bash", {"command": "git push --help"}, False),
+    ("texto que cita git push passa", "Bash", {"command": 'git log --grep "git push" && grep -rn "git commit" docs'}, False),
+    ("commit pelo enviar.py", "Bash", {"command": 'python .harness/enviar.py commit -m "tira o git push do script" src/Program.cs'}, False),
+    ("push pelo enviar.py", "PowerShell", {"command": "python .harness/enviar.py push"}, False),
+    ("PR pelo enviar.py", "Bash", {"command": 'python .harness/enviar.py pr --titulo "Frete" --corpo-de .harness/trabalhos/pr.md'}, False),
 ]
 
 
@@ -488,7 +538,7 @@ def testar_arvore() -> int:
         checar("abrir a parte em outra sessão transfere o vínculo: um escritor por parte",
                escrever(principal, principal / "src/A.cs", "sa2").returncode == 0
                and escrever(principal, principal / "src/A.cs", "sa").returncode == 2)
-        raiz_em("particionado", pausado="Walter 2026-11-29, reinstalação")
+        raiz_em("particionado", pausado="Ana 2026-11-29, reinstalação")
         r = escrever(principal, principal / "src/A.cs", "sa2")
         checar("raiz pausado trava as partes", r.returncode == 2 and "pausado" in r.stderr, r.stderr[-300:])
         raiz_em("elaboracao")
@@ -679,6 +729,71 @@ def testar_lembrete() -> int:
     return falhas
 
 
+def testar_publicacao() -> int:
+    """Texto que sai por fora do `enviar.py` (comentário, API, MCP) passa pelo mesmo detector."""
+    import shutil
+    falhas = 0
+    nucleo = HOOK.parents[3] / "harness-core"
+    print("\n=== texto publicado por gh, glab, API e MCP")
+    if not (nucleo / "enviar.py").is_file():
+        print("  (fora do repositório do harness: enviar.py não está aqui, não verificado)")
+        return 0
+    senha, token = "Vz" + "7#q8Rk2mT", "gl" + "pat-" + "x7Kq2mZ9pL4vT8wN3cR6"
+    with tempfile.TemporaryDirectory() as tmp:
+        raiz = Path(tmp) / "repo"
+        (raiz / ".harness").mkdir(parents=True)
+        for modulo in ("enviar", "dados_sensiveis", "fragilidades", "fragilidades_config", "base_seguranca"):
+            shutil.copy2(nucleo / f"{modulo}.py", raiz / ".harness")
+        subprocess.run(["git", "init", "-q", "."], cwd=raiz, capture_output=True)
+        (raiz / "corpo.md").write_text(f"Ambiente de teste\n\nsenha: {senha}\n", encoding="utf-8")
+        (raiz / "limpo.md").write_text("Ajusta o frete.\n", encoding="utf-8")
+        (raiz / ".harness/pr.md").write_text("Ajusta o frete.\n", encoding="utf-8")
+        sha = "3f2a" * 9 + "c1d2"
+        casos = [
+            ("comentário limpo passa", "Bash", {"command": 'gh pr comment 3 --body "Ajustei o frete."'}, False),
+            ("comentário com senha é barrado", "Bash", {"command": f'gh pr comment 3 --body "senha: {senha}"'}, True),
+            ("comentário lido de arquivo é conferido", "Bash", {"command": "gh issue create --title Erro --body-file corpo.md"}, True),
+            ("arquivo limpo passa", "Bash", {"command": "gh issue create --title Erro --body-file limpo.md"}, False),
+            ("texto guardado em .harness/ passa: só o conteúdo sai", "Bash", {"command": "gh pr edit 3 --body-file .harness/pr.md && python .harness/enviar.py push"}, False),
+            ("arquivo que não se lê não sai", "Bash", {"command": "gh issue create --title Erro --body-file sumiu.md"}, True),
+            ("texto pelo heredoc é conferido", "Bash", {"command": f"gh issue create --title Erro --body-file - <<'EOF'\nsenha: {senha}\nEOF"}, True),
+            ("texto pelo heredoc limpo passa", "Bash", {"command": "gh issue create --title Erro --body-file - <<'EOF'\nAjusta o frete.\nEOF"}, False),
+            ("texto por $(cat arquivo) é conferido", "Bash", {"command": 'gh pr comment 3 --body "$(cat corpo.md)"'}, True),
+            ("repositório antes do verbo também é conferido", "Bash", {"command": f'gh -R loja/api issue create --title x --body "senha: {senha}"'}, True),
+            ("nota de MR com token é barrada", "PowerShell", {"command": f'glab mr note 3 -m "use {token}"'}, True),
+            ("MR por curl, com o token escrito, é barrado", "Bash", {"command": f"curl -X POST -H 'PRIVATE-TOKEN: {token}' https://gitlab.invalid/api/v4/projects/1/merge_requests"}, True),
+            ("a mesma chamada com o token na variável passa", "Bash", {"command": 'curl -X POST -H "PRIVATE-TOKEN: $TOKEN" https://gitlab.invalid/api/v4/projects/1/merge_requests'}, False),
+            ("leitura pela API passa", "Bash", {"command": f"gh api repos/loja/api/commits/{sha}"}, False),
+            ("curl para outro lugar não é assunto daqui", "Bash", {"command": "curl http://localhost:5000/health"}, False),
+            ("MCP: PR limpo passa", "mcp__github__create_pull_request", {"title": "Frete", "body": "Ajusta o frete.", "head": "feature/frete"}, False),
+            ("MCP: PR com menção ao harness é barrado", "mcp__github__create_pull_request", {"title": "Frete", "body": "ver .harness/trabalhos/frete.md"}, True),
+            ("MCP: arquivo enviado com senha é barrado", "mcp__github__push_files", {"files": [{"path": "src/appsettings.json", "content": f'{{"Password": "{senha}"}}'}]}, True),
+            ("MCP: arquivo de ambiente é barrado pelo nome", "mcp__github__create_or_update_file", {"path": ".env", "content": "A=1"}, True),
+            ("MCP: sha do commit nos argumentos passa", "mcp__github__create_or_update_file", {"path": "src/a.cs", "content": "class A { }", "sha": sha, "commit_id": sha}, False),
+            ("MCP: senha em argumento com nome é barrada", "mcp__jira__addComment", {"issue": "X-1", "comentario": "ok", "password": senha}, True),
+            ("MCP: leitura não é conferida", "mcp__github__get_file_contents", {"path": "src/a.cs", "ref": token}, False),
+            ("MCP do harness fica de fora", "mcp__harness__add_nota", {"texto": f"senha: {senha}"}, False),
+            ("MCP de agenda não é assunto daqui", "mcp__calendar__create_event", {"attendees": ["maria@lojacentral-7k2q.com.br"]}, False),
+        ]
+        for descricao, ferramenta, argumentos, barra in casos:
+            payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz)})
+            processo = subprocess.run([sys.executable, str(HOOK)], input=payload, env={**os.environ, "HARNESS_HOME": str(Path(tmp) / "casa")}, **UTF8)
+            ok = processo.returncode == (2 if barra else 0) and senha not in processo.stderr and token not in processo.stderr and "falhou" not in processo.stderr
+            falhas += not ok
+            print(f"  [{'ok ' if ok else 'FALHA'}] {descricao}" + ("" if ok else f"  → {processo.returncode} {processo.stderr[:600]}"))
+        for descricao, ferramenta, argumentos, esperada in [
+            ("juntar o PR pergunta ao humano", "Bash", {"command": "git status && gh pr merge 3 --squash"}, "ask"),
+            ("juntar o MR pergunta ao humano", "PowerShell", {"command": "glab -R loja/api mr merge 3 --yes"}, "ask"),
+            ("aprovar o PR pergunta ao humano", "Bash", {"command": "bash -lc 'gh pr review 3 --approve'"}, "ask"),
+            ("juntar por MCP pergunta ao humano", "mcp__github__merge_pull_request", {"pullNumber": 3}, "ask"),
+            ("abrir MR por MCP não é juntar", "mcp__gitlab__create_merge_request", {"title": "x"}, None),
+        ]:
+            obtida = decisao(ferramenta, argumentos, raiz)
+            falhas += obtida != esperada
+            print(f"  [{'ok ' if obtida == esperada else 'FALHA'}] {obtida or 'sem decisão':10} | {descricao}")
+    return falhas
+
+
 def main() -> int:
     falhas = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -702,6 +817,16 @@ def main() -> int:
             falhas += not ok
             print(f"  [{'ok ' if ok else 'FALHA'}] {obtida or 'sem decisão':10} | {descricao}")
 
+        # o Python do Windows lê o pipe na página de código do sistema, e o Claude Code escreve UTF-8: "Í" e aspas curvas têm byte que o cp1252 não conhece
+        for hook in sorted(HOOK.parent.glob("*.py")):
+            if hook.name == Path(__file__).name:
+                continue
+            payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(raiz / "x.md"), "content": "ÍNDICE Á “x”"}, "prompt": "ÍNDICE", "cwd": str(raiz)}, ensure_ascii=False)
+            processo = subprocess.run([sys.executable, str(hook)], input=payload.encode("utf-8"), capture_output=True, env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0", "CLAUDE_PROJECT_DIR": str(raiz)})
+            ok = b"Unicode" not in processo.stderr and b"Traceback" not in processo.stderr
+            falhas += not ok
+            print(f"  [{'ok ' if ok else 'FALHA'}] {hook.name} lê acento com o Python do Windows" + ("" if ok else f"  → {processo.stderr.decode('utf-8', 'replace')[:300]}"))
+
         # portao quebrado deve negar, nao liberar
         processo = subprocess.run([sys.executable, str(HOOK)], input="{nao e json", **UTF8)
         ok = processo.returncode == 2
@@ -714,6 +839,7 @@ def main() -> int:
     falhas += testar_arvore()
     falhas += testar_requisitos()
     falhas += testar_lembrete()
+    falhas += testar_publicacao()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

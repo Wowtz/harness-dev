@@ -469,7 +469,10 @@ RE_VALOR_ENTRE_ASPAS = re.compile(
 RE_CREDENCIAL_NA_URL = re.compile(r"(://[^\s/:@\"']+:)([^\s/@\"']+)(@)")
 RE_TOKENS = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_\w{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{15,}|"
                        r"\bxox[abprs]-[\w-]{10,}|\bAIza[\w-]{30,}|\b[sr]k_live_\w{10,}|\bSG\.[\w-]{10,}\.[\w-]{10,}|"
-                       r"\beyJ[\w-]{10,}\.[\w-]{10,}\.?[\w-]*|\bnpm_\w{30,}|\boy2[a-z0-9]{40,}|\bsk-ant-[\w-]{10,}")
+                       r"\beyJ[\w-]{10,}\.[\w-]{10,}\.?[\w-]*|\bnpm_\w{30,}|\boy2[a-z0-9]{40,}|\bsk-(?:ant|proj|svcacct|admin)-[\w-]{10,}|"
+                       r"\bgl(?:dt|rt|oas|ptt|cbt|imt|agent|soat|ffct|ft)-[\w-]{15,}|\bGR1348941\w{10,}|\bxapp-[\w-]{20,}|"
+                       r"\b(?:whsec_|pypi-AgEI|rubygems_|dckr_[po]at_|GOCSPX-|hf_|pplx-|pul-|do[opr]_v1_|HRKU-|pscale_\w+_|glsa_|glc_|sntry[su]_|sq[upa]_|PMAK-|"
+                       r"shp(?:at|ca|pa|ss)_|sq0(?:atp|csp)-|xkeysib-|lin_api_|ntn_|hv[sb]\.)[\w.+/=-]{16,}")
 
 
 # Sorteado a cada execução e herdado pelos processos da varredura: a marca compara credenciais, não revela.

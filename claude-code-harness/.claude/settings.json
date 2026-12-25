@@ -27,6 +27,16 @@
       "PowerShell(git commit:*)",
       "PowerShell(git stash drop:*)"
     ],
+    "ask": [
+      "Bash(python .harness/enviar.py liberar:*)",
+      "Bash(python .harness/enviar.py push --direto:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(glab mr merge:*)",
+      "PowerShell(python .harness/enviar.py liberar:*)",
+      "PowerShell(python .harness/enviar.py push --direto:*)",
+      "PowerShell(gh pr merge:*)",
+      "PowerShell(glab mr merge:*)"
+    ],
     "allow": [
       "Read(//**)",
       "Glob(//**)",
@@ -64,7 +74,17 @@
           {
             "type": "command",
             "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/portao_escrita.py\"",
-            "timeout": 10
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__(?!harness__|filesystem__|memory__).*([Cc]reate|[Uu]pdate|[Ee]dit|[Aa]dd|[Pp]ush|[Cc]ommit|[Ss]end|[Pp]ost|[Cc]omment|[Rr]eply|[Uu]pload|[Ww]rite|[Pp]ublish|[Ss]ubmit|[Mm]erge|[Nn]ote)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/.claude/hooks/portao_escrita.py\"",
+            "timeout": 20
           }
         ]
       }

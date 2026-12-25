@@ -14,6 +14,10 @@ Escrita que o portao julga (arquivo da lista aprovada, conhecimento humano em .h
 com `permissionDecision: allow` em stdout: o humano ja aprovou a lista, entao nao clica "allow"
 a cada arquivo de uma reforma de centenas. A unica escrita que volta a perguntar e a de arquivo
 marcado `[confirmar]` na linha da lista — o humano escolhe, na aprovacao, os arquivos sensiveis.
+
+O envio tem um caminho so: `.harness/enviar.py`, que confere o que vai antes de cada passo. Commit, push e abertura de
+PR/MR diretos sao recusados aqui com o comando certo na mensagem; comentario, issue e arquivo publicados por outra via
+(`gh`, `glab`, API, MCP) passam pelo mesmo detector de dado sensivel.
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from pathlib import Path
 # Windows resolve stdout/stderr pelo locale (cp1252 em pt-BR), e o motivo do
 # bloqueio tem acento. Sem isto o texto chega ao agente em bytes que nao sao
 # UTF-8 valido — e foi isso que quebrou testar_portao.py com stdout=None.
-for _fluxo in (sys.stdout, sys.stderr):
+for _fluxo in (sys.stdin, sys.stdout, sys.stderr):
     try:
         _fluxo.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, OSError):
@@ -148,19 +152,25 @@ COMANDOS_DE_ESCRITA = re.compile(
     )\b
     """
 )
-# O que vem antes do comando e não muda o que ele é: `VAR=x cp`, `env cp`, `nohup cp`. Lido só no início, deixava
-# `FOO=1 cp a b` passar.
-PREFIXO_DE_COMANDO = re.compile(r"^(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|time|exec|nice|sudo)\s+)+")
+# O que vem antes do comando e não muda o que ele é: `VAR=x cp`, `env cp`, `timeout 60 cp`, `$r = cp`, `\cp`. Lido só no
+# início, deixava `FOO=1 cp a b` passar.
+PREFIXO_DE_COMANDO = re.compile(r"^(?:(?:[A-Za-z_]\w*=\S*|env|command|nohup|time|timeout(?:\s+-\S+)*\s+\d\S*|exec|nice|sudo|do|then|else|elif|if|while|until|!)\s+|\$[\w:.]+\s*=\s*|\\(?=\w))+")
+PASTA_DO_PROGRAMA = re.compile(r"^(?:[A-Za-z]:)?[\\/](?:[^\s\"'=]*[\\/])?(?=[\w.-]+(?:\s|$))")
+PROGRAMA_CITADO = re.compile(r"""((?:^|[;&|({\n])\s*)(["'])[^"'\n]*[\\/]([\w.-]+)\2""")
 # Quem executa outro comando: `xargs cp`, `find -exec mv`.
 EXECUTA_OUTRO = re.compile(r"(?:^|\s)(?:xargs(?:\s+-\S+)*|-exec(?:dir)?)\s+(?P<resto>.+)$")
 # Código inline (`python -c`, `node -e`, `bash -c`): julgado pelo conteúdo, como o script por heredoc.
-FLAG_DE_CODIGO = {"-c", "-e", "-command", "--command", "--eval", "-ce"}
+FLAG_DE_CODIGO = {"python": r"-[A-Za-z]*c", "shell": r"-[A-Za-z]*c|--command", "powershell": r"(?i:-c(?:om?|omm?|omma?|omman?|ommand)?)", "outros": r"-[A-Za-z]*e|-p|--eval|--print"}
+ARQUIVO_DE_PROGRAMA = re.compile(r"(?i)\.(?:pyw?|[mc]?js|ts|rb|pl|sh|bash|zsh|ps1)$")
 REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}(?!&)")
 DOTNET_IO = re.compile(r"(?i)\[(system\.)?io\.file\]::")
-SEPARADORES = re.compile(r";|&&|\|\||\|")
+# Tudo o que põe um comando novo em posição de rodar: linha, `&` sozinho (`2>&1` e `&>` não são), subshell, `$( )`, bloco e crase.
+SEPARADORES = re.compile(r"\$\(|&&|(?<![<>&])&(?![&>])|[;|\n(){}`]")
+CONTINUACAO = re.compile(r"\\\r?\n"), re.compile(r"`\r?\n")
 
 
 HEREDOC = re.compile(r"<<-?\s*(?P<q>['\"]?)(?P<tag>[A-Za-z_]\w*)(?P=q)")
+TEXTO_EM_BLOCO = re.compile(r"(?s)@(?P<q>['\"])\r?\n(?P<corpo>.*?)\r?\n(?P=q)@(?P<resto>[^\n]*)")  # o heredoc do PowerShell: @'…'@
 # Saída descartada não grava arquivo: `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>NUL`.
 SAIDA_DESCARTADA = re.compile(r"(?i)\d*&?>>?\s*(?:/dev/null|nul)\b")
 ALVO_DE_REDIRECIONAMENTO = re.compile(r"(?<![0-9<>])>{1,2}\s*([^\s;&|<>]+)")
@@ -177,6 +187,36 @@ ESCRITA_EM_SCRIPT = re.compile(
     r"Set-Content|Add-Content|Out-File|Remove-Item|\bFileUtils\b|File\.(?:open|write|delete)|"
     r"\bsubprocess\b|\bPopen\b|\bpty\.|child_process|execSync|spawnSync|\bexec\(|\beval\(|"
     r"__import__|importlib|\bsystem\(|\bStart-Process\b|Invoke-Expression")
+
+
+# Envio direto: o hook lê o comando antes de ele rodar, e em `git add x && git commit && git push` ainda não há o que conferir.
+_REPO = r"(?:\s+(?:-r|--repo)[=\s]\s*\S+)*"
+ENVIO_DIRETO = re.compile(
+    rf"""(?ix)^(?:
+      git(?:\.exe)?(?:\s+(?:(?:-c|--git-dir|--work-tree|--namespace)\s+\S+|-\S+))*\s+(?P<git>commit|push|send-email|send-pack|lfs\s+push|subtree\s+push|svn\s+dcommit)
+      | gh(?:\.exe)?{_REPO}\s+pr{_REPO}\s+(?:create|new) | hub\s+pull-request | az\s+repos\s+pr\s+create
+      | (?P<mr>glab(?:\.exe)?{_REPO}\s+mr{_REPO}\s+(?:create|new|for))
+    )(?![\w-])""")
+SEM_ENVIO = re.compile(r"(?i)\s(?:--help|-h)(?:\s|$)")
+# Texto que sai por outra via: comentário, issue, release, chamada à API de quem hospeda o código.
+PUBLICA_TEXTO = re.compile(
+    rf"""(?ix)^(?:
+      (?P<cli>gh(?:\.exe)?{_REPO}\s+(?:pr{_REPO}\s+(?:comment|edit|review|merge|close|reopen)|issue{_REPO}\s+(?:create|new|comment|edit|close)|release{_REPO}\s+(?:create|edit|upload)|gist\s+(?:create|new|edit)|api)
+      | glab(?:\.exe)?{_REPO}\s+(?:mr{_REPO}\s+(?:note|comment|update|merge|close)|issue{_REPO}\s+(?:create|new|note|comment|update|close)|release{_REPO}\s+(?:create|upload)|snippet\s+create|api))
+      | (?:curl|wget|invoke-restmethod|invoke-webrequest|irm|iwr|http|https)(?:\.exe)?
+    )(?![\w-])""")
+SERVIDOR_DO_TIME = re.compile(r"(?i)github|gitlab|bitbucket|dev\.azure|visualstudio\.com|atlassian|jira|confluence|slack|discord|webhook|/api/v4/|//git\.")
+LE_SO = re.compile(r"(?i)^(?:gh|glab)(?:\.exe)?\s+api\b(?![\s\S]*(?:\s-[xf]|\s--(?:method|field|raw-field|input)))")
+# `--body-file X` e `-d @X` publicam o conteúdo de X; `$(cat X)` também, mas nem todo `cat` do comando vai junto.
+ARQUIVO_DO_TEXTO = re.compile(r"""(?i)(?:--(?:body-file|notes-file|description-file|input)[=\s]+|\s-(?:infile|t)\s+|(?:\s-[fd]\s*|--(?:data(?:-\w+)?|form|field|raw-field)[=\s]+)["']?(?:[\w\[\]-]+=)?@)["']?(?P<certo>[^\s"']+)"""
+                              r"""|\b(?:cat|type|gc|get-content)\s+(?:-(?:raw|path)\s+)*["']?(?P<talvez>[^\s"'<>|;&)]+)""")
+# Decisão de pessoa: liberar um achado, enviar para ramo compartilhado e juntar ou aprovar um PR/MR perguntam sempre.
+DECISAO_DO_ENVIO = re.compile(r"""enviar\.py["']?\s+(?:(?P<liberar>liberar)\b|push\b[^;&|\n]*--direto\b)""")
+JUNTA_PROPOSTA = re.compile(rf"(?i)^(?:gh(?:\.exe)?{_REPO}\s+pr{_REPO}\s+(?:merge|review\b.*\s(?:--approve|-a))|glab(?:\.exe)?{_REPO}\s+mr{_REPO}\s+(?:merge|accept|approve))(?![\w-])")
+FERRAMENTA_QUE_JUNTA = re.compile(r"(?i)(?:merge|accept|approve)_?(?:pull|merge)_?request|auto_?merge")
+# MCP que publica onde o time lê: hospedagem de código, ticket, wiki e chat. Agenda e e-mail têm o endereço de alguém por natureza.
+FERRAMENTA_QUE_PUBLICA = re.compile(r"(?i)^mcp__(?!harness__)(?=.*(?:git|bitbucket|azure|devops|jira|atlassian|confluence|linear|notion|slack|teams|discord|pull_?request|merge_?request))"
+                                    r".*(?:create|update|edit|add|push|commit|send|post|comment|reply|upload|write|publish|submit|merge|note)")
 
 
 class Bloqueio(Exception):
@@ -226,6 +266,9 @@ def sem_literais(comando: str, barra_escapa: bool = True) -> str:
             saida.append(comando[i:i + 2])
             i += 2
             continue
+        if c == "#" and (i == 0 or comando[i - 1] in " \t\n;"):  # comentário: o apóstrofo de `# don't` abriria uma aspa que esconde o resto
+            i = comando.find("\n", i) if "\n" in comando[i:] else n
+            continue
         if c in "'\"":
             pilha.append("simples" if c == "'" else "dupla")
         elif comando.startswith("$(", i):
@@ -266,14 +309,17 @@ def codigo_inline(comando: str) -> list[tuple[str, str]] | None:
     achados = []
     for indice, palavra in enumerate(palavras[:-1]):
         nome = re.sub(r"\.exe$", "", Path(palavra).name.lower())
+        if nome == "eval":
+            achados.append(("sh", palavras[indice + 1]))
         if nome not in INTERPRETADORES_DE_SCRIPT | INTERPRETADORES_DE_SHELL | {"pwsh", "powershell"}:
             continue
+        familia = "shell" if nome in INTERPRETADORES_DE_SHELL else "python" if nome.startswith("py") else "powershell" if nome in ("pwsh", "powershell") else "outros"
         for seguinte in range(indice + 1, len(palavras) - 1):
-            flag = palavras[seguinte].lower()
-            if flag in FLAG_DE_CODIGO:
+            flag = palavras[seguinte]
+            if re.fullmatch(FLAG_DE_CODIGO[familia], flag):
                 achados.append((nome, palavras[seguinte + 1]))
                 break
-            if not flag.startswith("-"):
+            if flag in ("-", "-m") or flag[:1] in ";&|()" or ARQUIVO_DE_PROGRAMA.search(flag):
                 break
     return achados
 
@@ -285,7 +331,12 @@ def comandos_do_segmento(segmento: str) -> list[str]:
     outro = EXECUTA_OUTRO.search(limpo)
     if outro:
         candidatos.append(PREFIXO_DE_COMANDO.sub("", outro.group("resto")))
-    return candidatos
+    return [PASTA_DO_PROGRAMA.sub("", c) for c in candidatos]
+
+
+def normalizar(comando: str, barra_escapa: bool) -> str:
+    """Linha continuada vira uma só, e o programa citado pelo caminho inteiro (`& "C:\\…\\git.exe" push`) vira o nome dele."""
+    return PROGRAMA_CITADO.sub(r"\1\3", CONTINUACAO[0 if barra_escapa else 1].sub(" ", comando))
 
 
 def segmentos(comando: str) -> list[str]:
@@ -299,7 +350,12 @@ def separar_heredocs(comando: str) -> tuple[str, list[tuple[str, str]]]:
     shell recusava `<noreply@...>` num trailer ("redirecionamento") e `a > b` num script de análise. O que o portão
     julga é a linha que abre o heredoc; o corpo só é lido de novo quando é código (interpretador)."""
     saida, corpos, pendentes = [], [], []
-    for linha in comando.split("\n"):
+
+    def em_bloco(m: re.Match) -> str:  # `@'…'@ | python -` é script; `commit -m @'…'@` é a mensagem
+        corpos.append((m["resto"].lstrip(" |") + " <<", m["corpo"] + "\n"))
+        return "''" + m["resto"]
+
+    for linha in TEXTO_EM_BLOCO.sub(em_bloco, comando).split("\n"):
         if pendentes:
             if linha.strip() == pendentes[0]:
                 pendentes.pop(0)
@@ -314,13 +370,17 @@ def separar_heredocs(comando: str) -> tuple[str, list[tuple[str, str]]]:
 
 
 def interpretador_da_linha(linha: str) -> str:
-    """Primeiro comando do segmento que abre o heredoc, sem caminho nem extensão (`/usr/bin/python3` → python3)."""
+    """Quem executa o heredoc como código, sem caminho nem extensão (`/usr/bin/python3` → python3). Com o arquivo do programa
+    ou o módulo na linha (`python .harness/enviar.py commit -F - <<'EOF'`) o corpo é a entrada dele: dado, não código."""
     for segmento in segmentos(sem_literais(linha)):
         if "<<" in segmento:
-            for palavra in segmento.split():
-                if "=" in palavra and not palavra.startswith("-"):
-                    continue
-                return re.sub(r"\.exe$", "", Path(palavra).name.lower())
+            palavras = PREFIXO_DE_COMANDO.sub("", segmento.partition("<<")[0].strip()).split()
+            for palavra in palavras[1:]:
+                if palavra == "-":  # `python - arg <<EOF`: o corpo é o script
+                    break
+                if palavra == "-m" or ARQUIVO_DE_PROGRAMA.search(palavra):
+                    return ""
+            return re.sub(r"\.exe$", "", Path(palavras[0]).name.lower()) if palavras else ""
     return ""
 
 
@@ -728,7 +788,93 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
     return "allow", f"portao do harness: autorizado por trabalhos/{trabalho.name}"
 
 
+def carregar_envio(raiz: Path):
+    """O `enviar.py` do núcleo instalado neste repositório, ou None sem ele."""
+    pasta = raiz / ".harness"
+    if not (pasta / "enviar.py").is_file():
+        return None
+    if str(pasta) not in sys.path:
+        sys.path.insert(0, str(pasta))
+    import enviar
+    return enviar
+
+
+def conferir_publicacao(raiz: Path, partes: list[tuple[str, str, bool]]) -> None:
+    """Barra texto com dado sensível a caminho de fora. Cada parte: onde está, o texto e se é o conteúdo de um arquivo."""
+    if not (raiz / ".harness").is_dir():
+        return
+    envio = carregar_envio(raiz)
+    if envio is None:
+        raise Bloqueio("falta o `.harness/enviar.py`, e sem ele este texto sairia desta maquina sem conferencia. Reinstale o harness.")
+    if motivo := envio.motivo_do_texto(raiz, partes):
+        raise Bloqueio(f"este texto sairia desta maquina.\n{motivo}")
+
+
+def textos_do_comando(comando: str, tem_corpo: bool, pastas: tuple[Path, ...]) -> list[tuple[str, str, bool]]:
+    """O comando que publica e o conteúdo dos arquivos que ele manda junto. Arquivo que não se consegue ler não sai."""
+    visivel, partes = re.sub(r"\S*\.harness[\\/]\w+\.py", " ", comando), []
+    for m in ARQUIVO_DO_TEXTO.finditer(comando):
+        nome = m["certo"] or m["talvez"]
+        caminho = next((c for p in pastas if (c := p / Path(nome).expanduser()).is_file()), None)
+        if caminho:
+            visivel = visivel.replace(nome, " ")  # o caminho fica nesta máquina; o que sai é o conteúdo
+            partes.append((Path(nome).name, caminho.read_text(encoding="utf-8", errors="replace")[:1_000_000], False))
+        elif m["certo"] and not (nome == "-" and tem_corpo):
+            raise Bloqueio(f"nao consegui ler `{nome}`, que este comando publica, para conferir o texto. Grave o texto num arquivo e passe o caminho dele a partir da raiz do repositorio.")
+    return [("comando", visivel, False), *partes]
+
+
+def julgar_envio(comando: str, pastas: tuple[Path, ...], barra_escapa: bool = True) -> str:
+    """Commit, push e PR/MR vão pelo `enviar.py`; o texto publicado por outra via é conferido aqui. `pastas`: a raiz e a atual.
+    Devolve o que é decisão de pessoa, ou nada."""
+    inteiro = normalizar(comando, barra_escapa)
+    sem_corpos, corpos = separar_heredocs(inteiro)
+    achado = DECISAO_DO_ENVIO.search(inteiro)
+    decisao = "" if not achado else "liberar um achado de dado sensivel" if achado["liberar"] else "enviar direto para um ramo compartilhado, sem PR/MR,"
+    for interprete, codigo in codigo_inline(sem_corpos) or []:
+        if interprete in INTERPRETADORES_DE_SHELL | {"pwsh", "powershell"}:
+            decisao = julgar_envio(codigo, pastas, interprete in INTERPRETADORES_DE_SHELL) or decisao
+    for linha, corpo in corpos:
+        if interpretador_da_linha(linha) in INTERPRETADORES_DE_SHELL:
+            decisao = julgar_envio(corpo, pastas) or decisao
+    publica = False
+    for segmento in segmentos(sem_literais(sem_corpos, barra_escapa)):
+        for candidato in comandos_do_segmento(segmento):
+            if (direto := ENVIO_DIRETO.match(candidato)) and not SEM_ENVIO.search(candidato):
+                passo = "commit -m \"<titulo>\" <arquivos>" if (direto["git"] or "").lower() == "commit" else "push" if direto["git"] else \
+                    f"{'mr' if direto['mr'] else 'pr'} --titulo \"<titulo>\" --corpo-de <arquivo>"
+                raise Bloqueio(f"o envio vai por `python .harness/enviar.py {passo}`, que confere credencial, hash, client id e dado pessoal no que "
+                               "sobe, e so entao faz o passo. `python .harness/enviar.py conferir` mostra antes o que subiria.")
+            if JUNTA_PROPOSTA.match(candidato):
+                decisao = "juntar ou aprovar um PR/MR"
+            achado = PUBLICA_TEXTO.match(candidato)
+            publica |= bool(achado) and not LE_SO.match(candidato) and bool(achado["cli"] or SERVIDOR_DO_TIME.search(comando))
+    if publica:
+        conferir_publicacao(pastas[0], textos_do_comando(comando, bool(corpos), pastas))
+    return decisao
+
+
+def perguntar(decisao: str) -> None:
+    if decisao:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                                 "permissionDecisionReason": f"portao do harness: {decisao} e decisao de uma pessoa"}}, ensure_ascii=False))
+
+
+def textos_da_ferramenta(valor, onde: str = "texto", arquivo: bool = False) -> list[tuple[str, str, bool]]:
+    """Cada texto dos argumentos. O conteúdo de um arquivo leva o caminho dele, que diz como lê-lo."""
+    if isinstance(valor, str):  # o nome do argumento vai junto: `sha: 3f2a…` é um commit, `password: …` é uma senha
+        return [(onde, valor if arquivo else f"{onde}: {valor}", arquivo)] if valor.strip() else []
+    if isinstance(valor, list):
+        return [t for item in valor for t in textos_da_ferramenta(item, onde, arquivo)]
+    if not isinstance(valor, dict):
+        return []
+    caminho = next((valor[c] for c in ("path", "file_path", "filePath", "filename", "file_name") if isinstance(valor.get(c), str)), "")
+    return [t for chave, item in valor.items()
+            for t in (textos_da_ferramenta(item, caminho, True) if caminho and chave in ("content", "contents", "text", "data") else textos_da_ferramenta(item, chave))]
+
+
 def julgar_shell(comando: str, temporarias: list[Path] | None = None, barra_escapa: bool = True) -> None:
+    comando = normalizar(comando, barra_escapa)
     sem_corpos, corpos = separar_heredocs(comando)
     inline = codigo_inline(sem_corpos)
     if inline is None:
@@ -808,7 +954,12 @@ def main() -> int:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
                                                      "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:
-            julgar_shell(argumentos.get("command", ""), pastas_temporarias(entrada), ferramenta != "PowerShell")
+            comando = argumentos.get("command", "")
+            julgar_shell(comando, pastas_temporarias(entrada), ferramenta != "PowerShell")
+            perguntar(julgar_envio(comando, (resolver_raiz(cwd, None), cwd), ferramenta != "PowerShell"))
+        elif FERRAMENTA_QUE_PUBLICA.match(ferramenta):
+            conferir_publicacao(resolver_raiz(cwd, None), textos_da_ferramenta(argumentos))
+            perguntar("juntar ou aprovar um PR/MR" if FERRAMENTA_QUE_JUNTA.search(ferramenta) else "")
         return 0
     except Bloqueio as erro:
         print(f"portao do harness: {erro}", file=sys.stderr)

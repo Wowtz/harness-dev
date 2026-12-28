@@ -42,7 +42,7 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 GITHUB = "https://raw.githubusercontent.com"
@@ -767,6 +767,16 @@ def suporte_de(con: sqlite3.Connection, produto: str, versao: str, hoje: date | 
     r = max(exatas, key=lambda x: (len(x["ciclo"].split("-")[0]), x["fim"])) if exatas else max(cobertas, key=lambda x: (not x["vencido"] and not x["fim"], x["fim"]))
     fim = _data(r["fim"])
     return {"ciclo": r["ciclo"], "fim": r["fim"], "vencido": bool(r["vencido"]) or (fim is not None and fim < (hoje or date.today()))}
+
+
+RE_DO_SERVIDOR_IIS = re.compile(r"(?i)^Microsoft\b.*(?:\.NET Framework|\bASP\.NET\b(?! Core)|Internet Information|\bIIS\b)")
+
+
+def exploradas_no_iis(con: sqlite3.Connection, hoje: date | None = None, dias: int = 365) -> list[dict]:
+    """Falhas do .NET Framework e do IIS que a CISA registrou como exploradas no último ano, a mais nova primeiro. A correção é
+    a atualização do servidor, e o código não mostra se ela foi instalada."""
+    desde = f"{(hoje or date.today()) - timedelta(days=dias):%Y-%m-%d}"
+    return [dict(r) for r in con.execute("SELECT * FROM kev WHERE incluido >= ? ORDER BY incluido DESC, cve DESC", (desde,)) if RE_DO_SERVIDOR_IIS.search(r["nome"])]
 
 
 def descrever_cwe(con: sqlite3.Connection, numero: int) -> dict | None:

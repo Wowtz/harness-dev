@@ -13,7 +13,7 @@ import re
 import sqlite3
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 
 import base_seguranca as base
@@ -23,6 +23,7 @@ from fragilidades_config import LIMITE_DE_TEXTO, _bloco_ao_redor, _item_de_yaml,
 
 RE_PROJETO = re.compile(r"\.(?:cs|vb|fs)proj$", re.I)
 RE_PROJETO_DE_TESTE = re.compile(r"(?i)(?:tests?|testes?|specs?|benchmarks?)\.(?:cs|vb|fs)proj$|(?:^|/)(?:tests?|testes?)/")
+RE_WEB_DO_FRAMEWORK = re.compile(r"(?i)349c5851-65df-11da-9384-00065b846f21|MSBuild\.SDK\.SystemWeb|Microsoft\.NET\.Sdk\.Web\b")
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ def _csproj(texto: str, herdado: str, centrais: dict[str, str]):
 def _dotnet(raiz: Path, arquivos: list[str], inventario: Inventario) -> None:
     centrais = {k: _resolver(v, *[_ler(raiz / a) for a in arquivos if PurePosixPath(a).name.startswith("Directory.") and a.endswith(".props")])
                 for k, v in _versoes_centrais(raiz).items()}
-    sem_restauracao = []
+    sem_restauracao, no_iis = [], set()
     for rel in arquivos:
         caminho, nome_do_arquivo = raiz / rel, PurePosixPath(rel).name
         if RE_PROJETO.search(rel):
@@ -145,6 +146,9 @@ def _dotnet(raiz: Path, arquivos: list[str], inventario: Inventario) -> None:
             alvos = ["net" + t[1:].replace(".", "") if re.fullmatch(r"v[\d.]+", t) else t for t in alvos]
             for tfm in alvos:
                 inventario.plataformas.append(("tfm", tfm, rel, _linha(texto, texto.find("TargetFramework")), projeto))
+                if re.match(r"net[234]\d", tfm) and RE_WEB_DO_FRAMEWORK.search(texto):
+                    no_iis.add(str(PurePosixPath(rel).parent))
+                    inventario.plataformas.append(("iis", tfm, rel, _linha(texto, texto.find("TargetFramework")), projeto))
             restaurado, trava = caminho.parent / "obj" / "project.assets.json", caminho.parent / "packages.lock.json"
             if restaurado.is_file():
                 inventario.dependencias += _assets(restaurado, rel, projeto, inventario, teste, texto)
@@ -177,6 +181,9 @@ def _dotnet(raiz: Path, arquivos: list[str], inventario: Inventario) -> None:
         elif nome_do_arquivo == "dotnet-tools.json":
             for nome, dados in (_json(caminho, inventario, rel).get("tools") or {}).items():
                 inventario.dependencias.append(Dependencia("NuGet", nome, dados.get("version", ""), rel, 1, "ferramentas", True, True))
+        elif nome_do_arquivo.lower() == "web.config" and str(PurePosixPath(rel).parent) not in no_iis and \
+                (m := re.search(r"<(?:compilation|httpRuntime)\b[^>]*\btargetFramework=\"([234][\d.]*)\"", texto := _ler(caminho))):  # site sem projeto
+            inventario.plataformas.append(("iis", "net" + m.group(1).replace(".", ""), rel, _linha(texto, m.start()), PurePosixPath(rel).parent.name or raiz.name))
         elif nome_do_arquivo == "global.json" and (sdk := (_json(caminho, inventario, rel).get("sdk") or {}).get("version")):
             inventario.plataformas.append(("sdk", sdk, rel, 1, "SDK"))
     if sem_restauracao:
@@ -524,5 +531,20 @@ def _plataformas(con: sqlite3.Connection, plataformas: list[tuple[str, str, str,
     return achados
 
 
+def _servidor_iis(con: sqlite3.Connection, plataformas: list[tuple[str, str, str, int, str]], hoje: date) -> list[Achado]:
+    """Aplicação que roda em ASP.NET do .NET Framework, quando há falha dele explorada no último ano. Um achado por repositório."""
+    sites = sorted({(arquivo, linha, projeto) for tipo, _, arquivo, linha, projeto in plataformas if tipo == "iis" and not de_teste(arquivo) and not RE_PROJETO_DE_TESTE.search(arquivo)})
+    exploradas = base.exploradas_no_iis(con, hoje) if sites else []
+    if not exploradas:
+        return []
+    nova, nomes = exploradas[0], list(dict.fromkeys(projeto for _, _, projeto in sites))
+    recente = nova["incluido"] >= f"{hoje - timedelta(days=180):%Y-%m-%d}"
+    return [Achado("servidor-com-falha-explorada", sites[0][0], sites[0][1], f".NET Framework no IIS: {nova['cve']}",
+                   f"{len(nomes)} aplicação(ões) em ASP.NET do .NET Framework: {', '.join(nomes[:6])}{f' e mais {len(nomes) - 6}' if len(nomes) > 6 else ''}. {nova['cve']} está no catálogo da CISA de falhas "
+                   f"exploradas desde {_data(nova['incluido'])}{', com uso em ransomware' if nova['resgate'] == 'Known' else ''}. O código não mostra se o servidor já recebeu a correção, que vale para o "
+                   "servidor inteiro, com os outros sites dele." + (f" Do último ano também: {', '.join(x['cve'] for x in exploradas[1:4])}." if exploradas[1:] else ""), CANDIDATO, "critica" if recente else "alta")]
+
+
 def avaliar(con: sqlite3.Connection, inventario: Inventario, hoje: date | None = None) -> list[Achado]:
-    return inventario.achados + _pacotes(con, inventario.dependencias) + _plataformas(con, inventario.plataformas, hoje or date.today())
+    hoje = hoje or date.today()
+    return inventario.achados + _pacotes(con, inventario.dependencias) + _plataformas(con, inventario.plataformas, hoje) + _servidor_iis(con, inventario.plataformas, hoje)

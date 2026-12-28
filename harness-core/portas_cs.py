@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from alcance_cs import RE_TRATADOR, Metodo, coletar_metodos
@@ -33,7 +34,22 @@ RE_PORTA_DE_LOGIN = re.compile(r"(?i)log[io]n|signin|sign-in|autentic|authentica
                                r"cadastro/novo|primeiro-?acesso|convite")
 RE_PORTA_INOFENSIVA = re.compile(r"(?i)health|\bhc\b|liveness|readiness|alive|ready|\bping\b|version|versao|status$|metrics|favicon|robots|"
                                  r"log-?(?:out|off)|sign-?out|\bsair$|/(?:error|erro|privacy|privacidade|terms|termos|about|sobre|access-?denied|lockout)$")
-RE_PORTA_DE_AVISO = re.compile(r"(?i)webhook|callback|postback|notificac\w*/|notify|hook\b")
+RE_PORTA_DE_AVISO = re.compile(r"(?i)webhook|callback|postback|notificac\w*/|notify|hook\b|\bipn\b|retorno[-_/]?(?:pix|boleto|pagamento|cobranca|banc)|event-?grid")
+# O que o aviso de fora precisa além da assinatura. Cada padrão só diz que o assunto aparece no que a porta alcança; se está certo, a leitura mostra.
+RE_ASSINATURA_DO_AVISO = re.compile(r"(?i)hmac|signature|assinatura|FixedTimeEquals|ConstructEvent|x-hub")
+RE_HORA_DO_AVISO = re.compile(r"(?i)toler[aâ]n|timestamp|unixtime|\bskew|ConstructEvent|svix|standard_?webhooks|TimeSpan\.From|Date\.now\(|\btime\.time\(|x-hub")  # o GitHub não manda hora assinada
+RE_AVISO_REPETIDO = re.compile(r"(?i)idempot|duplicad|duplicat|replay|repetid|\bja_?(?:process|receb|trat|exist)\w*|already|on\s+conflict|\b(?:23505|2601|2627|P2002|11000)\b|UniqueConstraint|"
+                               r"DbUpdateException|IntegrityError|TryAdd|NotExists|\bnx\b|setnx|inbox|\bmerge\s+into|\b(?:Any|Exists?)(?:Async)?\(|get_or_create|insert\s+(?:or\s+)?ignore")
+RE_CONFERE_NO_PROVEDOR = re.compile(
+    r"(?i)\.(?:GetAsync|GetFromJsonAsync|GetStringAsync|GetByteArrayAsync|GetStreamAsync|SendAsync|GetJsonAsync|ExecuteGetAsync)\b|HttpMethod\.Get|RestRequest|\bretrieve\w*\(|PaymentIntentService|\baxios\b|"
+    r"\bfetch\(|\bgot\(|requests\.get|\bhttpx\b|\b(?:Consult|Obter|Obt[eé]m|Buscar?|Confirm|Confer|Verific|Get|Fetch)\w*(?:Provedor|Banco|Psp|Cobranca|Pix|Pagamento|Payment|Charge|Transac|Transfer|Situacao|Status)\w*\(|"
+    r"\b\w*(?:provedor|paymentprovider|gateway|psp|client|api)\.(?:Consult|Obter|Obt[eé]m|Buscar?|Confirm|Get|Fetch|Find)\w*\(")
+RE_COMPARA_O_VALOR = re.compile(r"(?i)\b\w*(?:valor|amount|total)\w*\s*(?:[!=]=|is not)|[!=]=\s*(?:\w+\.)*\w*(?:valor|amount|total)|\b\w*(?:valor|amount|total)\w*\.(?:Equals|CompareTo)\(")
+RE_AVISO_DE_DINHEIRO = re.compile(r"(?i)pix(?!el)|pagament|payment|cobran[cç]a|boleto|\bcharge|invoice|\bfatura|transfer[eê]nc|\bpaid\b|\bpag[oa]\b|end_?to_?end_?id|\btxid\b|refund|estorn|mercado_?pago|stripe|"
+                                  r"pagseguro|pagbank|gerencianet|efipay|asaas|iugu|cielo|pagar_?me|adyen|paypal|creditar|saldo")
+_REFAZ = r"(?:JsonSerializer\.Serialize\w*|JsonConvert\.SerializeObject|JSON\.stringify|json\.dumps)\("
+RE_REFEITO = re.compile(r"\b(\w+)\s*=\s*[^;=\n]{0,160}" + _REFAZ)
+_CALCULA, _ASSINATURA = r"(?:ComputeHash|HashData|\.update|hmac\.new)\w*\(", r"(?i:\b[\w.]*(?:assin|signat|hmac)\w*(?:\.\w+)?\()"
 RE_CONFERE_ASSINATURA = re.compile(r"(?i)hmac|signature|assinatura|FixedTimeEquals|ConstructEvent|x-hub|verify\w*\(|valida\w*(?:token|chave|assin)|"
                                    r"api[-_]?key|secret|segredo")
 RE_ALTERA = re.compile(r"^(?:POST|PUT|DELETE|PATCH|HUB|SOAP|GRPC|GRAPHQL)")
@@ -58,6 +74,7 @@ class Porta:
     linha_final: int = 0
     comentada: int = 0               # linha em que a proteção está comentada
     confere_assinatura: bool = False
+    falta: list[str] = field(default_factory=list)    # aviso de fora: o que não aparece no que ele alcança
     limitada: bool = False           # [EnableRateLimiting] ou RequireRateLimiting
     devolve: list[str] = field(default_factory=list)
     alcanca: list[str] = field(default_factory=list)  # regras dos achados que esta porta alcança (seguranca.py)
@@ -69,6 +86,11 @@ class Porta:
     @property
     def aberta(self) -> bool:
         return self.acesso in (ANONIMO, ANONIMO_DECLARADO)
+
+    @property
+    def recebe_aviso(self) -> bool:
+        """Outro sistema chama aqui para contar que algo aconteceu."""
+        return bool(RE_PORTA_DE_AVISO.search(f"{self.rota} {self.nome}") and RE_ALTERA.match(self.verbo.replace("ANY", "POST")))
 
 
 @dataclass
@@ -85,6 +107,7 @@ class FatosCs:
     csp: bool = False
     hsts: bool = False
     host: bool = False
+    certificado: bool = False                               # pede certificado do cliente (mTLS)
     middlewares: set[str] = field(default_factory=set)      # classes de middleware que respondem 401/403
     usados: set[str] = field(default_factory=set)           # nomes citados em UseMiddleware<X> / UseX
     comentada: tuple[str, int, str] | None = None           # (arquivo, linha, texto) de UseAuthentication comentado
@@ -147,6 +170,7 @@ def _fatos_do_texto(t: str) -> FatosCs:
     fatos.html = bool(re.search(r"\bAdd(?:ControllersWithViews|RazorPages|ServerSideBlazor|RazorComponents|Mvc)\(|\bMap(?:FallbackToFile|RazorPages)\(|\bUseSpa\(", t))
     fatos.csp = bool(re.search(r"Content-Security-Policy|\bUseCsp\(|\bUseSecurityHeaders\(|ContentSecurityPolicy", t))
     fatos.hsts = bool(re.search(r"\bUseHsts\(|Strict-Transport-Security|\bUseSecurityHeaders\(", t))
+    fatos.certificado = bool(re.search(r"CertificateAuthenticationDefaults|\.AddCertificate\(|ClientCertificateMode\.|GetClientCertificateAsync|Connection\.ClientCertificate", t))
     fatos.usados = {u.split(".")[-1] for u in re.findall(r"\bUseMiddleware<\s*([\w.]+)|\.((?:Use|Add|Map|Configure)[A-Z]\w+)\s*[(<]", t) for u in u if u}
     return fatos
 
@@ -483,6 +507,47 @@ def resolver(coletas: dict[str, list[ColetaCs]], referencias: dict[str, set[str]
     return saida
 
 
+# ---------------------------------------------------------------- aviso de fora (webhook)
+def confirma_o_pagamento(codigo: str) -> bool:
+    """Busca o pagamento no provedor e compara o valor: é o que faz o consumidor de quem só guarda o aviso na porta."""
+    return bool(RE_CONFERE_NO_PROVEDOR.search(codigo) and RE_COMPARA_O_VALOR.search(codigo))
+
+
+def _assina_o_refeito(texto: str) -> bool:
+    """O HMAC sai do objeto transformado de novo em JSON. Método a método, que o mesmo nome noutro método é outra variável."""
+    for posicao, bloco in enumerate(texto.split("\f")):
+        if not RE_ASSINATURA_DO_AVISO.search(bloco):
+            continue
+        refeito = "|".join([_REFAZ, *sorted({rf"\b{re.escape(m.group(1))}\b" for m in RE_REFEITO.finditer(bloco)})])
+        # na própria porta vale também entregar o texto refeito a quem confere: `AssinaturaValida(JsonSerializer.Serialize(aviso), …)`
+        if re.search(rf"(?:{_CALCULA}{'' if posicao else '|' + _ASSINATURA})[^;\n]{{0,240}}(?:{refeito})", bloco):
+            return True
+    return False
+
+
+def conferir_aviso(p: Porta, texto: str, confirma_depois: Callable[[], bool] = lambda: False) -> None:
+    """Pergunta ao código que a porta alcança (`texto`, sem comentários) se ele trata o que todo aviso de fora precisa. `confirma_depois` olha o resto do projeto."""
+    p.confere_assinatura = p.confere_assinatura or bool(RE_ASSINATURA_DO_AVISO.search(texto))
+    if p.confere_assinatura and _assina_o_refeito(texto):
+        p.falta.append("a assinatura é calculada sobre o JSON refeito, não sobre os bytes recebidos: um espaço ou campo desconhecido a mais já muda o resultado")
+    if p.confere_assinatura and not RE_HORA_DO_AVISO.search(texto):
+        p.falta.append("não vi conferência da hora do envio (um aviso capturado vale para sempre)")
+    if not RE_AVISO_REPETIDO.search(texto):
+        p.falta.append("não vi recusa de aviso repetido (id do evento com índice único)")
+    if RE_AVISO_DE_DINHEIRO.search(f"{p.rota} {p.nome} {texto}") and not RE_CONFERE_NO_PROVEDOR.search(texto) and not confirma_depois():
+        p.falta.append("fala de dinheiro e não vi busca de valor e situação na API do provedor antes do efeito")
+
+
+def avaliar_aviso(p: Porta, sem_assinatura: str) -> list[Achado]:
+    resto = "; ".join(p.falta)
+    if sem_assinatura and not p.confere_assinatura:
+        return [_achado("webhook-sem-assinatura", p, sem_assinatura + (f" Além disso, {resto}." if resto else ""), certeza=CANDIDATO)]
+    if not p.falta:
+        return []
+    return [_achado("webhook-incompleto", p, f"{resto[0].upper()}{resto[1:]}. Confira no que ele chama e no consumidor da fila.", certeza=CANDIDATO,
+                    gravidade="alta" if "dinheiro" in resto else "media")]
+
+
 # ---------------------------------------------------------------- achados
 def _achado(regra: str, p: Porta, detalhe: str, **extra) -> Achado:
     return Achado(regra, p.arquivo, p.linha, extra.pop("trecho", p.assinatura), detalhe, portas=[p.assinatura], **extra)
@@ -530,9 +595,8 @@ def avaliar(projeto: str, portas: list[Porta], fatos: FatosCs, entidades: set[st
                 not RE_PORTA_DE_AVISO.search(p.rota + p.nome) and not RE_PORTA_INOFENSIVA.search(p.rota):
             achados.append(_achado("endpoint-sem-autenticacao", p, f"{p.motivo}: aberto de propósito e altera dado ou dispara ação; confirme o motivo.",
                                    certeza=CANDIDATO, gravidade="media"))
-        if p.aberta and RE_PORTA_DE_AVISO.search(p.rota + p.nome) and RE_ALTERA.match(p.verbo) and not p.confere_assinatura:
-            achados.append(_achado("webhook-sem-assinatura", p, "Recebe aviso de fora e o método não confere assinatura; confira o que ele chama.",
-                                   certeza=CANDIDATO))
+        if p.recebe_aviso and (p.aberta or fatos.certificado and re.search(r"(?i)webhook|postback|callback", p.rota)):
+            achados += avaliar_aviso(p, "Recebe aviso de fora e nem o método nem o que ele chama confere assinatura." if p.aberta else "")
         if p.verbo.startswith("GET") and (secretos := [x for x in p.parametros if RE_PARAMETRO_SECRETO.match(x)]):
             achados.append(_achado("segredo-na-url", p, f"`{secretos[0]}` vai na URL."))
         elif p.verbo.startswith("GET") and re.search(r"(?i)\{cpf\b", p.rota):

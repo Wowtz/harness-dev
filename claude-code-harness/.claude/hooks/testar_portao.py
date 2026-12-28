@@ -79,6 +79,8 @@ CASOS = [
     ("escrita autorizada por trabalho aprovado", "Write", {"file_path": "src/Program.cs"}, False),
     ("arquivo fora da lista do trabalho aprovado", "Write", {"file_path": "src/Outro.cs"}, True),
     ("arquivo de trabalho apenas pendente", "Edit", {"file_path": "src/Fila.cs"}, True),
+    ("mesmo nome da lista, em outra pasta", "Write", {"file_path": "worker/Program.cs"}, True),
+    ("mesmo nome da lista, na raiz", "Write", {"file_path": "Program.cs"}, True),
     ("gerado: mapa-semantico", "Write", {"file_path": ".harness/mapa-semantico.jsonl"}, True),
     ("gerado: catalogo", "Write", {"file_path": ".harness/catalogo.json"}, True),
     ("envelope de partição", "Write", {"file_path": ".harness/eventos-3.jsonl"}, False),
@@ -362,6 +364,24 @@ def testar_sessao(raiz: Path) -> int:
     checar("trabalho cancelado não autoriza",
            "Corrigido.cs" in rodar_hook("deteccao_escrita.py", {"tool_name": "Write", "session_id": "f1"}, repo).stderr)
     return falhas
+
+
+def testar_citacao() -> int:
+    """Como um caminho da lista aprovada casa com o arquivo que se quer escrever."""
+    sys.path.insert(0, str(HOOK.parent))
+    from portao_escrita import cita
+    print("\n=== lista aprovada: qual arquivo cada entrada autoriza")
+    casos = {  # (o que a lista traz, o arquivo): autoriza?
+        ("- `src/Api/Program.cs`", "src/Api/Program.cs"): True, ("- `src/Api/Program.cs`", "src/Worker/Program.cs"): False, ("- `web/package.json`", "package.json"): False,
+        ("- `web/package.json`", "api/package.json"): False, ("- `package.json`", "package.json"): True, ("- `./package.json`", "package.json"): True, ("- `src/Loja.csproj`", "src/Loja.cs"): False,
+        ("- `src/Loja.cs.bak`", "src/Loja.cs"): False, ("- `MeuPedido.cs`", "src/Pedido.cs"): False, ("- `Pedidos/Criar.cs`", "src/App/Pedidos/Criar.cs"): True, ("- `Pedidos/Criar.cs`", "src/App/Notas/Criar.cs"): False,
+        ("- `…/Pedidos/Criar.cs`", "src/App/Pedidos/Criar.cs"): True, ("- `.../Criar.cs`", "src/App/Pedidos/Criar.cs"): True, ("- Criar.cs", "src/App/Pedidos/Criar.cs"): True, ("- **src/a.ts**: ajusta", "src/a.ts"): True,
+        ("- [src/a.ts](src/a.ts)", "src/a.ts"): True, ("- src/a.ts:12, src/b.ts.", "src/b.ts"): True, ("- `C:/Repo/loja/src/a.ts`", "src/a.ts"): True, ("- `/home/ana/loja/package.json`", "package.json"): True,
+        ("- `src/Meu Projeto/A.cs`", "src/Meu Projeto/A.cs"): True, ("- `app/pedidos/[id]/page.tsx`", "app/pedidos/[id]/page.tsx"): True, ("- `app/pedidos/[id]/page.tsx`", "app/notas/[id]/page.tsx"): False,
+        ("- `loja-api/src/a.ts`", "src/a.ts"): True, ("- `.github/workflows/build.yml`", ".github/workflows/build.yml"): True, ("- `.github/workflows/build.yml`", "outro/workflows/build.yml"): False}
+    erradas = [k for k, espera in casos.items() if cita(k[0], k[1], k[1].rsplit("/", 1)[-1]) != espera]
+    print(f"  [{'FALHA' if erradas else 'ok '}] {len(casos)} entradas: o mesmo nome em outra pasta não é autorizado" + (f"  → {erradas}" if erradas else ""))
+    return int(bool(erradas))
 
 
 def testar_extras() -> int:
@@ -794,6 +814,92 @@ def testar_publicacao() -> int:
     return falhas
 
 
+# O que o registro público responderia; endereço fora daqui é pacote que não existe, e `fora-do-ar` não responde.
+REGISTRO_DE_MENTIRA = '''
+
+
+def _pedir(url):
+    nome = url.split("/index.json")[0].rsplit("/", 1)[-1].split("text=")[-1].split("packageid:")[-1]
+    if nome == "fora-do-ar":
+        raise SemRegistro("tempo esgotado")
+    antigas = {"zod": ["4.1.0", {}], "rxjs": ["7.8.2", {}], "antigo": ["2.88.2", {"deprecated": "sem manutenção"}]}
+    if "nuget" in url:
+        if nome.lower() != "csvhelper":
+            return None
+        folha = {"catalogEntry": {"version": "33.1.0", "published": "2025-06-01T00:00:00Z", "listed": True}}
+        return {"data": [{"id": "CsvHelper", "totalDownloads": 9000000}]} if "query" in url else {"items": [{"lower": "33.1.0", "upper": "33.1.0", "items": [folha]}]}
+    if nome not in antigas:
+        return None
+    versao, extra = antigas[nome]
+    if "search" in url:
+        return {"objects": [{"package": {"name": nome}, "downloads": {"weekly": 9000000}}]}
+    return {"dist-tags": {"latest": versao}, "time": {"created": "2015-01-01T00:00:00Z", versao: "2025-01-01T00:00:00Z"}, "versions": {versao: extra}}
+'''
+
+
+def testar_pacotes() -> int:
+    """Pacote novo é conferido antes de instalar e antes de entrar no arquivo de pacotes. Nada aqui usa a rede."""
+    import shutil
+    from datetime import date
+    falhas = 0
+    nucleo = HOOK.parents[3] / "harness-core"
+    print("\n=== pacote novo")
+    if not (nucleo / "pacote_novo.py").is_file():
+        print("  (fora do repositório do harness: pacote_novo.py não está aqui, não verificado)")
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        raiz, casa = Path(tmp) / "repo", Path(tmp) / "casa"
+        (raiz / ".harness/trabalhos").mkdir(parents=True)
+        (raiz / ".harness/trabalhos/pacotes.md").write_text("veredito: aprovado\naprovação: Ana | 2026-12-28 | portão guiado\n\n## Arquivos autorizados\n- `web/package.json`\n- `src/Loja.csproj`\n", encoding="utf-8")
+        (raiz / "web/node_modules/.bin").mkdir(parents=True)
+        (raiz / "web/node_modules/.bin/tsc").write_text("x", encoding="utf-8")
+        (raiz / "web/package.json").write_text('{"dependencies": {"rxjs": "~7.8.0"}}', encoding="utf-8")
+        (raiz / "src").mkdir()
+        (raiz / "src/Loja.csproj").write_text("<Project>\n<ItemGroup>\n</ItemGroup>\n</Project>", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "."], cwd=raiz, capture_output=True)
+        (casa / "harness/seguranca").mkdir(parents=True)
+        (casa / "harness/seguranca/estado.json").write_text(json.dumps({"atualizado_em": date.today().isoformat()}), encoding="utf-8")
+        env = {**{k: v for k, v in os.environ.items() if k not in ("CLAUDE_PROJECT_DIR", "HARNESS_SEM_REGISTRO")}, "HARNESS_HOME": str(casa)}
+
+        def portao(ferramenta: str, argumentos: dict, **extra) -> tuple[str, str]:
+            payload = json.dumps({"tool_name": ferramenta, "tool_input": argumentos, "cwd": str(raiz)})
+            r = subprocess.run([sys.executable, str(HOOK)], input=payload, env={**env, **extra}, **UTF8)
+            efeito = json.loads(r.stdout)["hookSpecificOutput"] if r.stdout.strip() else {}
+            return "recusa" if r.returncode == 2 else {"ask": "pergunta", "allow": "libera"}.get(efeito.get("permissionDecision"), "passa"), r.stderr + str(efeito.get("permissionDecisionReason", ""))
+
+        def caso(descricao: str, espera: str, ferramenta: str, argumentos: dict, frase: str = "", **extra) -> None:
+            nonlocal falhas
+            veio, texto = portao(ferramenta, argumentos, **extra)
+            ok = veio == espera and frase in texto
+            falhas += not ok
+            print(f"  [{'ok ' if ok else 'FALHA'}] {veio:8} | {descricao}" + ("" if ok else f"  → esperado {espera}: {texto[:400]}"))
+
+        inventado = {"command": "npm install loja-que-ninguem-fez"}
+        caso("instalação sem o conferidor: o portão não muda", "passa", "Bash", inventado)
+        shutil.copy2(nucleo / "base_seguranca.py", raiz / ".harness")
+        (raiz / ".harness/pacote_novo.py").write_text((nucleo / "pacote_novo.py").read_text(encoding="utf-8") + REGISTRO_DE_MENTIRA, encoding="utf-8")
+        editar = lambda arquivo, velho, novo: {"file_path": arquivo, "old_string": velho, "new_string": novo}
+        referencia = lambda nome, versao: editar("src/Loja.csproj", "</ItemGroup>", f'<PackageReference Include="{nome}" Version="{versao}" />\n</ItemGroup>')
+        for linha in (
+                ("build e teste não consultam nada", "passa", "Bash", {"command": "dotnet build && dotnet test"}), ("npm ci usa a trava, não traz nada novo", "passa", "Bash", {"command": "npm ci"}),
+                ("npx de ferramenta que o projeto já instalou", "passa", "Bash", {"command": "cd web && npx tsc --noEmit"}), ("pacote conhecido", "passa", "Bash", {"command": "npm install zod"}),
+                ("pacote que o repositório já usa", "passa", "Bash", {"command": "npm i rxjs"}), ("nome que não existe", "recusa", "Bash", inventado, "não existe no registro do npm"),
+                ("nome que não existe, no PowerShell, pelo caminho do programa", "recusa", "PowerShell", {"command": "C:\\nodejs\\npm.cmd install loja-que-ninguem-fez"}, "não existe"),
+                ("dotnet add com nome que não existe", "recusa", "PowerShell", {"command": "dotnet add .\\src\\Loja.csproj package Loja.Que.Ninguem.Fez"}, "não existe no nuget.org"),
+                ("o bom não salva o inventado do mesmo comando", "recusa", "Bash", {"command": "npm install zod loja-que-ninguem-fez"}), ("abandonado pelo autor: pessoa decide", "pergunta", "Bash", {"command": "npm i antigo"}, "abandonada"),
+                ("registro fora do ar: pessoa decide", "pergunta", "Bash", {"command": "npm i fora-do-ar"}, "não consegui consultar"),
+                ("nome dentro de texto que não roda", "passa", "Bash", {"command": "cat <<'EOF'\nnpm install loja-que-ninguem-fez\nEOF"}), ("o mesmo texto entregue ao bash", "recusa", "Bash", {"command": "bash <<'EOF'\nnpm install loja-que-ninguem-fez\nEOF"}),
+                ("echo do comando", "passa", "Bash", {"command": "echo 'npm install loja-que-ninguem-fez'"}),
+                ("package.json reescrito com nome que não existe", "recusa", "Write", {"file_path": "web/package.json", "content": '{"dependencies": {"rxjs": "~7.8.0", "loja-que-ninguem-fez": "^1.0.0"}}'}),
+                ("package.json com pacote conhecido", "libera", "Edit", editar("web/package.json", '"rxjs": "~7.8.0"', '"rxjs": "~7.8.0", "zod": "^4.0.0"')),
+                ("package.json: mudar só um script não consulta nada", "libera", "Edit", editar("web/package.json", "{", '{"scripts": {"build": "ng build"}, ')),
+                ("csproj com pacote conhecido", "libera", "Edit", referencia("CsvHelper", "33.1.0")), ("csproj com versão que não existe", "recusa", "Edit", referencia("CsvHelper", "33.9.7"), "a versão 33.9.7 não existe"),
+                ("arquivo fora da lista do trabalho: recusado antes de consultar", "recusa", "Write", {"file_path": "outro/package.json", "content": "{}"}, "trabalho")):
+            caso(*linha)
+        caso("desligado na máquina, instala sem consultar", "passa", "Bash", inventado, HARNESS_SEM_REGISTRO="1")
+    return falhas
+
+
 def main() -> int:
     falhas = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -835,11 +941,13 @@ def main() -> int:
 
         falhas += testar_sessao(raiz)
 
+    falhas += testar_citacao()
     falhas += testar_extras()
     falhas += testar_arvore()
     falhas += testar_requisitos()
     falhas += testar_lembrete()
     falhas += testar_publicacao()
+    falhas += testar_pacotes()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
 

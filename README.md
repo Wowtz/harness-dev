@@ -20,6 +20,7 @@ python claude-code-harness/testar_validar_entrega.py
 python claude-code-harness/testar_envelope.py
 python claude-code-harness/testar_mcp.py
 python claude-code-harness/testar_seguranca.py
+python claude-code-harness/testar_fragilidades.py    # os detectores, em tabela
 python claude-code-harness/testar_envio.py
 python claude-code-harness/.claude/hooks/testar_portao.py
 python harness-kiro/testar_portao.py            # precisa de PyYAML

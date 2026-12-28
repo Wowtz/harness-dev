@@ -121,9 +121,46 @@ permissions:
         - "git stash drop*"
         - "git stash clear*"
       effect: deny
-    # ---- instalar dependência muda o contrato do projeto: pergunta, não bloqueia
+    # ---- instalar dependência muda o contrato do projeto: pergunta, não bloqueia (antes, `seguranca.py --pacote` diz se o nome é bom)
     - capability: shell
-      match: ["pip install *", "npm install *", "dotnet add package*", "npm i *"]
+      match:
+        - "pip install *"
+        - "pip3 install *"
+        - "python -m pip install *"
+        - "python3 -m pip install *"
+        - "py -m pip install *"
+        - "pipx install *"
+        - "pipx run *"
+        - "uv add *"
+        - "uv pip install *"
+        - "uv tool install *"
+        - "uvx *"
+        - "poetry add *"
+        - "pdm add *"
+        - "npm install *"
+        - "npm i *"
+        - "npm add *"
+        - "npm create *"
+        - "npm init *"
+        - "npm exec *"
+        - "npx -y *"
+        - "npx --yes *"
+        - "pnpm add *"
+        - "pnpm dlx *"
+        - "yarn add *"
+        - "yarn dlx *"
+        - "yarn global add *"
+        - "bun add *"
+        - "bunx *"
+        - "ng add *"
+        - "dotnet add * package *"
+        - "dotnet add package*"
+        - "dotnet package add *"
+        - "dotnet tool install*"
+        - "dotnet new install*"
+        - "dnx *"
+        - "nuget install *"
+        - "Install-Package *"
       effect: ask
     # ---- decisão de pessoa: liberar um achado de dado sensível, enviar direto para um ramo compartilhado
     - capability: shell

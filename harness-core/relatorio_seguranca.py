@@ -45,8 +45,9 @@ class Varredura:
 
 
 def crucial(a: Achado) -> bool:
-    """O que interrompe quem está fazendo outra coisa: provado, crítico e, em pacote, já explorado de verdade."""
-    return a.certeza == PROVADO and a.gravidade == "critica" and (a.regra != "pacote-vulneravel" or KEV in a.detalhe)
+    """O que interrompe quem está fazendo outra coisa: provado, crítico e, em pacote, já explorado de verdade. A falha explorada
+    do servidor entra mesmo a confirmar: a resposta não está no código e cada dia conta."""
+    return a.gravidade == "critica" and (a.certeza == PROVADO and (a.regra != "pacote-vulneravel" or KEV in a.detalhe) or a.regra == "servidor-com-falha-explorada")
 
 
 def sem_login(a: Achado) -> bool:
@@ -228,7 +229,7 @@ def _hoje(v: Varredura) -> list[str]:
         if grupo[0].regra not in explicadas:
             linhas += [f"**O que um invasor faz:** {regra.ataque}", "", f"**Conserto:** {regra.conserto}", ""]
             explicadas.add(grupo[0].regra)
-    return linhas + ([] if n else ["Nada provado e crítico. Comece pelas portas sem login (seção 3) e pelas altas de cada repositório.", ""])
+    return linhas + ([] if n else ["Nada crítico e provado. Comece pelas portas sem login (seção 3) e pelas altas de cada repositório.", ""])
 
 
 def _caminhos(v: Varredura) -> list[str]:
@@ -270,7 +271,7 @@ def _por_repositorio(v: Varredura) -> list[str]:
         achados = [a for a in v.abertos(r) if a.certeza == PROVADO and not crucial(a) and a.regra not in DEPENDENCIAS]
         linhas += [f"### {r.nome}", "", f"Ramo `{r.ramo or '—'}`, commit {r.commit or '—'}. {', '.join(f'{n} {lingua}' for lingua, n in r.linguas.most_common(6)) or 'sem código conhecido'}.", ""]
         if r.erro:
-            linhas += [f"**A leitura parou no meio: {r.erro}**", ""]
+            linhas += [f"**Uma parte da leitura não terminou ({r.erro}). O resto foi lido.**", ""]
         if (sumiram := v.corrigidos.get(r.identidade)):
             linhas += [f"Corrigidos desde {v.comparada.get(r.identidade, 'a última varredura')}: " + "; ".join(f"{REGRAS[x['regra']].titulo.lower() if x['regra'] in REGRAS else x['regra']} em `{x['arquivo']}`" for x in sumiram[:12]) +
                        (f"; e mais {len(sumiram) - 12}" if len(sumiram) > 12 else "") + ".", ""]
@@ -322,7 +323,7 @@ def _a_confirmar(v: Varredura) -> list[str]:
               "- não é: `python .harness/seguranca.py --descartar <chave> --motivo \"<o que prova>\"`",
               "- é, e alguém do time decidiu manter: `python .harness/seguranca.py --aceitar <chave> --quem \"<nome>\" --motivo \"<por quê>\" --ate <AAAA-MM-DD>`", ""]
     for r in v.resultados:
-        achados = [a for a in v.abertos(r) if a.certeza == CANDIDATO and a.regra not in DEPENDENCIAS]
+        achados = [a for a in v.abertos(r) if a.certeza == CANDIDATO and not crucial(a) and a.regra not in DEPENDENCIAS]
         if achados:
             linhas += [f"### {r.nome}", "", *_por_regra(achados, v.novos.get(r.identidade, set()))]
     return linhas
@@ -334,7 +335,7 @@ def _nao_lido(v: Varredura) -> list[str]:
     for r in v.resultados:
         partes = [f"{n} arquivo(s) de {lingua}, sem leitor de código (só credenciais foram procuradas)" for lingua, n in r.sem_leitor.most_common(5)]
         partes += [f"{len(r.falhou_ler)} arquivo(s) que o leitor não entendeu: {'; '.join(r.falhou_ler[:3])}"] if r.falhou_ler else []
-        partes += r.avisos + ([f"leitura interrompida: {r.erro}"] if r.erro else [])
+        partes += r.avisos + ([f"parte não lida: {r.erro}"] if r.erro else [])
         linhas += [f"- {r.nome}: {'; '.join(x.rstrip('.') for x in partes)}."] if partes else []
     if v.fora:
         linhas += ["", f"Pastas que ficaram de fora ({len(v.fora)}):", "", *[f"- `{caminho}`: {motivo}" for caminho, motivo in v.fora[:60]]]

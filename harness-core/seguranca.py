@@ -7,13 +7,15 @@
     python .harness/seguranca.py --estado              data da base e o que falta nela
     python .harness/seguranca.py --adiar --quem "Ana"  deixa o pedido do mês para amanhã
     python .harness/seguranca.py --explicar CWE-1336   uma regra, um CWE ou um pacote (npm/lodash@4.17.15)
+    python .harness/seguranca.py --pacote npm/zod      antes de instalar: existe? desde quando? alguém usa? tem falha conhecida?
     python .harness/seguranca.py --confirmar CHAVE --motivo "…" [--gravidade critica]     candidato que, lido o código, é falha
     python .harness/seguranca.py --descartar CHAVE --motivo "…"                            candidato que, lido o código, não é
     python .harness/seguranca.py --aceitar CHAVE --quem "Ana" --motivo "…" [--ate 2027-03-31]   falha que uma pessoa decidiu manter
     python .harness/seguranca.py --registrar falha-de-negocio --onde src/X.cs:42 --gravidade alta --motivo "…"
 
 A varredura só lê: nada é gravado no repositório lido e nada sai da máquina. O relatório fica na pasta pessoal do harness, com
-acesso só do dono. A rede só é usada por --atualizar, para baixar arquivo público.
+acesso só do dono. A rede só é usada por --atualizar, para baixar arquivo público, e na conferência de um pacote novo, que pergunta
+ao registro público (nuget.org, npm, PyPI) pelo nome dele; `HARNESS_SEM_REGISTRO=1` desliga essa pergunta.
 """
 from __future__ import annotations
 
@@ -33,9 +35,10 @@ from datetime import date, datetime
 from pathlib import Path
 
 import base_seguranca as base
+import pacote_novo
 import relatorio_seguranca as relatorio
 import varredura
-from fragilidades import GRAVIDADES, PROVADO, REGRAS, ROTULO, Achado, ordem, redigir
+from fragilidades import CANDIDATO, GRAVIDADES, PROVADO, REGRAS, ROTULO, Achado, dar_chaves, ordem, redigir
 from varredura import Repositorio, Resultado
 
 PASTA_DO_SCRIPT = Path(__file__).resolve().parent
@@ -139,13 +142,17 @@ def _base_disponivel() -> tuple[bool, str, list[str]]:
     data = "/".join(reversed(str(estado.get("atualizado_em") or "")[:10].split("-")))
     faltam = [f"{nome} não foi baixada ({info.get('erro')})" for nome, info in sorted((estado.get("fontes") or {}).items()) if not info.get("itens")]
     vencida = " e está vencida" if base.vencida(estado) else ""
-    return True, f"Base de fragilidades de {data or 'data desconhecida'}{vencida}.", faltam + ([f"está vencida desde o dia 1; rode `{base.COMANDO_ATUALIZAR}`"] if vencida else [])
+    if vencida:
+        faltam.append(f"está vencida desde o dia 1; rode `{base.COMANDO_ATUALIZAR}`")
+    elif data and (dias := (date.today() - date.fromisoformat(str(estado["atualizado_em"])[:10])).days) > 7:
+        faltam.append(f"é de {dias} dias atrás: falha que começou a ser explorada depois disso não aparece; rode `{base.COMANDO_ATUALIZAR}` e varra de novo")
+    return True, f"Base de fragilidades de {data or 'data desconhecida'}{vencida}.", faltam
 
 
 def _mostrar(r: Resultado, feitos: int, total: int, v: relatorio.Varredura) -> None:
     achados = v.abertos(r)
     print(f"[{feitos}/{total}] {r.nome}: {r.arquivos} arquivos em {max(1, r.segundos):.0f} s · provados: {relatorio.placar([a for a in achados if a.certeza == PROVADO])} · "
-          f"portas sem login: {len(relatorio.portas_abertas(r))} de {len(r.portas)}" + (f" · PAROU: {r.erro}" if r.erro else ""), flush=True)
+          f"portas sem login: {len(relatorio.portas_abertas(r))} de {len(r.portas)}" + (f" · parte não lida: {r.erro}" if r.erro else ""), flush=True)
     so_este = relatorio.Varredura(v.pasta, v.quando, [r], decisoes=v.decisoes)
     grupos = [g for _, g in relatorio.para_hoje(so_este)]
     for grupo in grupos[:8]:
@@ -222,7 +229,8 @@ def _achados_do_head(raiz: Path, com_base: bool) -> dict[str, list]:
     if not commit:
         return {}
     repo = varredura.repositorio(raiz)
-    marca = f"{repo.remoto or raiz}|{commit}|{com_base}|{base.ler_estado().get('atualizado_em')}|{PASTA_DO_SCRIPT}|{(PASTA_DO_SCRIPT / 'varredura.py').stat().st_mtime_ns}"
+    regras = max(p.stat().st_mtime_ns for p in PASTA_DO_SCRIPT.glob("*.py"))  # regra nova num harness novo pede leitura nova do mesmo commit
+    marca = f"{repo.remoto or raiz}|{commit}|{com_base}|{base.ler_estado().get('atualizado_em')}|{PASTA_DO_SCRIPT}|{regras}"
     guardado = base.pasta_base() / "commits" / f"{hashlib.sha256(marca.encode()).hexdigest()[:20]}.json"
     if (dados := _ler_json(guardado)).get("achados") is not None:
         return dados["achados"]
@@ -236,13 +244,21 @@ def _achados_do_head(raiz: Path, com_base: bool) -> dict[str, list]:
     return achados
 
 
+def _pacotes_da_mudanca(raiz: Path, tocados: set[str]) -> list[Achado]:
+    """Pacote que a mudança trouxe e o registro público desabona. O que a base já acusa sai pela comparação com o último commit."""
+    return dar_chaves([Achado("pacote-suspeito", arquivo, linha, f"{p.eco}/{p.nome}@{p.versao}", f"{p}.", PROVADO if p.nivel == pacote_novo.RECUSA else CANDIDATO, REGRAS["pacote-suspeito"].gravidade)
+                       for p, arquivo, linha in pacote_novo.da_mudanca(raiz, tocados)])
+
+
 def conferir_mudanca(raiz: Path, tocados: set[str]) -> Conferencia:
     """Compara a árvore de trabalho com o último commit. O repositório inteiro é lido nas duas, porque a falha nasce da
     combinação: o trecho perigoso já existia e a porta nova é que o abriu."""
     com_base, frase, _ = _base_disponivel()
     agora, c = _um(varredura.repositorio(raiz), com_base, 0), Conferencia()
     if agora.erro:
-        c.notas.append(f"segurança: leitura interrompida ({agora.erro})")
+        c.notas.append(f"segurança: uma parte da leitura não terminou ({agora.erro})")
+    if nao_lidos := [x for x in dict.fromkeys(agora.falhou_ler) if x.split(" (")[0] in tocados]:
+        c.notas.append(f"segurança: {len(nao_lidos)} arquivo(s) tocado(s) que o leitor não entendeu, e que ninguém conferiu: {'; '.join(nao_lidos[:3])}")
     antes = _achados_do_head(raiz, com_base)
     todas, lidos = _ler_json(_arquivo_de_decisoes()), _ler_json(_arquivo_de_lidos()).get(agora.identidade, {})
     decisoes = todas.get(agora.identidade, {})
@@ -261,6 +277,9 @@ def conferir_mudanca(raiz: Path, tocados: set[str]) -> Conferencia:
             (c.menores if a.gravidade == "baixa" or de_carona else c.novos if a.certeza == PROVADO else c.a_confirmar).append(a)
         elif a.arquivo in tocados and not pacote and a.certeza == PROVADO and a.gravidade in ("critica", "alta"):
             c.herdados.append(a)
+    for a in _pacotes_da_mudanca(raiz, tocados):
+        if a.chave not in decisoes:
+            (c.novos if a.certeza == PROVADO else c.a_confirmar).append(a)
     c.notas.append(f"segurança: {agora.arquivos} arquivos lidos, {len(c.novos)} falha(s) nova(s), {len(c.herdados)} antiga(s) em arquivo tocado, {len(c.a_confirmar)} a confirmar. {frase}")
     return c
 
@@ -405,11 +424,29 @@ def _por_tema(assunto: str) -> list[str]:
     return [nome for nome, nota in sorted(notas.items(), key=lambda x: -x[1]) if nota][:6]
 
 
+RE_PACOTE = re.compile(r"(?i)(nuget|npm|pypi)[/:](@?[^@\s]+)(?:@([^\s@]+))?")
+
+
+def conferir_pacotes(pedidos: list[str], raiz: Path) -> tuple[int, str]:
+    """(0 pode instalar, 1 não instale, 3 uma pessoa decide; o parecer de cada um)."""
+    lidos = [RE_PACOTE.fullmatch(p.strip()) for p in pedidos]
+    if not all(lidos):
+        return 2, "Escreva o ecossistema e o nome, com ou sem versão: npm/zod, NuGet/CsvHelper@33.1.0, PyPI/httpx."
+    nomes = {e.lower(): e for e in pacote_novo.REGISTROS}
+    pareceres = pacote_novo.conferir_todos([(nomes[m.group(1).lower()], m.group(2), m.group(3) or "") for m in lidos], raiz, "nada")
+    titulo = {pacote_novo.BOM: "PODE INSTALAR", pacote_novo.DUVIDA: "UMA PESSOA DECIDE", pacote_novo.RECUSA: "NÃO INSTALE"}
+    niveis = {p.nivel for p in pareceres}
+    return (1 if pacote_novo.RECUSA in niveis else 3 if pacote_novo.DUVIDA in niveis else 0,
+            "\n".join(f"{titulo[p.nivel]} · {p}" + (f" ({p.fatos})" if p.fatos else "") for p in pareceres))
+
+
 def explicar(assunto: str) -> tuple[int, str]:
-    """Uma regra da varredura, um CWE, `ecossistema/pacote@versão`, uma folha da OWASP ou um tema, sempre pela base local."""
+    """Uma regra da varredura, um CWE, uma folha da OWASP ou um tema, pela base local; `ecossistema/pacote`, também pelo registro público."""
     assunto = assunto.strip()
     if assunto in REGRAS:
         return 0, _uma_regra(assunto)
+    if (pacote := RE_PACOTE.fullmatch(assunto)) and not pacote.group(3):
+        return 0, conferir_pacotes([assunto], _raiz_deste())[1]
     de_base = re.fullmatch(r"(?i)(?:cwe-?)?\d+|folha\s+\S.*|\S+@[^\s@]+", assunto)
     if not de_base:
         nomes = _por_tema(assunto)
@@ -440,8 +477,10 @@ def explicar(assunto: str) -> tuple[int, str]:
                 falhas = base.vulnerabilidades(con, eco, pacote.group(2), pacote.group(3))
                 linhas += [f"{eco} · {pacote.group(2)} {pacote.group(3)}: {len(falhas)} falha(s). Corrige em: {base.maior_correcao(eco, falhas) or 'sem versão que corrija todas'}"] if falhas else []
                 linhas += [f"- {f['cve'] or f['id']} · {ROTULO.get(f['severidade'], f['severidade'] or 'sem nota')}{' · explorada em ataques reais' if f['kev'] else ''} · {f['resumo'][:160]}" for f in falhas[:15]]
+            if RE_PACOTE.fullmatch(assunto):
+                linhas.insert(0, conferir_pacotes([assunto], _raiz_deste())[1])
             return 0, "\n".join(linhas) or f"Nenhuma falha conhecida de {pacote.group(2)} {pacote.group(3)} na base de {base.ler_estado().get('atualizado_em', 'data desconhecida')}."
-    return 2, f"Não entendi `{assunto}`: pacote se escreve com a versão, como NuGet/Newtonsoft.Json@12.0.1."
+    return 2, f"Não entendi `{assunto}`: pacote se escreve com o ecossistema, como NuGet/Newtonsoft.Json@12.0.1."
 
 
 def main(argumentos: list[str] | None = None) -> int:
@@ -455,6 +494,7 @@ def main(argumentos: list[str] | None = None) -> int:
     acao.add_argument("--estado", action="store_true", help="data da base e o que falta nela")
     acao.add_argument("--adiar", action="store_true", help="deixa o pedido de atualização para amanhã (exige --quem)")
     acao.add_argument("--explicar", metavar="ASSUNTO", help="tema, regra, CWE, pacote@versão ou folha da OWASP")
+    acao.add_argument("--pacote", metavar="ECOSSISTEMA/NOME", nargs="+", help="confere no registro público e na base, antes de instalar: npm/zod, NuGet/CsvHelper@33.1.0")
     acao.add_argument("--confirmar", metavar="CHAVE", nargs="+", help="candidato que a leitura do código mostrou ser falha, com --motivo")
     acao.add_argument("--descartar", metavar="CHAVE", nargs="+", help="candidato que a leitura do código mostrou não ser falha, com --motivo")
     acao.add_argument("--aceitar", metavar="CHAVE", nargs="+", help="falha que uma pessoa decidiu manter, com --quem e --motivo")
@@ -484,6 +524,10 @@ def main(argumentos: list[str] | None = None) -> int:
         return 0
     if opcoes.explicar:
         codigo, texto = explicar(opcoes.explicar)
+        print(texto)
+        return codigo
+    if opcoes.pacote:
+        codigo, texto = conferir_pacotes(opcoes.pacote, _raiz_deste())
         print(texto)
         return codigo
     if opcoes.registrar:

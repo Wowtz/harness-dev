@@ -7,15 +7,18 @@ Template as T` continua sendo `jinja2.Template`). A régua de origem é a mesma 
 from __future__ import annotations
 
 import ast
+import math
 import re
 import warnings
 from collections import defaultdict
 from typing import NamedTuple
 
-from fragilidades import (CANDIDATO, CONFIG, DESCONHECIDA, ENTRADA, FIXO, GUARDADO, NOME_ORIGEM, PARAMETRO, PROVADO, Achado, de_teste, mascarar)
+import lista_fechada
+from fragilidades import (CANDIDATO, CONFIG, DESCONHECIDA, ENTRADA, FIXO, GUARDADO, NOME_ORIGEM, PARAMETRO, PROVADO, Achado, de_teste, mascarar,
+                          prazo_longo)
 from fragilidades_config import e_marcador
-from fragilidades_cs import RE_CONFERE_ACESSO, RE_NOME_SENSIVEL, RE_PARA_SEGREDO, RE_PARA_SENHA, RE_SO_CONFERE
-from portas_cs import ANONIMO, ANONIMO_DECLARADO, PROTEGIDO, Porta
+from fragilidades_cs import RE_CONFERE_ACESSO, RE_LISTA_FECHADA, RE_NOME_SENSIVEL, RE_PARA_SEGREDO, RE_PARA_SENHA, RE_DURA_MAIS, RE_SO_CONFERE
+from portas_cs import ANONIMO, ANONIMO_DECLARADO, PROTEGIDO, Porta, conferir_aviso
 from regras_codigo import RE_PARECE_SQL
 
 RE_ENTRADA = re.compile(r"^(?:flask\.request|bottle\.request|\w*request|req|self\.request|info\.context)\.(?:args|form|json|get_json|values|data|headers|cookies|files|GET|POST|META|body|"
@@ -64,7 +67,8 @@ PONTOS = (
 
 class FontePy:
     def __init__(self, caminho: str, texto: str):
-        self.caminho, self.texto = caminho, texto
+        self.caminho, self.texto, self.folga = caminho, texto, False
+        self.conferencia = lista_fechada.EmPy(self)
         self.src, self.inicios = texto.encode("utf-8", "replace"), [0]
         for linha in self.src.splitlines(keepends=True):
             self.inicios.append(self.inicios[-1] + len(linha))
@@ -147,6 +151,12 @@ class FontePy:
         return ENTRADA if self.e_rota(funcao) or nome == "event" and "context" in [a.arg for a in todos] else PARAMETRO
 
     def origem(self, no, prof: int = 0, vistos: frozenset = frozenset()) -> int:
+        resultado = self._de_onde(no, prof, vistos)
+        if resultado <= CONFIG or not isinstance(no, (ast.Name, ast.Attribute, ast.Subscript)):
+            return resultado
+        return (resultado, min(resultado, PARAMETRO), FIXO)[self.conferencia.nivel(no, self.conferencia.texto(no), self.folga)]
+
+    def _de_onde(self, no, prof: int, vistos: frozenset) -> int:
         if no is None or prof > 9:
             return DESCONHECIDA
         seguir = lambda filho: self.origem(filho, prof + 1, vistos)
@@ -164,6 +174,10 @@ class FontePy:
             return max((seguir(e) for e in no.elts), default=FIXO)
         if isinstance(no, ast.Dict):
             return max((seguir(v) for v in no.values), default=FIXO)
+        if isinstance(no, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            alvo = no.generators[0].target
+            so_marca = isinstance(no.elt, (ast.Constant, ast.JoinedStr)) and not any(isinstance(n, ast.Name) and not self._indice(no, n.id) for n in ast.walk(no.elt))
+            return FIXO if so_marca or isinstance(no.elt, ast.Name) and self.t(alvo) == no.elt.id and self.conferencia.filtra(no, self.folga) else DESCONHECIDA
         if isinstance(no, (ast.Await, ast.Starred, ast.FormattedValue)):
             return seguir(no.value)
         if isinstance(no, ast.Name):
@@ -179,6 +193,8 @@ class FontePy:
                     return ENTRADA if RE_ENTRADA.match(self.nome(no)) else CONFIG if no.id.isupper() else DESCONHECIDA
                 funcao = self.funcao(funcao)
         nome = self.nome(no.func if isinstance(no, ast.Call) else no)
+        if isinstance(no, ast.Call) and any(k.arg == "type" and self.t(k.value) in ("int", "float", "bool", "UUID", "uuid.UUID") for k in no.keywords):
+            return FIXO  # request.args.get("pagina", 0, type=int)
         if RE_ENTRADA.match(nome):
             return ENTRADA
         if isinstance(no, ast.Attribute):
@@ -197,6 +213,8 @@ class FontePy:
                 return FIXO if dos_argumentos <= CONFIG else dos_argumentos
             if isinstance(no.func, ast.Attribute):
                 receptor = seguir(no.func.value)
+                if no.func.attr == "get" and receptor <= CONFIG:  # COLUNAS.get(chave, padrão): vale o que o dicionário guarda
+                    return max(receptor, seguir(no.args[1]) if len(no.args) > 1 else FIXO)
                 if no.func.attr in TRANSFORMA_TEXTO or receptor >= PARAMETRO:
                     return max(receptor, dos_argumentos if no.func.attr in TRANSFORMA_TEXTO else FIXO)
                 if LEITURA.search(nome) or dos_argumentos >= PARAMETRO:
@@ -205,6 +223,15 @@ class FontePy:
             return dos_argumentos if nome in ("str", "bytes", "list", "dict", "tuple", "sorted", "reversed", "repr") or nome.startswith(("json.", "urllib.parse.", "base64.", "os.path.", "textwrap.")) else \
                 GUARDADO if LEITURA.search(nome) or dos_argumentos >= PARAMETRO else DESCONHECIDA
         return DESCONHECIDA
+
+    def _indice(self, comp, nome: str) -> bool:
+        """`nome` conta as voltas: `for i in range(…)` ou `for i, x in enumerate(…)`."""
+        for g in comp.generators:
+            funcao = self.nome(g.iter.func) if isinstance(g.iter, ast.Call) else ""
+            alvo = g.target.elts[0] if isinstance(g.target, ast.Tuple) and funcao == "enumerate" else g.target
+            if funcao in ("range", "enumerate") and isinstance(alvo, ast.Name) and alvo.id == nome:
+                return True
+        return False
 
     def inicio(self, no, prof: int = 0) -> int:
         """Origem do começo do texto: quem escolhe o servidor."""
@@ -263,7 +290,9 @@ def _chamadas(f: FontePy):
             if not p.chamada.search(nome):
                 continue
             alvo = f.argumento(no, p.argumento, p.nomes)
+            f.folga = p.regra in ("caminho-de-entrada", "html-sem-escape", "redirecionamento-aberto", "requisicao-para-url-de-entrada")  # onde `-` e `.` não fazem mal
             origem = (f.inicio(alvo) if p.regra in ("requisicao-para-url-de-entrada", "redirecionamento-aberto") else f.origem(alvo)) if alvo is not None else FIXO
+            f.folga = False
             if origem >= p.minima and origem != FIXO and not (p.guarda and re.search(p.guarda, f.contexto(no))):
                 yield f.achado(p.regra, no, f"{p.frase}: {NOME_ORIGEM[origem]}.", origem, gravidade="media" if origem <= p.media_ate else "")
             break
@@ -319,6 +348,72 @@ def _chamadas(f: FontePy):
             yield f.achado("cookie-fragil", no, f"`{alvo}` desligado.")
 
 
+_MINUTOS = {"weeks": 10_080, "days": 1440, "hours": 60, "minutes": 1, "seconds": 1 / 60}
+RE_VALIDADE = re.compile(r"\b(ACCESS_TOKEN_EXPIRE_MINUTES|JWT_ACCESS_TOKEN_EXPIRES|ACCESS_TOKEN_LIFETIME|PERMANENT_SESSION_LIFETIME|SESSION_COOKIE_AGE)\b")
+
+
+def _minutos(texto: str, do_numero: float) -> float:
+    """Minutos de `timedelta(days=30)`, `timedelta(7)` ou `60 * 60 * 24`; 0 quando vem de fora do código."""
+    if m := re.search(r"timedelta\(([^()]*)\)", texto):
+        partes = re.findall(r"(?:(\w+)\s*=\s*)?(\d+(?:\.\d+)?)(?![\w.])", m.group(1))
+        return sum(float(n) * _MINUTOS.get(unidade or "days", 0) for unidade, n in partes)
+    return math.prod(float(n) for n in re.findall(r"\d+(?:\.\d+)?", texto)) * do_numero if re.fullmatch(r"[\d\s*_.()]*\d[\d\s*_.()]*", texto) else 0
+
+
+def _validade(f: FontePy):
+    pares = [(alvo, no.value, no) for no in f.nos[ast.Assign] for alvo in no.targets] + [(no.target, no.value, no) for no in f.nos[ast.AnnAssign] if no.value is not None] + \
+        [(k, v, v) for no in f.nos[ast.Dict] for k, v in zip(no.keys, no.values) if k is not None]
+    for alvo, valor, no in pares:
+        if not (m := RE_VALIDADE.search(f.t(alvo))):
+            continue
+        nome, texto = m.group(1), f.t(valor)
+        minutos, token = _minutos(texto, 1 if nome.endswith("MINUTES") else 1 / 60), "TOKEN" in nome
+        if texto in ("False", "None") and token:
+            yield f.achado("sessao-longa", no, "O token nunca vence.", gravidade="alta", trecho=f"{nome} = {texto}")
+        elif minutos > (1440 if token else 43_200):
+            frase, certeza, gravidade = prazo_longo("O token de acesso" if token else "A sessão", minutos)
+            yield f.achado("sessao-longa", no, frase, certeza=certeza, gravidade=gravidade, trecho=f"{nome} = {texto}")
+    for no in f.nos[ast.Call]:
+        if f.nome(no.func) not in ("jwt.encode", "jose.jwt.encode") or not no.args:
+            continue
+        contexto = f.contexto(no)
+        vence = re.search(r"['\"]exp['\"]|\bexp\s*=", contexto)
+        if not vence:
+            literal = isinstance(no.args[0], ast.Dict) and None not in no.args[0].keys
+            yield f.achado("sessao-longa", no, "O token nunca vence: falta `exp`.", certeza=PROVADO if literal else CANDIDATO, gravidade="alta")
+        elif not RE_DURA_MAIS.search(f.nomes_ao_redor(no)) and (minutos := max((_minutos(d, 0) for d in re.findall(r"timedelta\([^()]*\)", contexto)), default=0)) > 1440:
+            frase, certeza, gravidade = prazo_longo("O token de acesso", minutos)
+            yield f.achado("sessao-longa", no, frase, certeza=certeza, gravidade=gravidade)
+
+
+RE_TRATA_FORMULA_PY = re.compile(r"(?i)f[oó]rmula|(?:sanitiz|neutraliz|escap|limpa)\w*(?:csv|cell|c[eé]lula|campo)|\[=\+|['\"]=\+-@|\(\s*['\"]=['\"]\s*,")
+
+
+def _planilha_filtro_e_log(f: FontePy):
+    responde = re.search(r"text/csv|[cC]ontent-[dD]isposition|StreamingResponse|HttpResponse|send_file|\bResponse\(|make_response", f.texto)
+    escreveu = registrou = False
+    for no in f.nos[ast.Call]:
+        nome = f.nome(no.func)
+        if not escreveu and responde and (nome in ("csv.writer", "csv.DictWriter") or nome.endswith(".to_csv")) and not RE_TRATA_FORMULA_PY.search(f.texto):
+            escreveu = True
+            yield f.achado("formula-em-planilha", no, "O CSV leva o texto como veio, e a planilha executa o que começa com `=`, `+`, `-` ou `@`. Confira se alguma coluna leva texto digitado por alguém.",
+                           certeza=CANDIDATO)
+        if re.search(r"\.(?:filter|exclude|get|filter_by|get_or_create|update)$", nome) and any(k.arg is None and f.origem(k.value) == ENTRADA for k in no.keywords):
+            yield f.achado("filtro-do-cliente", no, "O filtro inteiro vem da requisição: `senha__startswith` ou `usuario__is_staff` respondem o que a tela não mostra.", ENTRADA)
+        elif nome.endswith(".order_by") and no.args and f.origem(no.args[0]) == ENTRADA and not re.search(r"\bin\b|" + RE_LISTA_FECHADA.pattern.replace("(?i)", ""), f.contexto(no)):
+            yield f.achado("filtro-do-cliente", no, "Quem chama escolhe a coluna da ordenação, sem lista fechada nesta função.", certeza=CANDIDATO)
+        if not registrou and re.search(r"(?:^|\.)(?:logging|logger|log)\.(?:debug|info|warning|error|exception|critical)$", nome) and no.args and f.montado(no.args[0]) and f.origem(no.args[0]) == ENTRADA and \
+                not re.search(r"JsonFormatter|structlog", f.texto):
+            registrou = True
+            yield f.achado("log-forjado", no, "A mensagem leva texto da requisição como veio.", certeza=CANDIDATO)
+    for no in f.nos[ast.Assign]:
+        if f.t(no.targets[0]) in ("filterset_fields", "filter_fields", "ordering_fields") and f.t(no.value).strip("'\"") == "__all__":
+            yield f.achado("filtro-do-cliente", no, "Filtra ou ordena por qualquer campo do modelo, inclusive os que a resposta esconde.")
+    for no in f.nos[ast.Attribute]:
+        if f.nome(no) == "ssl.CERT_OPTIONAL":
+            yield f.achado("mtls-sem-efeito", no, "Pede o certificado do cliente e atende quem não manda: use `ssl.CERT_REQUIRED` ou confira `getpeercert()`.", certeza=CANDIDATO)
+
+
 def _guardas(f: FontePy):
     for no in f.nos[ast.ExceptHandler]:
         funcao = f.funcao(no)
@@ -351,11 +446,14 @@ def analisar_py(caminho: str, texto: str) -> tuple[list[Achado], list[Porta]]:
     except (SyntaxError, ValueError, RecursionError):
         return [], []  # Python 2 ou arquivo quebrado: `seguranca.py` conta como não analisado
     achados, vistos = [], set()
-    for a in (*_chamadas(f), *_guardas(f)):
+    for a in (*_chamadas(f), *_validade(f), *_planilha_filtro_e_log(f), *_guardas(f)):
         if (a.regra, a.linha, a.trecho) not in vistos:
             vistos.add((a.regra, a.linha, a.trecho))
             achados.append(a)
-    return achados, list(_rotas(f))
+    rotas = list(_rotas(f))
+    for p in (p for p in rotas if p.recebe_aviso):
+        conferir_aviso(p, ast.unparse(f.raiz))  # sem comentários
+    return achados, rotas
 
 
 # ---------------------------------------------------------------- SQL de banco

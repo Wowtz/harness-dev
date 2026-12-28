@@ -100,10 +100,10 @@ def montar(tmp: Path) -> tuple[Path, Path, Path]:
 def main() -> int:
     falhas = 0
 
-    def checar(descricao: str, condicao: bool) -> None:
+    def checar(descricao: str, condicao: bool, detalhe: str = "") -> None:
         nonlocal falhas
         falhas += not condicao
-        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}")
+        print(f"  [{'ok ' if condicao else 'FALHA'}] {descricao}" + (f"  → {detalhe}" if detalhe and not condicao else ""))
 
     with tempfile.TemporaryDirectory() as tmp:
         local, remoto, kiro = montar(Path(tmp))
@@ -235,16 +235,24 @@ def main() -> int:
                               ("cache", "cache-de-dados"), ("OpenTelemetry", "observabilidade"), ("otel", "observabilidade"),
                               ("métricas", "observabilidade"), ("traços", "observabilidade"), ("ActivitySource", "observabilidade"),
                               ("LoggerMessage", "observabilidade"), ("Native AOT", "api-aot"), ("PublishAot", "api-aot"),
-                              ("trimming", "api-aot"), ("JsonSerializerContext", "api-aot")):
+                              ("trimming", "api-aot"), ("JsonSerializerContext", "api-aot"),
+                              ("webhook", "webhook-assinado"), ("callback", "webhook-assinado"), ("Pix", "webhook-pix"), ("mTLS", "webhook-pix"),
+                              ("certificado", "webhook-pix"), ("PSP", "webhook-pix"), ("conciliação", "caixa-de-avisos"), ("DLQ", "caixa-de-avisos"),
+                              ("dead letter", "caixa-de-avisos"), ("CSV", "exportar-planilha"), ("Excel", "exportar-planilha"), ("CsvHelper", "exportar-planilha"),
+                              ("NuGet", "pacotes"), (".npmrc", "pacotes"), ("nuget.config", "pacotes"), ("pacote", "pacotes"), ("log forjado", "observabilidade")):
             saida = m.harness_exemplo(pedido, raiz=str(local))
             checar(f"{pedido} → seção {papel}", saida.startswith(f"## {papel}") and saida.count("\n## ") == 0)
+        cortadas = [papel for papel, texto in m._secoes_exemplos((local / ".harness" / "exemplos-padrao.md").read_text(encoding="utf-8")).items()
+                    if texto.strip() not in m.harness_exemplo(papel, raiz=str(local))]
+        checar("toda seção chega inteira, com o \"Não faça\" do fim", not cortadas, str(cortadas))
         checar("papel desconhecido lista os papéis", "Papéis:" in m.harness_exemplo("xyz", raiz=str(local)))
         secoes = m._secoes_exemplos((local / ".harness" / "exemplos-padrao.md").read_text(encoding="utf-8"))
         familia = {"marcadores", "command", "query", "handler-comando", "handler-query", "handler-evento", "evento-de-dominio",
                    "evento-de-integracao", "producer", "consumer", "worker", "job", "repositorio", "unidade-de-trabalho",
                    "entidade", "objeto-de-valor", "validator", "behavior", "cliente-http", "options", "teste-unitario",
                    "gerenciador-de-processo", "requisicao-assincrona", "escrita-atomica", "pipeline", "limite-de-taxa",
-                   "tempo-limite", "cache-de-saida", "cache-de-dados", "observabilidade", "api-aot"}
+                   "tempo-limite", "cache-de-saida", "cache-de-dados", "observabilidade", "api-aot",
+                   "webhook-assinado", "webhook-pix", "caixa-de-avisos", "exportar-planilha", "pacotes"}
         checar("a família inteira de papéis tem exemplo", familia <= set(secoes))
         checar("todo exemplo de C# diz o que não fazer",
                all("Não faça" in s for s in secoes.values()))
@@ -340,8 +348,43 @@ def main() -> int:
             checar("texto puro: nenhuma publica outputSchema (resposta não sai duplicada)",
                    all(v["outputSchema"] is None for v in real.values()))
 
+    falhas += servidores_aprovados()
     print(f"\nfalhas: {falhas}")
     return 1 if falhas else 0
+
+
+def servidores_aprovados() -> int:
+    """O instalador aprova só o servidor do harness. Até a 2.20 ele aprovava todo servidor que alguém pusesse no `.mcp.json`."""
+    import contextlib
+    import io
+    print("\n=== instalador: quais servidores MCP ficam aprovados")
+    spec = importlib.util.spec_from_file_location("instalar_teste", AQUI / "instalar.py")
+    instalar = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(instalar)
+    falhas = 0
+
+    def depois(settings: dict | None, mcp: dict | None = None) -> dict:
+        with tempfile.TemporaryDirectory(prefix="mcp-inst-") as pasta, contextlib.redirect_stdout(io.StringIO()):
+            repo = Path(pasta)
+            (repo / ".claude").mkdir()
+            if settings is not None:
+                (repo / ".claude/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            if mcp is not None:
+                (repo / ".mcp.json").write_text(json.dumps({"mcpServers": mcp}), encoding="utf-8")
+            instalar.mesclar_settings(repo, False)
+            instalar.mesclar_settings(repo, False)  # reinstalar não muda o resultado
+            return json.loads((repo / ".claude/settings.json").read_text(encoding="utf-8"))
+
+    velho = depois({"enableAllProjectMcpServers": True, "model": "x"}, {"harness": {}, "banco": {}})
+    for descricao, ok, detalhe in (
+            ("instalação nova: só o do harness", (novo := depois(None)).get("enabledMcpjsonServers") == ["harness"] and "enableAllProjectMcpServers" not in novo, novo),
+            ("quem vem da 2.20 perde a aprovação geral e mantém os que já usava", "enableAllProjectMcpServers" not in velho and velho["enabledMcpjsonServers"] == ["banco", "harness"], velho),
+            ("o resto das settings da pessoa fica", velho.get("model") == "x", velho),
+            ("a pessoa que já desligou a aprovação geral continua com ela desligada", (d := depois({"enableAllProjectMcpServers": False, "enabledMcpjsonServers": ["docs"]}, {"harness": {}, "novo": {}}))
+             ["enabledMcpjsonServers"] == ["docs", "harness"] and d["enableAllProjectMcpServers"] is False, d)):
+        falhas += not ok
+        print(f"  [{'ok ' if ok else 'FALHA'}] {descricao}" + ("" if ok else f"  → {detalhe}"))
+    return falhas
 
 
 def anotacoes_reais() -> dict | None:

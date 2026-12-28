@@ -138,6 +138,13 @@ def fixar_interpretador_nos_hooks(hooks: dict) -> dict:
     return trocar(hooks)
 
 
+def _servidores_do_projeto(repo: Path) -> list[str]:
+    try:
+        return list(json.loads((repo / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        return []
+
+
 def mesclar_settings(repo: Path, simular: bool) -> None:
     """permissions e hooks vem do pacote; o resto das settings do operador fica."""
     origem = json.loads((AQUI / ".claude/settings.json").read_text(encoding="utf-8"))
@@ -149,7 +156,13 @@ def mesclar_settings(repo: Path, simular: bool) -> None:
         except json.JSONDecodeError as erro:
             raise Erro(f"{destino} nao e JSON valido ({erro}); resolva a mao antes de reinstalar")
         resultado = {**atual, **{k: origem[k] for k in ("permissions", "hooks")}}
-        resultado.setdefault("enableAllProjectMcpServers", True)
+        aprovados = {*atual.get("enabledMcpjsonServers", []), *origem["enabledMcpjsonServers"]}
+        if atual.get("enableAllProjectMcpServers") is True:
+            # Ate a 2.20 o harness ligava esta chave, e qualquer servidor que alguem pusesse no .mcp.json
+            # entrava sem perguntar. Os que ja estao la continuam aprovados; o proximo pergunta.
+            del resultado["enableAllProjectMcpServers"]
+            aprovados |= set(_servidores_do_projeto(repo))
+        resultado["enabledMcpjsonServers"] = sorted(aprovados)
         estado = "inalterado" if resultado == atual else "permissions e hooks atualizados"
     else:
         resultado = origem

@@ -92,6 +92,24 @@ PERGUNTA = [
     "gh pr comment 3 --body x",
     "glab mr note 3 -m x",
 ]
+# Trazer pacote pelo nome roda codigo de fora: pessoa decide no agent que escreve codigo; negado no que mapeia.
+PACOTES = [
+    "npm install zod",
+    "npm i -D vitest",
+    "npx -y create-vite",
+    "pnpm add zod",
+    "yarn add zod",
+    "ng add @angular/material",
+    "dotnet add src/App/App.csproj package CsvHelper",
+    "dotnet package add CsvHelper --project src/App",
+    "dotnet tool install dotnet-ef",
+    "Install-Package CsvHelper",
+    "python -m pip install httpx",
+    "uv add httpx",
+    "npm ci && npm install zod",
+]
+# Restaurar o que ja esta na trava nao traz nada novo.
+RESTAURA = ["npm ci", "dotnet restore", "npx eslint ."]
 # O dia a dia que nenhum agent com shell pode parar para perguntar.
 SEM_PERGUNTA = ["git status", "git diff --stat", "python .harness/extrair.py"]
 
@@ -172,10 +190,13 @@ def main() -> int:
             falhas += not ok
             print(f"  [{'ok ' if ok else 'FALHA'}] livre esperado -> {resultado:5} | {cmd[:64]}")
         envio_esperado = "allow" if caminho.stem == "harness-dev" else "deny"
+        pacote_esperado = "deny" if caminho.stem == "mapear" else "ask"
         for rotulo, comandos, serve in (
             (f"{envio_esperado} no envio", ENVIO, lambda r: r == envio_esperado),
             ("nunca allow", PERGUNTA, lambda r: r != "allow"),
             ("sem pergunta", SEM_PERGUNTA, lambda r: r == "allow"),
+            (f"{pacote_esperado} ao trazer pacote", PACOTES, lambda r: r == pacote_esperado),
+            ("restaurar segue livre", RESTAURA if caminho.stem == "harness-dev" else [], lambda r: r == "allow"),
         ):
             for cmd in comandos:
                 resultado = efeito(cmd, regras)

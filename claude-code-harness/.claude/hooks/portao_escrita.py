@@ -18,6 +18,10 @@ marcado `[confirmar]` na linha da lista — o humano escolhe, na aprovacao, os a
 O envio tem um caminho so: `.harness/enviar.py`, que confere o que vai antes de cada passo. Commit, push e abertura de
 PR/MR diretos sao recusados aqui com o comando certo na mensagem; comentario, issue e arquivo publicados por outra via
 (`gh`, `glab`, API, MCP) passam pelo mesmo detector de dado sensivel.
+
+Pacote que o repositorio ainda nao usa e conferido antes de instalar, e antes de entrar no arquivo de pacotes: nome que nao
+existe, versao que nao existe, tirado do ar ou malicioso nao passa; o duvidoso (recem-criado, quase sem uso, abandonado) uma
+pessoa decide. O `.harness/pacote_novo.py` faz a conferencia.
 """
 from __future__ import annotations
 
@@ -217,6 +221,11 @@ FERRAMENTA_QUE_JUNTA = re.compile(r"(?i)(?:merge|accept|approve)_?(?:pull|merge)
 # MCP que publica onde o time lê: hospedagem de código, ticket, wiki e chat. Agenda e e-mail têm o endereço de alguém por natureza.
 FERRAMENTA_QUE_PUBLICA = re.compile(r"(?i)^mcp__(?!harness__)(?=.*(?:git|bitbucket|azure|devops|jira|atlassian|confluence|linear|notion|slack|teams|discord|pull_?request|merge_?request))"
                                     r".*(?:create|update|edit|add|push|commit|send|post|comment|reply|upload|write|publish|submit|merge|note)")
+
+
+# Quem traz pacote para a máquina. Só abre o conferidor quando um deles aparece no comando.
+GERENCIADOR = re.compile(r"(?i)(?<![\w.-])(?:p?npm|p?npx|yarn|bunx?|ng|dotnet|dnx|nuget|install-package|pip[\d.]*|pipx|uvx?|poetry|pdm)(?![\w-])")
+ARQUIVO_DE_PACOTES = re.compile(r"(?i)(?:\.(?:cs|vb|fs)proj|\.props|\.targets|packages\.config|package\.json|dotnet-tools\.json|requirements[\w.-]*\.txt)$")
 
 
 class Bloqueio(Exception):
@@ -596,11 +605,22 @@ def lista_fechada(texto: str) -> str | None:
     return corpo or None
 
 
+RE_ABREVIADO = re.compile(r"^(?:\[(?![^/]*\])|(?:…|\.{1,3})?/)+")
+
+
 def cita(texto: str, caminho: str, nome: str) -> bool:
-    return bool(
-        caminho in texto
-        or re.search(rf"(^|[\s`\"'(/]){re.escape(nome)}([\s`\"',)]|$)", texto)
-    )
+    """O texto traz o caminho, o fim dele (`Pedidos/Criar.cs`, `…/Criar.cs`) ou so o nome. O mesmo nome em outra pasta nao
+    conta: `web/package.json` na lista nao autoriza `api/package.json`, nem `src/Loja.csproj` autoriza `src/Loja.cs`."""
+    com_pasta, fim = "/" in caminho, r"(?![\w-]|\.\w)"
+    if re.search(rf"(?<![\w{'' if com_pasta else '/'}.-]){re.escape(caminho)}{fim}", texto):
+        return True
+    for m in re.finditer(rf"(?<![\w./-])((?:[^\s`\"'(),*]*/)?){re.escape(nome)}{fim}", texto):
+        escrito = RE_ABREVIADO.sub("", m.group(1)) + nome
+        if f"/{caminho}".endswith(f"/{escrito}"):
+            return True
+        if re.match(r"/|[A-Za-z]:/", m.group(1)) and escrito.endswith(f"/{caminho}"):  # caminho absoluto na lista
+            return True
+    return False
 
 
 RE_CONFIRMAR = re.compile(r"\[confirmar\]", re.IGNORECASE)
@@ -788,22 +808,21 @@ def julgar_escrita(alvo: Path, raiz: Path, temporarias: list[Path] | None = None
     return "allow", f"portao do harness: autorizado por trabalhos/{trabalho.name}"
 
 
-def carregar_envio(raiz: Path):
-    """O `enviar.py` do núcleo instalado neste repositório, ou None sem ele."""
+def carregar_do_nucleo(raiz: Path, nome: str):
+    """Módulo do núcleo instalado neste repositório (`enviar`, `pacote_novo`), ou None sem ele."""
     pasta = raiz / ".harness"
-    if not (pasta / "enviar.py").is_file():
+    if not (pasta / f"{nome}.py").is_file():
         return None
     if str(pasta) not in sys.path:
         sys.path.insert(0, str(pasta))
-    import enviar
-    return enviar
+    return importlib.import_module(nome)
 
 
 def conferir_publicacao(raiz: Path, partes: list[tuple[str, str, bool]]) -> None:
     """Barra texto com dado sensível a caminho de fora. Cada parte: onde está, o texto e se é o conteúdo de um arquivo."""
     if not (raiz / ".harness").is_dir():
         return
-    envio = carregar_envio(raiz)
+    envio = carregar_do_nucleo(raiz, "enviar")
     if envio is None:
         raise Bloqueio("falta o `.harness/enviar.py`, e sem ele este texto sairia desta maquina sem conferencia. Reinstale o harness.")
     if motivo := envio.motivo_do_texto(raiz, partes):
@@ -852,6 +871,33 @@ def julgar_envio(comando: str, pastas: tuple[Path, ...], barra_escapa: bool = Tr
     if publica:
         conferir_publicacao(pastas[0], textos_do_comando(comando, bool(corpos), pastas))
     return decisao
+
+
+def julgar_pacotes(raiz: Path, pedidos) -> str:
+    """Recusa o pacote que não se instala e devolve o que é decisão de pessoa, ou nada. `pedidos`: do módulo para a lista."""
+    conferidor = carregar_do_nucleo(raiz, "pacote_novo")
+    if conferidor is None or not (novos := pedidos(conferidor)):
+        return ""
+    pareceres = conferidor.conferir_todos(novos, raiz)
+    if recusados := [str(p) for p in pareceres if p.nivel == conferidor.RECUSA]:
+        raise Bloqueio(f"pacote recusado antes de instalar. {' | '.join(recusados)}. Confira outro nome ou versao com `python .harness/seguranca.py --pacote <ecossistema>/<nome>`.")
+    duvidas = [str(p) for p in pareceres if p.nivel == conferidor.DUVIDA]
+    return f"trazer pacote com ressalva ({' | '.join(duvidas)})" if duvidas else ""
+
+
+def pacotes_do_comando(comando: str, raiz: Path, cwd: Path, barra_escapa: bool) -> str:
+    if not GERENCIADOR.search(comando):
+        return ""
+    sem_corpos, corpos = separar_heredocs(normalizar(comando, barra_escapa))
+    trechos = [sem_corpos, *(corpo for linha, corpo in corpos if interpretador_da_linha(linha) in INTERPRETADORES_DE_SHELL)]
+    return julgar_pacotes(raiz, lambda m: [p for t in trechos for p in m.do_comando(t, barra_escapa, (raiz, cwd))])
+
+
+def pacotes_do_arquivo(ferramenta: str, argumentos: dict, alvo: Path, raiz: Path) -> str:
+    if not ARQUIVO_DE_PACOTES.search(alvo.name):
+        return ""
+    antes = alvo.read_text(encoding="utf-8-sig", errors="replace") if alvo.is_file() else ""
+    return julgar_pacotes(raiz, lambda m: m.mudou_no_arquivo(alvo.name, antes, depois_da_edicao(ferramenta, argumentos, alvo)))
 
 
 def perguntar(decisao: str) -> None:
@@ -917,12 +963,14 @@ def julgar_shell(comando: str, temporarias: list[Path] | None = None, barra_esca
 
 def texto_resultante(ferramenta: str, argumentos: dict, alvo: Path) -> str | None:
     """O texto que Write/Edit/MultiEdit deixa num trabalho do /reuso: o portão julga a mudança de veredito."""
-    if not RE_CAMINHO_TRABALHO.search(str(alvo)):
+    if not RE_CAMINHO_TRABALHO.search(str(alvo)) or ferramenta not in ("Write", "Edit", "MultiEdit"):
         return None
+    return depois_da_edicao(ferramenta, argumentos, alvo)
+
+
+def depois_da_edicao(ferramenta: str, argumentos: dict, alvo: Path) -> str:
     if ferramenta == "Write":
         return argumentos.get("content") or ""
-    if ferramenta not in ("Edit", "MultiEdit"):
-        return None
     try:
         texto = alvo.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -949,14 +997,18 @@ def main() -> int:
                 raise Bloqueio(f"{ferramenta} sem file_path: portao nao consegue julgar o alvo.")
             alvo = Path(caminho)
             alvo = alvo if alvo.is_absolute() else cwd / alvo
-            decisao, motivo = julgar_escrita(alvo, resolver_raiz(cwd, alvo), pastas_temporarias(entrada),
+            raiz = resolver_raiz(cwd, alvo)
+            decisao, motivo = julgar_escrita(alvo, raiz, pastas_temporarias(entrada),
                                              entrada.get("session_id"), texto_resultante(ferramenta, argumentos, alvo))
+            if ressalva := pacotes_do_arquivo(ferramenta, argumentos, alvo, raiz):
+                decisao, motivo = "ask", f"portao do harness: {ressalva} e decisao de uma pessoa"
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": decisao,
                                                      "permissionDecisionReason": motivo}}, ensure_ascii=False))
         elif ferramenta in FERRAMENTAS_DE_SHELL:
             comando = argumentos.get("command", "")
-            julgar_shell(comando, pastas_temporarias(entrada), ferramenta != "PowerShell")
-            perguntar(julgar_envio(comando, (resolver_raiz(cwd, None), cwd), ferramenta != "PowerShell"))
+            raiz, barra_escapa = resolver_raiz(cwd, None), ferramenta != "PowerShell"
+            julgar_shell(comando, pastas_temporarias(entrada), barra_escapa)
+            perguntar(" e ".join(filter(None, (julgar_envio(comando, (raiz, cwd), barra_escapa), pacotes_do_comando(comando, raiz, cwd, barra_escapa)))))
         elif FERRAMENTA_QUE_PUBLICA.match(ferramenta):
             conferir_publicacao(resolver_raiz(cwd, None), textos_da_ferramenta(argumentos))
             perguntar("juntar ou aprovar um PR/MR" if FERRAMENTA_QUE_JUNTA.search(ferramenta) else "")

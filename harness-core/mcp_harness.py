@@ -58,6 +58,7 @@ srv = MCPServer("harness", instructions=(
     "resultado vazio significa 'não está no mapa', não 'não existe'."))
 
 MAX = 7000
+MAX_EXEMPLO = 16_000  # a seção inteira: cortada, ela perde o "Não faça", que vem no fim
 
 
 def ferramenta(anotacoes=LEITURA):
@@ -1112,7 +1113,7 @@ APELIDOS_EXEMPLO = {
     "tracos": "observabilidade", "rastreamento": "observabilidade", "metricas": "observabilidade", "metrica": "observabilidade",
     "metrics": "observabilidade", "meter": "observabilidade", "imeterfactory": "observabilidade",
     "activitysource": "observabilidade", "activity": "observabilidade", "loggermessage": "observabilidade",
-    "log": "observabilidade", "logs": "observabilidade", "logging": "observabilidade", "ilogger": "observabilidade",
+    "logforjado": "observabilidade", "loginjection": "observabilidade", "jsonconsole": "observabilidade", "log": "observabilidade", "logs": "observabilidade", "logging": "observabilidade", "ilogger": "observabilidade",
     "instrumentacao": "observabilidade", "instrumentation": "observabilidade", "aspire": "observabilidade",
     "aot": "api-aot", "nativeaot": "api-aot", "publishaot": "api-aot", "isaotcompatible": "api-aot", "trimming": "api-aot",
     "trim": "api-aot", "publishtrimmed": "api-aot", "jsonserializercontext": "api-aot", "sourcegenerator": "api-aot",
@@ -1135,7 +1136,13 @@ APELIDOS_EXEMPLO = {
     "iformfile": "arquivo-seguro", "filestream": "arquivo-seguro", "zip": "arquivo-seguro", "zipfile": "arquivo-seguro",
     "pathtraversal": "arquivo-seguro", "s3": "arquivo-seguro", "ssrf": "http-de-saida", "antissrf": "http-de-saida", "imds": "http-de-saida",
     "imdsv2": "http-de-saida", "urldefora": "http-de-saida", "webhook": "webhook-assinado", "webhooks": "webhook-assinado",
-    "hmac": "webhook-assinado", "assinatura": "webhook-assinado", "signature": "webhook-assinado", "segredo": "segredos", "secret": "segredos",
+    "hmac": "webhook-assinado", "assinatura": "webhook-assinado", "signature": "webhook-assinado", "callback": "webhook-assinado",
+    "pix": "webhook-pix", "mtls": "webhook-pix", "certificado": "webhook-pix", "certificadodecliente": "webhook-pix", "clientcertificate": "webhook-pix", "psp": "webhook-pix",
+    "conciliacao": "caixa-de-avisos", "reconciliacao": "caixa-de-avisos", "deadletter": "caixa-de-avisos", "dlq": "caixa-de-avisos", "avisodepagamento": "caixa-de-avisos",
+    "confirmarpagamento": "caixa-de-avisos", "csv": "exportar-planilha", "planilha": "exportar-planilha", "excel": "exportar-planilha", "xlsx": "exportar-planilha",
+    "exportacao": "exportar-planilha", "exportar": "exportar-planilha", "csvhelper": "exportar-planilha", "closedxml": "exportar-planilha", "formula": "exportar-planilha",
+    "pacote": "pacotes", "package": "pacotes", "nuget": "pacotes", "npm": "pacotes", "npmrc": "pacotes", "nugetconfig": "pacotes", "dependencia": "pacotes", "dependencias": "pacotes",
+    "packagesourcemapping": "pacotes", "minreleaseage": "pacotes", "segredo": "segredos", "secret": "segredos",
     "secrets": "segredos", "usersecrets": "segredos", "secretsmanager": "segredos", "parameterstore": "segredos", "dataprotection": "segredos",
     "connectionstring": "segredos", "credencial": "segredos", "cripto": "criptografia", "hash": "criptografia", "senha": "criptografia",
     "password": "criptografia", "passwordhasher": "criptografia", "aes": "criptografia", "cifra": "criptografia", "random": "criptografia",
@@ -1195,8 +1202,8 @@ def _resolver_papel_exemplo(pedido: str, secoes: dict) -> Optional[str]:
             return candidata
     if chave in APELIDOS_EXEMPLO:
         return APELIDOS_EXEMPLO[chave]
-    if chave.replace("-", "") in APELIDOS_EXEMPLO:
-        return APELIDOS_EXEMPLO[chave.replace("-", "")]
+    if (junta := re.sub(r"[-.]", "", chave)) in APELIDOS_EXEMPLO:  # `on conflict`, `.npmrc`, `nuget.config`
+        return APELIDOS_EXEMPLO[junta]
     _, sufixo = _radical(bruto[:1].upper() + bruto[1:])
     if sufixo in SUFIXO_EXEMPLO:
         return SUFIXO_EXEMPLO[sufixo]
@@ -1221,14 +1228,15 @@ def harness_exemplo(papel: str = "", raiz: Optional[str] = None) -> str:
     if not alvo or alvo not in secoes:
         return f"sem exemplo para '{papel}'. Papéis: " + ", ".join(secoes)
     return cortar(secoes[alvo] + "\n\n(se o repositório já tem o papel, a forma dele vence: harness_receita "
-                  + f"<papel> nome=<Novo>; contrato ratificado: harness_arquitetura seção 8)")
+                  + "<papel> nome=<Novo>; contrato ratificado: harness_arquitetura seção 8)", MAX_EXEMPLO)
 
 @ferramenta()
 @guard
 def harness_seguranca(assunto: str = "", raiz: Optional[str] = None) -> str:
     """Segurança, pela base local (OSV, CISA KEV, CWE, OWASP, W3C): consulte ANTES de escrever endpoint, upload, e-mail, template, webhook, login,
     chamada HTTP, SQL, criptografia, ou de acrescentar pacote. `assunto`: um tema em palavras ("upload", "webhook", "redirecionamento"), uma regra
-    (template-de-entrada), um CWE (CWE-918), um pacote com versão (NuGet/Newtonsoft.Json@12.0.1) ou uma folha da OWASP (folha File_Upload).
+    (template-de-entrada), um CWE (CWE-918), um pacote (npm/zod, NuGet/CsvHelper@33.1.0) ou uma folha da OWASP (folha File_Upload). Pacote é conferido também no
+    registro público (existe? desde quando? alguém usa? é o nome certo?): pergunte antes de acrescentar, e com "não instale" ou "uma pessoa decide", pare e pergunte.
     Sem assunto: a situação da base e a lista de regras. Para varrer o código: `python .harness/seguranca.py`."""
     r = raiz_de(raiz); seguranca = _modulo_da_harness(r / ".harness", "seguranca")
     if not assunto.strip():

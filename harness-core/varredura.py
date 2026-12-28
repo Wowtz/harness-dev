@@ -11,6 +11,8 @@ conferência de assinatura desligados, porque a configuração local de um clone
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import os
 import re
 import sqlite3
@@ -23,6 +25,7 @@ from datetime import date
 from pathlib import Path, PurePosixPath
 
 import dependencias_codigo
+import fragilidades_agente
 import fragilidades_config
 import fragilidades_cs
 import fragilidades_py
@@ -53,6 +56,10 @@ IMPLICITOS_DA_WEB = IMPLICITOS | {"System.Net.Http.Json", "Microsoft.AspNetCore.
 CRITICAS_SE_ABERTAS = (EXECUTAM | ALCANCAM) - {"upload-sem-controle"}
 ALTAS_SE_ABERTAS = {"upload-sem-controle", "email-de-entrada", "escrita-em-massa", "html-sem-escape", "nuvem-aberta", "resposta-com-dado-sensivel"}
 SEGUIR = CRITICAS_SE_ABERTAS | ALTAS_SE_ABERTAS | {"redirecionamento-aberto", "regex-catastrofica", "html-para-documento"}
+# saída em JSON escapa a quebra de linha e o código de cor: não há linha a forjar
+RE_LOG_EM_JSON = re.compile(r"AddJsonConsole|CompactJsonFormatter|\bJsonFormatter\b|EcsTextFormatter|FormatterName[\"']?\s*:\s*[\"']json|format\.json\(\)|['\"](?:nestjs-)?pino['\"]|['\"]bunyan['\"]|"
+                            r"pythonjsonlogger|JSONRenderer")
+ANCORAS_DO_LOG_EM_JSON = ("JsonConsole", "JsonFormatter", "TextFormatter", "FormatterName", "format.json", "pino", "bunyan", "pythonjsonlogger", "JSONRenderer")
 RE_IDENTIFICA = re.compile(r"(?i)^(?:id|\w+id|codigo|numero|cpf|cnpj|documento|guid|uuid|protocolo|chave)$")
 
 
@@ -259,7 +266,7 @@ class _LeitorDeCs:
     """Parse sob demanda dos arquivos que o caminho atravessa, com os últimos em memória."""
 
     def __init__(self, raiz: Path, projeto_de, limite: int = 160):
-        self.raiz, self.projeto_de, self.limite, self.guardados = raiz, projeto_de, limite, OrderedDict()
+        self.raiz, self.projeto_de, self.limite, self.guardados, self.codigos = raiz, projeto_de, limite, OrderedDict(), {}
 
     def __call__(self, rel: str) -> fragilidades_cs.FonteCs:
         if rel in self.guardados:
@@ -270,6 +277,31 @@ class _LeitorDeCs:
             if len(self.guardados) > self.limite:
                 self.guardados.popitem(last=False)
         return self.guardados[rel]
+
+    def codigo(self, rel: str) -> str:
+        """O texto sem comentários. Cabe guardar o de todos: quem só procura uma palavra não precisa da árvore."""
+        if rel not in self.codigos:
+            self.codigos[rel] = self(rel).codigo
+        return self.codigos[rel]
+
+
+@contextlib.contextmanager
+def _sem_derrubar(resultado: Resultado, rel: str):
+    """O arquivo que o leitor não entende fica anotado, e a varredura segue com os outros."""
+    try:
+        yield
+    except (RecursionError, ValueError, AttributeError, TypeError, KeyError, IndexError) as erro:
+        resultado.falhou_ler.append(f"{rel} ({erro.__class__.__name__}: {erro})"[:200])
+
+
+@contextlib.contextmanager
+def _etapa(resultado: Resultado, nome: str):
+    """A etapa que quebra não leva as seguintes; o nome dela vai para o relatório."""
+    try:
+        yield
+    except Exception as erro:
+        onde = traceback.extract_tb(erro.__traceback__)[-1]
+        resultado.erro = "; ".join(filter(None, [resultado.erro, f"{nome}: {erro.__class__.__name__}: {erro} ({Path(onde.filename).name}:{onde.lineno})"]))
 
 
 def _csharp(raiz: Path, arquivos: list[str], textos_cs: list[str], resultado: Resultado) -> None:
@@ -291,14 +323,13 @@ def _csharp(raiz: Path, arquivos: list[str], textos_cs: list[str], resultado: Re
     for rel in textos_cs:
         if de_teste(rel) or RE_GERADO.search(rel):
             continue
-        try:
+        with _sem_derrubar(resultado, rel):
             texto, projeto = _ler(raiz / rel) or "", projeto_de(rel)
             fonte = fragilidades_cs.FonteCs(rel, texto, projeto.usings, projeto.tfm)
             novos = fragilidades_cs.analisar(rel, texto, fonte=fonte)
             achados += [a for a in novos if not (projeto.cliente and a.regra in SO_DE_SERVIDOR)]
             coletas[projeto.arquivo].append(portas_cs.coletar(fonte))
-        except (RecursionError, ValueError, AttributeError, TypeError, KeyError, IndexError) as erro:
-            resultado.falhou_ler.append(f"{rel} ({erro.__class__.__name__}: {erro})"[:200])
+            leitor.codigos[rel] = fonte.codigo
     if not coletas:
         return
     juntas = [c for lista in coletas.values() for c in lista]
@@ -314,15 +345,19 @@ def _csharp(raiz: Path, arquivos: list[str], textos_cs: list[str], resultado: Re
     resolvidos = portas_cs.resolver(coletas, {rel: p.referencias & set(coletas) for rel, p in projetos.items()})
     portas = [p for lista, _ in resolvidos.values() for p in lista if not de_teste(p.arquivo)]
     alcance = Alcance([m for c in juntas for m in c.metodos], classes, tratam, portas, leitor)
+    confirma_noutro_lugar = functools.cache(lambda: any(portas_cs.confirma_o_pagamento(leitor.codigo(a)) for a in {m.arquivo for m in alcance.metodos} if not de_teste(a)))
     for p in portas:
-        if p.aberta and not p.confere_assinatura and portas_cs.RE_PORTA_DE_AVISO.search(p.rota + p.nome):
-            p.confere_assinatura = any(alcance.metodos[i].confere_assinatura for i in alcance.alcancados(p))
+        if p.recebe_aviso:
+            with _sem_derrubar(resultado, p.arquivo):
+                portas_cs.conferir_aviso(p, alcance.texto_alcancado(p), confirma_noutro_lugar)
     com_portas = sorted({p.arquivo for p in portas})
     for rel in com_portas:
-        achados += fragilidades_cs._dono_da_escrita(leitor(rel), entidades)
+        with _sem_derrubar(resultado, rel):
+            achados += fragilidades_cs._dono_da_escrita(leitor(rel), entidades)
     for a in achados:
         if a.regra in SEGUIR:
-            _expor(a, alcance.caminhos(a), bool(portas))
+            with _sem_derrubar(resultado, a.arquivo):  # sem o caminho, o achado continua valendo
+                _expor(a, alcance.caminhos(a), bool(portas))
     com_filtro = any(c.filtro_de_dono for c in juntas)
     for rel, (do_projeto, fatos) in resolvidos.items():
         nome = projetos[rel].nome if rel in projetos else resultado.nome
@@ -411,9 +446,8 @@ def _avaliar_rotas(portas: list[Porta], nome: str) -> list[Achado]:
         lista = "; ".join(p.assinatura for p in grupo[:8]) + (f"; e mais {len(grupo) - 8}" if len(grupo) > 8 else "")
         achados.append(Achado("endpoint-sem-autenticacao", arquivo, grupo[0].linha, f"{nome}: {lista}", f"{len(grupo)} rota(s) que alteram dado sem middleware de login à vista; "
                               "confira o que é aplicado antes delas.", CANDIDATO, "alta", portas=[p.assinatura for p in grupo]))
-    avisos = [p for p in portas if p.aberta and portas_cs.RE_PORTA_DE_AVISO.search(p.rota + p.nome) and portas_cs.RE_ALTERA.match(p.verbo.replace("ANY", "POST"))]
-    return achados + [Achado("webhook-sem-assinatura", p.arquivo, p.linha, p.assinatura, "Recebe aviso de fora; confira se a assinatura é conferida.", CANDIDATO, portas=[p.assinatura]) for p in avisos[:20]
-                      if not p.confere_assinatura]
+    avisos = [p for p in portas if p.recebe_aviso and (p.aberta or p.confere_assinatura)]
+    return achados + [a for p in avisos[:20] for a in portas_cs.avaliar_aviso(p, "Recebe aviso de fora e não vi a assinatura ser conferida neste arquivo.")]
 
 
 # ---------------------------------------------------------------- histórico do git
@@ -464,13 +498,21 @@ def historico(raiz: Path, atuais: set[str], prazo: float) -> tuple[list[Achado],
 
 
 # ---------------------------------------------------------------- um repositório
+def _um_log_forjado_so(resultado: Resultado, em_json: bool) -> None:
+    """O conserto é um só por aplicação, o formato da saída: um achado aponta, os outros arquivos entram na conta."""
+    forjados = sorted((a for a in resultado.achados if a.regra == "log-forjado"), key=lambda a: (a.arquivo, a.linha))
+    if forjados and (em_json or len(forjados) > 1):
+        resultado.achados = [a for a in resultado.achados if a.regra != "log-forjado"]
+    if len(forjados) > 1 and not em_json:
+        forjados[0].detalhe += f" Mais {len(forjados) - 1} arquivo(s) fazem o mesmo, e o conserto é um só: o formato da saída."
+        resultado.achados.append(forjados[0])
+
+
 def varrer(repo: Repositorio, con: sqlite3.Connection | None, prazo_do_historico: float = 0, hoje: date | None = None, arquivos: list[str] | None = None) -> Resultado:
     inicio, raiz = time.monotonic(), repo.raiz
     resultado = Resultado(repo.nome, str(raiz), repo.remoto)
-    try:
+    with _etapa(resultado, "leitura"):  # um repositório estranho não pode derrubar a varredura dos outros
         _varrer(repo, raiz, con, prazo_do_historico, hoje or date.today(), resultado, arquivos)
-    except Exception as erro:  # um repositório estranho não pode derrubar a varredura dos outros
-        resultado.erro = f"{erro.__class__.__name__}: {erro} · {traceback.format_exc(limit=-2).splitlines()[-3].strip()}"
     dar_chaves(resultado.achados)
     resultado.achados.sort(key=ordem)
     resultado.segundos = round(time.monotonic() - inicio, 1)
@@ -481,12 +523,16 @@ def _varrer(repo: Repositorio, raiz: Path, con, prazo_do_historico: float, hoje:
     resultado.ramo = (_git(raiz, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
     resultado.commit = (_git(raiz, "log", "-1", "--format=%h de %as") or "").strip()
     arquivos, aviso = (arquivos, "") if arquivos is not None else arquivos_de(raiz)
+    for rel in arquivos:  # antes do corte abaixo: `.claude/`, `.cursor/` e `.kiro/` saem do resto, mas mandam no agente
+        if fragilidades_agente.interessa(rel) and (texto := _ler(raiz / rel)) is not None:
+            with _sem_derrubar(resultado, rel):
+                resultado.achados += fragilidades_agente.analisar(rel, texto) + (fragilidades_config.segredos(rel, texto) if RE_DO_HARNESS.match(rel) else [])
     arquivos = [a for a in arquivos if not RE_DO_HARNESS.match(a)]
     resultado.avisos += [aviso] if aviso else []
     if repo.credencial:
         resultado.achados.append(Achado("segredo-no-codigo", ".git/config", 1, f"origin com credencial {mascarar(repo.credencial)}", "Token ou senha no endereço do remoto desta máquina: quem lê a "
                                         "pasta entra no repositório. Revogue e use o gerenciador de credenciais do git.", PROVADO, "alta", marca=marcar(repo.credencial)))
-    codigo_cs, fora_do_cs, rotas = [], [], []
+    codigo_cs, fora_do_cs, rotas, log_em_json = [], [], [], False
     for rel in arquivos:
         if proibido := fragilidades_config.arquivo_proibido(rel):
             resultado.achados.append(proibido)
@@ -494,12 +540,15 @@ def _varrer(repo: Repositorio, raiz: Path, con, prazo_do_historico: float, hoje:
         if not fragilidades_config.interessa(rel) or not (raiz / rel).is_file() or (texto := _ler(raiz / rel)) is None:
             continue
         resultado.arquivos += 1
+        log_em_json = log_em_json or (any(a in texto for a in ANCORAS_DO_LOG_EM_JSON) and bool(RE_LOG_EM_JSON.search(texto)))
         if lingua := LINGUAS.get(extensao):
             resultado.linguas[lingua] += 1
         elif lingua := SEM_LEITOR.get(extensao):
             resultado.sem_leitor[lingua] += 1
-        try:
+        with _sem_derrubar(resultado, rel):
             resultado.achados += fragilidades_config.analisar(rel, texto)
+            if not fragilidades_agente.interessa(rel):
+                resultado.achados += fragilidades_agente.invisiveis(rel, texto)
             if extensao == ".cs":
                 codigo_cs.append(rel)
             elif extensao == ".py":
@@ -512,18 +561,20 @@ def _varrer(repo: Repositorio, raiz: Path, con, prazo_do_historico: float, hoje:
                 fora_do_cs, rotas = fora_do_cs + novos, rotas + portas
                 if extensao in (".cshtml", ".razor"):
                     resultado.achados += fragilidades_cs.analisar_razor(rel, texto)
-        except (RecursionError, ValueError, AttributeError, TypeError, KeyError, IndexError) as erro:
-            resultado.falhou_ler.append(f"{rel} ({erro.__class__.__name__}: {erro})"[:200])
     _expor_por_funcao(fora_do_cs, rotas)
     resultado.achados += fora_do_cs + _avaliar_rotas(rotas, resultado.nome)
     resultado.portas += rotas
     if codigo_cs:
-        _csharp(raiz, arquivos, codigo_cs, resultado)
+        with _etapa(resultado, "C#"):
+            _csharp(raiz, arquivos, codigo_cs, resultado)
+    _um_log_forjado_so(resultado, log_em_json)
     if con is not None:
-        inventario = dependencias_codigo.coletar(raiz, arquivos)
-        resultado.achados += dependencias_codigo.avaliar(con, inventario, hoje)
-        resultado.avisos += inventario.avisos
+        with _etapa(resultado, "dependências"):
+            inventario = dependencias_codigo.coletar(raiz, arquivos)
+            resultado.achados += dependencias_codigo.avaliar(con, inventario, hoje)
+            resultado.avisos += inventario.avisos
     if prazo_do_historico and (raiz / ".git").exists():
-        novos, aviso = historico(raiz, {a.marca for a in resultado.achados if a.marca}, prazo_do_historico)
-        resultado.achados += novos
-        resultado.avisos += [aviso] if aviso else []
+        with _etapa(resultado, "histórico do git"):
+            novos, aviso = historico(raiz, {a.marca for a in resultado.achados if a.marca}, prazo_do_historico)
+            resultado.achados += novos
+            resultado.avisos += [aviso] if aviso else []

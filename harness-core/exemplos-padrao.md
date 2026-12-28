@@ -8,7 +8,7 @@ Um exemplo curto e correto por papel, para copiar a FORMA. Ordem de autoridade:
 
 Consulte só o papel que vai criar: `harness_exemplo <papel>` devolve uma seção, e `harness_receita <papel> <Nome>` devolve o esqueleto já com o seu nome, a pasta e o contrato. Cada bloco de código é um arquivo: um tipo por arquivo, com o nome do tipo (§12). Nomes aqui em pt-BR; no repositório, siga o idioma dele (§11). Código sem comentário (§12): a intenção está no nome, a regra no teste. As bibliotecas citadas (MediatR, FluentValidation, MassTransit, Quartz) são as mais comuns no .NET; se o repositório usa outra, vale a do repositório. O MediatR e o AutoMapper passaram a ter licença comercial (e o MassTransit, a partir da v9): por isso os marcadores `ICommand`/`IQuery` ficam no seu código, a biblioteca de despacho e a de mensageria viram detalhe atrás de interface, e vale conferir a licença da versão que o repositório usa. Os exemplos foram compilados com .NET 10, EF Core 10, MassTransit 8 e xUnit v3.
 
-Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · pipeline · limite-de-taxa · tempo-limite · cache-de-saida · cache-de-dados · observabilidade · api-aot · autorizacao · autorizacao-padrao · sessao-no-navegador · cabecalhos-de-seguranca · template-seguro · comando-seguro · arquivo-seguro · http-de-saida · webhook-assinado · segredos · criptografia · desserializacao-segura · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
+Papéis: marcadores · command · query · handler-comando · handler-query · resultado · validator · behavior · entidade · objeto-de-valor · evento-de-dominio · handler-evento · servico-de-dominio · repositorio · unidade-de-trabalho · cancelamento · concorrencia-otimista · configuracao-ef · consultas · paginacao-por-chave · consulta-sql-bruta · escrita-atomica · evento-de-integracao · producer · consumer · outbox-e-inbox · worker · job · gerenciador-de-processo · controller · endpoint · requisicao-assincrona · middleware · filtro-endpoint · tratador-de-excecao · cliente-http · options · health-check · pipeline · limite-de-taxa · tempo-limite · cache-de-saida · cache-de-dados · observabilidade · api-aot · autorizacao · autorizacao-padrao · sessao-no-navegador · cabecalhos-de-seguranca · template-seguro · comando-seguro · arquivo-seguro · http-de-saida · webhook-assinado · caixa-de-avisos · webhook-pix · exportar-planilha · pacotes · segredos · criptografia · desserializacao-segura · hub · mapeamento · usuario-atual · relogio · registro-di · teste-unitario · teste-integracao · teste-contagem-consultas · angular-service · angular-component
 
 ## marcadores (ICommand, IQuery e os handlers)
 
@@ -1823,6 +1823,12 @@ public static partial class LogDePedidos
 }
 ```
 
+Valor de fora dentro do log forja linha: um nome com quebra de linha vira outro registro, e o `ESC` repinta ou apaga a tela de quem lê (CWE-117; ASVS 5.0, 16.4.1). O parâmetro do modelo (`{Nome}`) não resolve no console de texto. Provado no .NET 10: o formato simples deixou a quebra passar, `SingleLine` e `systemd` trocaram por espaço e deixaram o `ESC`, e só o JSON escapou os dois. Onde o console é o log de produção (ECS, Kubernetes), é o JSON:
+
+```csharp
+builder.Logging.AddJsonConsole(opcoes => opcoes.IncludeScopes = true);
+```
+
 Registro no host (usings `OpenTelemetry`, `OpenTelemetry.Resources`, `OpenTelemetry.Trace`, `OpenTelemetry.Metrics`); o destino vem de `OTEL_EXPORTER_OTLP_ENDPOINT`, que o Aspire já preenche:
 
 ```csharp
@@ -2374,7 +2380,7 @@ Não faça: conferir a URL com `Contains`, `StartsWith` sem a barra final (`http
 
 ## webhook-assinado
 
-Porta aberta por necessidade: quem chama prova quem é pela assinatura do corpo cru, com carimbo de tempo, e o id do evento impede repetição (OWASP *Webhook Security*; formato do *Standard Webhooks*, usado também por provedores prontos).
+Porta aberta por necessidade: quem chama prova quem é pela assinatura do corpo cru, com carimbo de tempo, e o id do evento impede repetição (OWASP *Webhook Security*; formato do *Standard Webhooks*, usado também por provedores prontos). A porta só confere, guarda e responde. O aviso não é prova de pagamento: quem confirma é a consulta ao provedor, depois (seção caixa-de-avisos). Banco que exige certificado (Pix): seção webhook-pix.
 
 ```csharp
 using System.Globalization;
@@ -2387,20 +2393,38 @@ public sealed class AssinaturaDeWebhook(IOptions<WebhookOptions> opcoes, TimePro
 {
     private static readonly TimeSpan Tolerancia = TimeSpan.FromMinutes(5);
 
-    public bool Confere(IHeaderDictionary cabecalhos, ReadOnlySpan<byte> corpo)
+    public string? MotivoDaRecusa(IHeaderDictionary cabecalhos, ReadOnlySpan<byte> corpo)
     {
         var (id, carimbo) = (cabecalhos["webhook-id"].ToString(), cabecalhos["webhook-timestamp"].ToString());
-        if (id.Length == 0 || !long.TryParse(carimbo, CultureInfo.InvariantCulture, out var segundos) || !Recente(segundos))
+        if (id.Length == 0 || !long.TryParse(carimbo, CultureInfo.InvariantCulture, out var segundos))
         {
-            return false;
+            return "sem identificação";
         }
 
-        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, Convert.FromBase64String(opcoes.Value.Segredo));
+        if (!Recente(segundos))
+        {
+            return "fora do prazo";
+        }
+
+        var recebidas = cabecalhos["webhook-signature"].ToString().Split(' ');
+        foreach (var segredo in opcoes.Value.Segredos)
+        {
+            var esperada = Encoding.ASCII.GetBytes(Assinar(segredo, id, carimbo, corpo));
+            if (recebidas.Any(recebida => CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(recebida), esperada)))
+            {
+                return null;
+            }
+        }
+
+        return "assinatura diferente";
+    }
+
+    public static string Assinar(string segredo, string id, string carimbo, ReadOnlySpan<byte> corpo)
+    {
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, Convert.FromBase64String(segredo));
         hmac.AppendData(Encoding.UTF8.GetBytes($"{id}.{carimbo}."));
         hmac.AppendData(corpo);
-        var esperada = Encoding.ASCII.GetBytes("v1," + Convert.ToBase64String(hmac.GetHashAndReset()));
-        return cabecalhos["webhook-signature"].ToString().Split(' ')
-            .Any(assinatura => CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(assinatura), esperada));
+        return "v1," + Convert.ToBase64String(hmac.GetHashAndReset());
     }
 
     private bool Recente(long segundos)
@@ -2412,9 +2436,11 @@ public sealed class AssinaturaDeWebhook(IOptions<WebhookOptions> opcoes, TimePro
 ```
 
 ```csharp
+using System.Text.Json;
+
 namespace Loja.Api.Webhooks;
 
-public static class PagamentosWebhook
+public static partial class PagamentosWebhook
 {
     private const int TamanhoMaximo = 64 * 1024;
 
@@ -2424,25 +2450,762 @@ public static class PagamentosWebhook
             .RequireRateLimiting(LimiteDeTaxa.PorUsuario)
             .WithMetadata(new RequestSizeLimitAttribute(TamanhoMaximo));
 
-    private static async Task<Results<Accepted, UnauthorizedHttpResult>> ReceberAsync(
-        HttpRequest requisicao, AssinaturaDeWebhook assinatura, ISender sender, CancellationToken cancellationToken)
+    private static async Task<Results<Ok, BadRequest, UnauthorizedHttpResult>> ReceberAsync(
+        HttpRequest requisicao, AssinaturaDeWebhook assinatura, ICaixaDeAvisos caixa, ILogger<AssinaturaDeWebhook> logger,
+        CancellationToken cancellationToken)
     {
         using var corpo = new MemoryStream();
         await requisicao.Body.CopyToAsync(corpo, cancellationToken);
-        if (!assinatura.Confere(requisicao.Headers, corpo.GetBuffer().AsSpan(0, (int)corpo.Length)))
+        var bruto = corpo.GetBuffer().AsMemory(0, (int)corpo.Length);
+        if (assinatura.MotivoDaRecusa(requisicao.Headers, bruto.Span) is { } motivo)
         {
+            AvisoRecusado(logger, motivo);
             return TypedResults.Unauthorized();
         }
 
-        await sender.Send(new RegistrarWebhookCommand(requisicao.Headers["webhook-id"].ToString(), corpo.ToArray()), cancellationToken);
-        return TypedResults.Accepted((string?)null);
+        if (PagamentoDo(bruto.Span) is not { Length: > 0 } pagamentoId)
+        {
+            return TypedResults.BadRequest();
+        }
+
+        await caixa.GuardarAsync(requisicao.Headers["webhook-id"].ToString(), pagamentoId, cancellationToken);
+        return TypedResults.Ok();
+    }
+
+    private static string? PagamentoDo(ReadOnlySpan<byte> corpo)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<AvisoDePagamento>(corpo, JsonSerializerOptions.Web)?.Data?.Id;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Webhook de pagamento recusado: {Motivo}")]
+    private static partial void AvisoRecusado(ILogger logger, string motivo);
+}
+```
+
+```csharp
+namespace Loja.Api.Webhooks;
+
+public sealed record AvisoDePagamento(string Type, DadosDoAviso? Data);
+```
+
+```csharp
+namespace Loja.Api.Webhooks;
+
+public sealed record DadosDoAviso(string? Id);
+```
+
+Quem chama recebe `401` sem saber por quê; o motivo fica no log interno, e um salto de recusas é alerta. Corpo assinado que não se lê é `400`, outro método é `405`, corpo grande é `413`. Repetido responde `200` como o primeiro, porque já está guardado: qualquer outra resposta faria o provedor insistir. `Segredos` é uma lista por causa da troca de chave: na troca planejada entram a nova e a velha até o provedor virar; em suspeita de vazamento, só a nova, na hora. Um segredo por provedor e por ambiente (seção segredos). O provedor tem formato próprio (Stripe, GitHub)? Use a biblioteca dele, e saiba o que ele assina: o GitHub assina só o corpo, sem carimbo, e ali quem segura a repetição é o id guardado.
+
+Os testes que provam a porta são os que ela recusa:
+
+```csharp
+using System.Text;
+
+namespace Loja.Api.Tests;
+
+public sealed class PagamentosWebhookTests(ApiDeTeste api) : IClassFixture<ApiDeTeste>
+{
+    private const string Corpo = """{"type":"payment.succeeded","data":{"id":"pag_1"}}""";
+    private const string Alterado = """{"type":"payment.succeeded","data":{"id":"pag_2"}}""";
+
+    [Theory]
+    [InlineData(0, Corpo, HttpStatusCode.OK)]
+    [InlineData(0, Alterado, HttpStatusCode.Unauthorized)]
+    [InlineData(-360, Corpo, HttpStatusCode.Unauthorized)]
+    [InlineData(360, Corpo, HttpStatusCode.Unauthorized)]
+    public async Task Aviso_SoEntraAssinadoENoPrazo(int segundos, string enviado, HttpStatusCode esperado)
+    {
+        using var aviso = Assinado(segundos, enviado);
+
+        var resposta = await api.CreateClient().SendAsync(aviso, TestContext.Current.CancellationToken);
+
+        Assert.Equal(esperado, resposta.StatusCode);
+        Assert.Empty(await resposta.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task Aviso_SemAssinatura_Retorna401()
+    {
+        var resposta = await api.CreateClient().PostAsync("/webhooks/pagamentos", new StringContent(Corpo), TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, resposta.StatusCode);
+    }
+
+    private static HttpRequestMessage Assinado(int segundos, string enviado)
+    {
+        var (evento, carimbo) = (Guid.NewGuid().ToString(), DateTimeOffset.UtcNow.AddSeconds(segundos).ToUnixTimeSeconds().ToString());
+        return new HttpRequestMessage(HttpMethod.Post, "/webhooks/pagamentos")
+        {
+            Content = new StringContent(enviado),
+            Headers =
+            {
+                { "webhook-id", evento },
+                { "webhook-timestamp", carimbo },
+                { "webhook-signature", AssinaturaDeWebhook.Assinar(ApiDeTeste.Segredo, evento, carimbo, Encoding.UTF8.GetBytes(Corpo)) },
+            },
+        };
     }
 }
 ```
 
-O comando grava o id do evento com índice único (seção outbox-e-inbox): repetido responde `202` e não faz nada. A lista de assinaturas existe para a troca de chave: durante a troca chegam a velha e a nova. O provedor tem formato próprio (Stripe, GitHub)? Use a biblioteca dele.
+Não faça: ler o corpo como objeto e serializar de novo para conferir (qualquer espaço muda a assinatura); `==` na comparação; confiar só no IP de origem; dizer na resposta o que falhou; processar antes de responder (o provedor desiste de esperar e manda de novo); gravar corpo, segredo ou assinatura no log; segredo na URL.
 
-Não faça: ler o corpo como objeto e serializar de novo para conferir (qualquer espaço muda a assinatura); `==` na comparação; confiar no IP de origem; aceitar o valor pago do corpo sem buscar o pagamento no provedor; segredo na URL.
+## caixa-de-avisos
+
+O que todo webhook de dinheiro tem atrás da porta: o aviso é guardado antes da resposta, com chave única; um worker confirma no provedor o que ele diz; o que não se resolve fica à vista; e a conciliação acha o que nunca chegou. A tabela guarda só a referência do pagamento, sem o corpo: dado pessoal que não foi guardado não vaza.
+
+```csharp
+namespace Loja.Domain.Avisos;
+
+public sealed class AvisoRecebido
+{
+    public const int MaximoDeTentativas = 8;
+
+    private AvisoRecebido()
+    {
+    }
+
+    public long Id { get; private set; }
+
+    public string Chave { get; private set; } = string.Empty;
+
+    public string PagamentoId { get; private set; } = string.Empty;
+
+    public DateTimeOffset RecebidoEm { get; private set; }
+
+    public int Tentativas { get; private set; }
+
+    public DateTimeOffset ProximaTentativaEm { get; private set; }
+
+    public DateTimeOffset? ConcluidoEm { get; private set; }
+
+    public string? UltimoErro { get; private set; }
+
+    public void Encerrar(string? erro, DateTimeOffset agora)
+    {
+        UltimoErro = erro;
+        ConcluidoEm = erro is null ? agora : null;
+    }
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Avisos;
+
+public sealed class AvisoRecebidoConfiguration : IEntityTypeConfiguration<AvisoRecebido>
+{
+    public void Configure(EntityTypeBuilder<AvisoRecebido> builder)
+    {
+        builder.ToTable("AvisosRecebidos");
+        builder.HasKey(a => a.Id);
+        builder.HasIndex(a => a.Chave).IsUnique();
+        builder.HasIndex(a => a.ProximaTentativaEm).HasFilter("\"ConcluidoEm\" IS NULL");
+        builder.Property(a => a.Chave).HasMaxLength(200);
+        builder.Property(a => a.PagamentoId).HasMaxLength(100);
+        builder.Property(a => a.UltimoErro).HasMaxLength(200);
+    }
+}
+```
+
+```csharp
+namespace Loja.Application.Avisos;
+
+public interface ICaixaDeAvisos
+{
+    Task<bool> GuardarAsync(string chave, string pagamentoId, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<long>> ReivindicarAsync(int lote, CancellationToken cancellationToken);
+
+    Task<AvisoRecebido> ObterAsync(long avisoId, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Avisos;
+
+public sealed class CaixaDeAvisos(LojaDbContext contexto, TimeProvider relogio) : ICaixaDeAvisos
+{
+    public async Task<bool> GuardarAsync(string chave, string pagamentoId, CancellationToken cancellationToken) =>
+        await contexto.Database.ExecuteSqlAsync($"""
+            INSERT INTO "AvisosRecebidos" ("Chave", "PagamentoId", "RecebidoEm", "Tentativas", "ProximaTentativaEm")
+            VALUES ({chave}, {pagamentoId}, {relogio.GetUtcNow()}, 0, {relogio.GetUtcNow()})
+            ON CONFLICT ("Chave") DO NOTHING
+            """, cancellationToken) == 1;
+
+    public async Task<IReadOnlyList<long>> ReivindicarAsync(int lote, CancellationToken cancellationToken) =>
+        await contexto.Database.SqlQuery<long>($"""
+            UPDATE "AvisosRecebidos"
+            SET "Tentativas" = "Tentativas" + 1, "ProximaTentativaEm" = {relogio.GetUtcNow()} + INTERVAL '1 minute' * POWER(2, "Tentativas")
+            WHERE "Id" IN (
+                SELECT "Id" FROM "AvisosRecebidos"
+                WHERE "ConcluidoEm" IS NULL AND "Tentativas" < {AvisoRecebido.MaximoDeTentativas} AND "ProximaTentativaEm" <= {relogio.GetUtcNow()}
+                ORDER BY "ProximaTentativaEm"
+                LIMIT {lote}
+                FOR UPDATE SKIP LOCKED)
+            RETURNING "Id" AS "Value"
+            """).ToListAsync(cancellationToken);
+
+    public Task<AvisoRecebido> ObterAsync(long avisoId, CancellationToken cancellationToken) =>
+        contexto.Set<AvisoRecebido>().SingleAsync(a => a.Id == avisoId, cancellationToken);
+}
+```
+
+Reivindicar já conta a tentativa e empurra o prazo: se o processo cair no meio, o aviso volta sozinho, e o que derruba o processo toda vez também chega ao limite. O worker é o da seção gerenciador-de-processo, com `ReivindicarAsync(50, …)` no lugar da lista de vencidos e um `ProcessarAvisoCommand` por item, cada um no seu escopo.
+
+```csharp
+namespace Loja.Application.Avisos;
+
+public interface IProvedorDePagamento
+{
+    Task<PagamentoNoProvedor?> ObterAsync(string pagamentoId, CancellationToken cancellationToken);
+
+    IAsyncEnumerable<PagamentoNoProvedor> ListarAsync(DateTimeOffset inicio, DateTimeOffset fim, CancellationToken cancellationToken);
+}
+```
+
+```csharp
+namespace Loja.Application.Avisos;
+
+public sealed record PagamentoNoProvedor(
+    string Id, string ChaveDoAviso, string CobrancaId, decimal Valor, decimal Devolvido, string Moeda, string Recebedor, bool Confirmado);
+```
+
+```csharp
+namespace Loja.Application.Avisos;
+
+public sealed class ProcessarAvisoCommandHandler(
+    ICaixaDeAvisos avisos, IProvedorDePagamento provedor, ICobrancaRepository cobrancas, IUnitOfWork unidadeDeTrabalho, TimeProvider relogio)
+    : ICommandHandler<ProcessarAvisoCommand, Resultado>
+{
+    public async Task<Resultado> Handle(ProcessarAvisoCommand comando, CancellationToken cancellationToken)
+    {
+        var aviso = await avisos.ObterAsync(comando.AvisoId, cancellationToken);
+        var resultado = await ConfirmarAsync(aviso.PagamentoId, cancellationToken);
+        aviso.Encerrar(resultado.Erro?.Codigo, relogio.GetUtcNow());
+        await unidadeDeTrabalho.SalvarAsync(cancellationToken);
+        return resultado;
+    }
+
+    private async Task<Resultado> ConfirmarAsync(string pagamentoId, CancellationToken cancellationToken)
+    {
+        if (await provedor.ObterAsync(pagamentoId, cancellationToken) is not { Confirmado: true } pagamento)
+        {
+            return Resultado.Falha("pagamento.nao-confirmado", "O provedor não confirma este pagamento.");
+        }
+
+        if (await cobrancas.ObterAsync(pagamento.CobrancaId, cancellationToken) is not { } cobranca)
+        {
+            return Resultado.Falha("pagamento.sem-cobranca", "Nenhuma cobrança nossa tem este identificador.");
+        }
+
+        if (pagamento.Valor != cobranca.Valor || pagamento.Moeda != cobranca.Moeda || pagamento.Recebedor != cobranca.Recebedor)
+        {
+            return Resultado.Falha("pagamento.divergente", "Valor, moeda ou recebedor diferente do cobrado.");
+        }
+
+        return cobranca.Registrar(pagamento.Id, pagamento.Devolvido, relogio.GetUtcNow())
+            ? Resultado.Ok()
+            : Resultado.Falha("pagamento.em-dobro", "A cobrança já foi paga por outro pagamento.");
+    }
+}
+```
+
+```csharp
+namespace Loja.Domain.Cobrancas;
+
+public sealed class Cobranca : Entidade, IRaizDeAgregado
+{
+    private Cobranca()
+    {
+    }
+
+    public Cobranca(string identificador, decimal valor, string moeda, string recebedor)
+    {
+        Id = Guid.NewGuid();
+        (Identificador, Valor, Moeda, Recebedor) = (identificador, valor, moeda, recebedor);
+    }
+
+    public string Identificador { get; private set; } = string.Empty;
+
+    public decimal Valor { get; private set; }
+
+    public string Moeda { get; private set; } = string.Empty;
+
+    public string Recebedor { get; private set; } = string.Empty;
+
+    public string? PagamentoId { get; private set; }
+
+    public DateTimeOffset? PagaEm { get; private set; }
+
+    public decimal Devolvido { get; private set; }
+
+    public bool Registrar(string pagamentoId, decimal devolvido, DateTimeOffset agora)
+    {
+        if (PagamentoId is null)
+        {
+            (PagamentoId, PagaEm) = (pagamentoId, agora);
+            AdicionarEvento(new CobrancaPaga(Id, agora));
+        }
+
+        if (PagamentoId == pagamentoId && devolvido > Devolvido)
+        {
+            Devolvido = devolvido;
+            AdicionarEvento(new CobrancaDevolvida(Id, devolvido, agora));
+        }
+
+        return PagamentoId == pagamentoId;
+    }
+}
+```
+
+O efeito e o aviso concluído vão no mesmo `SalvarAsync`. `Registrar` recebe o estado que o provedor mostra e só levanta evento do que mudou: repetir não faz nada, e a devolução que chega depois entra pelo mesmo caminho. Um segundo pagamento da mesma cobrança devolve `false`, e alguém devolve o dinheiro. A `Cobranca` tem token de concorrência (seção concorrencia-otimista), porque dois avisos do mesmo pagamento podem rodar juntos. Não há ordem garantida entre avisos: por isso o handler pergunta o estado atual em vez de aplicar o que o aviso conta. Aviso que chega depois de a cobrança vencer também é dinheiro que entrou: registre e decida, não descarte.
+
+A conciliação guarda de novo tudo o que o provedor mostra no período, e o índice único descarta o que já veio. O que sobra nunca tinha chegado:
+
+```csharp
+namespace Loja.Application.Avisos;
+
+public sealed class ConciliarPagamentosCommandHandler(ICaixaDeAvisos avisos, IProvedorDePagamento provedor, TimeProvider relogio)
+    : ICommandHandler<ConciliarPagamentosCommand, int>
+{
+    private static readonly TimeSpan Janela = TimeSpan.FromDays(3);
+
+    public async Task<int> Handle(ConciliarPagamentosCommand comando, CancellationToken cancellationToken)
+    {
+        var (fim, faltavam) = (relogio.GetUtcNow(), 0);
+        await foreach (var pagamento in provedor.ListarAsync(fim - Janela, fim, cancellationToken))
+        {
+            faltavam += await avisos.GuardarAsync(pagamento.ChaveDoAviso, pagamento.Id, cancellationToken) ? 1 : 0;
+        }
+
+        return faltavam;
+    }
+}
+```
+
+Rode de hora em hora (seção job). `ChaveDoAviso` é a mesma chave que o webhook usaria; quando a listagem do provedor não a mostra, use uma da conciliação (`$"conciliacao:{id}:{situacao}"`): o aviso roda duas vezes, e o efeito, uma.
+
+A fila de mortos é uma consulta: `ConcluidoEm == null && Tentativas >= AvisoRecebido.MaximoDeTentativas`, com `UltimoErro` dizendo por quê. Ela vira métrica com alerta e nome de quem responde (seção observabilidade), porque cada linha é um pagamento sem baixa. As 8 tentativas cabem em duas horas; para reabrir o aviso, zere `Tentativas`, porque a conciliação não o repete. Guarde os avisos por mais tempo que o provedor insiste em reenviar, e pelo menos o dobro da tolerância da assinatura; a limpeza é um job por `RecebidoEm`.
+
+Provado em PostgreSQL 16: 50 avisos iguais ao mesmo tempo viraram uma linha e um `CobrancaPaga`; 8 workers dividiram 400 avisos sem repetir nenhum; dois avisos do mesmo pagamento processados juntos colidiram em 19 de 20 rodadas, e nenhuma deu baixa duas vezes (quem perdeu voltou depois e terminou); valor ou recebedor diferente não liberou nada.
+
+Não faça: liberar o pedido com o valor que veio no aviso; responder `200` antes de gravar (a queda entre os dois perde o pagamento, e o provedor não reenvia); `if (await avisos.AnyAsync(…))` antes de inserir (seção escrita-atomica); fila em memória; tentar para sempre sem limite nem alerta; conciliação que corrige sozinha a divergência de valor.
+
+## webhook-pix
+
+A API Pix protege o aviso por mTLS: o banco (PSP) prova quem é com um certificado de cliente, e o corpo não vem assinado (especificação da API Pix, Bacen). O PSP cadastra a `webhookUrl` e chama `{webhookUrl}/pix`: cadastre `https://webhook.loja.com.br/webhooks` e exponha só `/webhooks/pix`. Cobrança e recorrência têm avisos próprios, em `/cob`, `/cobv`, `/cobr` e `/rec`. Duas conferências fazem o mTLS valer: a cadeia (quem emitiu) e o titular (é mesmo este banco). Só a primeira aceita qualquer cliente da mesma autoridade.
+
+Na borda, um host só para isso, com uma rota:
+
+```nginx
+limit_req_zone $server_name zone=psp:1m rate=50r/s;
+
+server {
+    listen 443 ssl;
+    server_name webhook.loja.com.br;
+    ssl_certificate /etc/nginx/tls/webhook.pem;
+    ssl_certificate_key /etc/nginx/tls/webhook.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE+AESGCM:ECDHE+CHACHA20;
+    ssl_client_certificate /etc/nginx/psp/cadeia.pem;
+    ssl_verify_client on;
+    ssl_verify_depth 3;
+
+    location = /webhooks/pix {
+        limit_except POST { deny all; }
+        limit_req zone=psp burst=200 nodelay;
+        limit_req_status 429;
+        client_max_body_size 256k;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Client-Cert $ssl_client_escaped_cert;
+        proxy_pass http://loja-api:8080;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+Na aplicação, o certificado que o proxy repassa é conferido de novo, agora com o titular:
+
+```csharp
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.AspNetCore.Authentication.Certificate;
+
+namespace Loja.Api.Webhooks;
+
+public static class CertificadoDoPsp
+{
+    public const string Politica = "psp-do-pix";
+
+    public static IServiceCollection AddCertificadoDoPsp(this IServiceCollection services, PspOptions psp)
+    {
+        services.AddAuthentication().AddCertificate(opcoes =>
+        {
+            opcoes.ChainTrustValidationMode = X509ChainTrustMode.CustomRootTrust;
+            opcoes.CustomTrustStore.ImportFromPem(psp.CadeiaPem);
+            opcoes.AdditionalChainCertificates.ImportFromPem(psp.CadeiaPem);
+            opcoes.RevocationMode = psp.Revogacao;
+            opcoes.Events = new CertificateAuthenticationEvents
+            {
+                OnCertificateValidated = contexto =>
+                {
+                    if (!psp.Titulares.Any(titular => contexto.ClientCertificate.MatchesHostname(titular, allowWildcards: false)))
+                    {
+                        contexto.Fail("Certificado válido, de outro titular.");
+                    }
+
+                    return Task.CompletedTask;
+                },
+            };
+        });
+        services.AddCertificateForwarding(opcoes =>
+        {
+            opcoes.CertificateHeader = "X-Client-Cert";
+            opcoes.HeaderConverter = pem => X509Certificate2.CreateFromPem(Uri.UnescapeDataString(pem));
+        });
+        services.AddAuthorizationBuilder().AddPolicy(Politica, politica => politica
+            .AddAuthenticationSchemes(CertificateAuthenticationDefaults.AuthenticationScheme)
+            .RequireAuthenticatedUser());
+        return services;
+    }
+
+    public static IApplicationBuilder UseCertificadoDoPsp(this IApplicationBuilder app, PspOptions psp) =>
+        app.UseWhen(
+            contexto => contexto.Connection.RemoteIpAddress is { } origem && psp.Proxies.Any(rede => rede.Contains(origem)),
+            ramo => ramo.UseCertificateForwarding());
+}
+```
+
+A ordem no pipeline: `app.UseCertificadoDoPsp(psp)`, `app.UseForwardedHeaders()`, …, `app.UseAuthentication()`. O primeiro precisa ver o IP do proxy, que o segundo troca pelo de quem chamou. O segundo é obrigatório aqui: o autenticador ignora o certificado quando a requisição não é HTTPS, e atrás do proxy ela só volta a ser com o `X-Forwarded-Proto` (sem ele, nem o banco entra: `403`).
+
+O cabeçalho leva um certificado, que é público, e não a prova de posse da chave: quem alcança a aplicação sem passar pelo proxy e manda nele o certificado do banco se passa pelo banco. Por isso o proxy sobrescreve o cabeçalho, a aplicação só o lê vindo da rede do proxy (`Proxies`) e a porta dela não fica exposta. No ALB da AWS é o modo `verify`, e o cabeçalho é o `X-Amzn-Mtls-Clientcert-Leaf`; em `passthrough` ele não confere nada. `Uri.UnescapeDataString`, e não `UrlDecode`, que troca `+` por espaço e estraga o certificado que o ALB manda. `Titulares` é uma lista para a troca de certificado do banco: o novo entra antes de o velho sair.
+
+```csharp
+namespace Loja.Infrastructure.Pix;
+
+public sealed record PixConsultado(string EndToEndId, string? Txid, string Valor, string? Chave, IReadOnlyList<DevolucaoDoPix>? Devolucoes)
+{
+    public string ChaveDoAviso => $"{EndToEndId}:{Devolucoes?.Count(d => d.Status != DevolucaoDoPix.EmProcessamento) ?? 0}";
+}
+```
+
+```csharp
+namespace Loja.Infrastructure.Pix;
+
+public sealed record DevolucaoDoPix(string Valor, string Status)
+{
+    public const string EmProcessamento = "EM_PROCESSAMENTO";
+
+    public const string Devolvida = "DEVOLVIDO";
+}
+```
+
+O mesmo `endToEndId` chega mais de uma vez: no recebimento e de novo quando cada devolução termina (`DEVOLVIDO` ou `NAO_REALIZADO`, na especificação). Chave única só nele descartaria o aviso da devolução; com o número de devoluções terminadas, a repetição cai e a devolução passa.
+
+```csharp
+namespace Loja.Api.Webhooks;
+
+public static class PixWebhook
+{
+    private const int TamanhoMaximo = 256 * 1024;
+
+    public static RouteHandlerBuilder MapPixWebhook(this IEndpointRouteBuilder app) =>
+        app.MapPost("/webhooks/pix", ReceberAsync)
+            .RequireAuthorization(CertificadoDoPsp.Politica)
+            .WithMetadata(new RequestSizeLimitAttribute(TamanhoMaximo));
+
+    private static async Task<Ok> ReceberAsync(AvisoDePix aviso, ICaixaDeAvisos caixa, CancellationToken cancellationToken)
+    {
+        foreach (var pix in aviso.Pix ?? [])
+        {
+            await caixa.GuardarAsync(pix.ChaveDoAviso, pix.EndToEndId, cancellationToken);
+        }
+
+        return TypedResults.Ok();
+    }
+}
+```
+
+```csharp
+namespace Loja.Api.Webhooks;
+
+public sealed record AvisoDePix(IReadOnlyList<PixConsultado>? Pix);
+```
+
+O PSP pode juntar vários Pix numa chamada e espera `200`. Quem confirma é a consulta à API dele, atrás do `IProvedorDePagamento` da seção caixa-de-avisos:
+
+```csharp
+using System.Globalization;
+using System.Runtime.CompilerServices;
+
+namespace Loja.Infrastructure.Pix;
+
+public sealed class PixDoPsp(HttpClient http) : IProvedorDePagamento
+{
+    public async Task<PagamentoNoProvedor?> ObterAsync(string pagamentoId, CancellationToken cancellationToken)
+    {
+        using var resposta = await http.GetAsync($"pix/{Uri.EscapeDataString(pagamentoId)}", cancellationToken);
+        if (resposta.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        resposta.EnsureSuccessStatusCode();
+        return Traduzir((await resposta.Content.ReadFromJsonAsync<PixConsultado>(cancellationToken))!);
+    }
+
+    public async IAsyncEnumerable<PagamentoNoProvedor> ListarAsync(
+        DateTimeOffset inicio, DateTimeOffset fim, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var periodo = $"inicio={inicio.UtcDateTime:s}Z&fim={fim.UtcDateTime:s}Z";
+        for (var (pagina, paginas) = (0, 1); pagina < paginas; pagina++)
+        {
+            var lista = (await http.GetFromJsonAsync<PixConsultados>($"pix?{periodo}&paginacao.paginaAtual={pagina}", cancellationToken))!;
+            paginas = lista.Parametros.Paginacao.QuantidadeDePaginas;
+            foreach (var pix in lista.Pix ?? [])
+            {
+                yield return Traduzir(pix);
+            }
+        }
+    }
+
+    private static PagamentoNoProvedor Traduzir(PixConsultado pix) => new(
+        pix.EndToEndId,
+        pix.ChaveDoAviso,
+        pix.Txid ?? string.Empty,
+        EmReais(pix.Valor),
+        pix.Devolucoes?.Where(d => d.Status == DevolucaoDoPix.Devolvida).Sum(d => EmReais(d.Valor)) ?? 0,
+        "BRL",
+        pix.Chave ?? string.Empty,
+        Confirmado: true);
+
+    private static decimal EmReais(string valor) => decimal.Parse(valor, CultureInfo.InvariantCulture);
+}
+```
+
+O valor vem como texto com ponto (`"110.00"`): lido na cultura pt-BR, vira 11 mil (provado). `chave` é opcional na especificação: se o seu PSP não a manda, quem prova o recebedor é a credencial usada na consulta, uma por conta. Só o Pix com `txid` gera aviso (especificação): o que chega direto na chave aparece só na conciliação, sem cobrança a que se ligar. Se isso é comum no negócio, trate à parte (`txIdPresente` filtra a consulta). O `HttpClient` leva o certificado da empresa e o token OAuth 2.0 (seção cliente-http), e a rede de saída libera só o endereço do PSP.
+
+Os testes negativos, em memória, com uma autoridade criada na hora:
+
+```csharp
+using System.Text;
+
+namespace Loja.Api.Tests;
+
+public sealed class PixWebhookTests(ApiDeTeste api) : IClassFixture<ApiDeTeste>
+{
+    private const string Banco = "webhook.banco.example";
+
+    [Theory]
+    [InlineData(Banco, true, StatusCodes.Status200OK)]
+    [InlineData("outro-cliente.example", true, StatusCodes.Status403Forbidden)]
+    [InlineData(Banco, false, StatusCodes.Status403Forbidden)]
+    [InlineData(null, false, StatusCodes.Status403Forbidden)]
+    public async Task Aviso_SoEntraComOCertificadoDoBanco(string? titular, bool emitidoPelaAutoridadeDoBanco, int esperado)
+    {
+        using var certificado = titular is null ? null : api.Emitir(titular, emitidoPelaAutoridadeDoBanco);
+
+        Assert.Equal(esperado, await EnviarAsync("{}", chamada => chamada.Connection.ClientCertificate = certificado));
+    }
+
+    [Theory]
+    [InlineData("10.0.0.7", StatusCodes.Status200OK)]
+    [InlineData("203.0.113.9", StatusCodes.Status403Forbidden)]
+    public async Task CertificadoNoCabecalho_SoValeVindoDoProxy(string origem, int esperado)
+    {
+        using var certificado = api.Emitir(Banco, emitidoPelaAutoridadeDoBanco: true);
+
+        var status = await EnviarAsync("{}", chamada =>
+        {
+            chamada.Connection.RemoteIpAddress = IPAddress.Parse(origem);
+            chamada.Request.Headers["X-Client-Cert"] = Uri.EscapeDataString(certificado.ExportCertificatePem());
+        });
+
+        Assert.Equal(esperado, status);
+    }
+
+    [Fact]
+    public async Task DevolucaoDoMesmoPix_EOutroAviso_ERepetidoNao()
+    {
+        using var certificado = api.Emitir(Banco, emitidoPelaAutoridadeDoBanco: true);
+        const string Recebido = """{"pix":[{"endToEndId":"E1","valor":"110.00"}]}""";
+        const string Devolvido = """{"pix":[{"endToEndId":"E1","valor":"110.00","devolucoes":[{"valor":"10.00","status":"DEVOLVIDO"}]}]}""";
+
+        foreach (var corpo in new[] { Recebido, Recebido, Devolvido, Devolvido })
+        {
+            Assert.Equal(StatusCodes.Status200OK, await EnviarAsync(corpo, chamada => chamada.Connection.ClientCertificate = certificado));
+        }
+
+        Assert.Equal(["E1:0", "E1:1"], api.Caixa.Guardados.Keys.Order());
+    }
+
+    private async Task<int> EnviarAsync(string corpo, Action<HttpContext> preparar)
+    {
+        var contexto = await api.Server.SendAsync(
+            chamada =>
+            {
+                var requisicao = chamada.Request;
+                (requisicao.Method, requisicao.Scheme, requisicao.Path, requisicao.ContentType) = ("POST", "https", "/webhooks/pix", "application/json");
+                requisicao.Body = new MemoryStream(Encoding.UTF8.GetBytes(corpo));
+                chamada.Features.Set<IHttpRequestBodyDetectionFeature>(new ComCorpo());
+                preparar(chamada);
+            },
+            TestContext.Current.CancellationToken);
+        return contexto.Response.StatusCode;
+    }
+}
+```
+
+```csharp
+namespace Loja.Api.Tests;
+
+public sealed class ComCorpo : IHttpRequestBodyDetectionFeature
+{
+    public bool CanHaveBody => true;
+}
+```
+
+`Server.SendAsync` põe o certificado e o IP na conexão, o que o `HttpClient` de teste não faz, mas não avisa que há corpo (sem `ComCorpo`, `400`). A autoridade de teste sai de `CertificateRequest`: um certificado raiz com `X509BasicConstraintsExtension` e os de cliente assinados por ela (`raiz.Create`), com o nome em `SubjectAlternativeNameBuilder.AddDnsName` e o uso `1.3.6.1.5.5.7.3.2`.
+
+O que o código não mostra e alguém confere, com data: só esta rota responde no host público; a aplicação não responde sem passar pelo proxy; os certificados (o do banco, o nosso e o da autoridade) têm dono e alerta de vencimento; a rede de saída tem lista; o `GET /webhook/{chave}` do PSP ainda devolve a nossa URL (quem rouba a credencial da API troca o endereço). Para instituição autorizada pelo Bacen, e para quem a atende por contrato, o mTLS do webhook, a guarda de log e o teste de intrusão são exigência de norma: confira a edição vigente com Compliance.
+
+`Revogacao` fica em `Online`, o padrão. Autoridade que não publica lista de revogação, ou rede de saída fechada até ela, recusa todo mundo (`RevocationStatusUnknown`): libere o endereço da lista ou, se ela não existe, `NoCheck` é exceção registrada, com o titular fixado e o prazo do certificado curto. PSP que cadastra sem mTLS (`x-skip-mtls-checking`, na Efí) também é exceção, com risco aceito por escrito: sem certificado e sem assinatura, qualquer um que ache a URL enche a caixa de avisos.
+
+Não faça: aceitar o certificado só porque a cadeia confere; `ServerCertificateCustomValidationCallback` ou `ClientCertificateValidation` que devolve `true`; ler o titular de um cabeçalho que o proxy não sobrescreve; exigir o certificado no servidor e deixar a rota em `AllowAnonymous` sem ninguém olhar para ele; dar baixa pelo `valor` do aviso.
+
+## exportar-planilha
+
+CSV e Excel executam a célula que começa com `=`, `+`, `-` ou `@`: o cadastro com nome `=HYPERLINK(…)` ou `=cmd|…` roda no computador de quem abre o relatório (OWASP *CSV Injection*; ASVS 5.0, 1.2.10). Tab, quebra de linha, nulo e as versões largas (`＝`) no começo dão no mesmo. O conserto é um apóstrofo na frente, só no que é texto. Número continua número, senão a soma da planilha para de funcionar.
+
+```csharp
+using System.Buffers;
+using CsvHelper;
+using CsvHelper.Configuration;
+using CsvHelper.TypeConversion;
+
+namespace Loja.Infrastructure.Planilhas;
+
+public sealed class TextoSemFormula : StringConverter
+{
+    private static readonly SearchValues<char> AbreFormula = SearchValues.Create("=+-@\t\r\n\0＝＋－＠");
+
+    public override string? ConvertToString(object? value, IWriterRow row, MemberMapData memberMapData) =>
+        value is string { Length: > 0 } texto && AbreFormula.Contains(texto[0]) ? $"'{texto}" : base.ConvertToString(value, row, memberMapData);
+}
+```
+
+```csharp
+using System.Globalization;
+using System.Text;
+using CsvHelper;
+using CsvHelper.Configuration;
+
+namespace Loja.Infrastructure.Planilhas;
+
+public static class PlanilhaCsv
+{
+    public static async Task EscreverAsync<T>(Stream destino, IAsyncEnumerable<T> linhas, CancellationToken cancellationToken)
+    {
+        await using var texto = new StreamWriter(destino, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true), leaveOpen: true);
+        await using var csv = new CsvWriter(texto, new CsvConfiguration(CultureInfo.GetCultureInfo("pt-BR")));
+        csv.Context.TypeConverterCache.AddConverter<string>(new TextoSemFormula());
+        await csv.WriteRecordsAsync(linhas, cancellationToken);
+    }
+}
+```
+
+No endpoint, direto para a resposta, sem montar o arquivo na memória:
+
+```csharp
+namespace Loja.Api.Pedidos;
+
+public static class ExportacaoDePedidos
+{
+    public static RouteHandlerBuilder MapExportacaoDePedidos(this IEndpointRouteBuilder app) =>
+        app.MapGet("/api/pedidos/planilha", (IPedidosParaPlanilha pedidos, CancellationToken cancellationToken) => TypedResults.Stream(
+                destino => PlanilhaCsv.EscreverAsync(destino, pedidos.ListarAsync(cancellationToken), cancellationToken),
+                "text/csv; charset=utf-8",
+                "pedidos.csv"))
+            .RequireAuthorization("pedidos:exportar");
+}
+```
+
+A cultura pt-BR escolhe o `;` e a vírgula decimal, e a marca do UTF-8 no começo faz o Excel ler os acentos. Provado com CsvHelper 33.1: `=HYPERLINK(…)` saiu com o apóstrofo, `-10,5` e `28/12/2026` saíram intactos, e `Ana; "Bia"` ficou numa célula só. O apóstrofo aparece na célula e entra também no telefone que começa com `+`: é para arquivo que gente abre. CSV que outro sistema importa vai sem ele, e quem importa trata.
+
+Exportação é a porta de saída de dados preferida de quem entrou: permissão própria, teto de linhas, consulta filtrada pelo que a pessoa pode ver e registro de quem exportou o quê.
+
+Outras bibliotecas: PapaParse `escapeFormulae: true`, fast-csv `escapeFormulas: true`, csv-stringify `escape_formulas: true`, export-to-csv `escapeFormulas: true`; `csv-writer`, `@json2csv` e o `exportCSV()` do PrimeNG não têm a opção (no PrimeNG, trate na `exportFunction`). Em XLSX, texto gravado como texto (`cell.Value = nome`) não executa; o perigo é `FormulaA1` ou `formula` com dado de fora.
+
+Não faça: `InjectionOptions.Strip` do CsvHelper em arquivo com valor (tira o sinal: `-10,50` vira `10,50`); `InjectionOptions.Escape` na planilha inteira (número negativo vira texto e sai da soma); montar a linha com `string.Join(";", …)`; confiar em `Content-Type` para o arquivo não abrir no Excel; exportar CPF, telefone ou endereço que o relatório não usa.
+
+## pacotes
+
+Acrescentar pacote é decisão, não detalhe: o nome existe, alguém usa, é esse mesmo? Nome inventado por IA acaba registrado por invasor, e pacote popular tomado (Axios, em abril de 2026; Shai-Hulud, em setembro de 2025) costuma ser descoberto em horas ou dias. Antes de instalar, `python .harness/seguranca.py --pacote NuGet/CsvHelper@33.1.0` confere no registro público e na base de falhas; o portão faz o mesmo quando vê o comando. O resto é configuração na raiz do repositório.
+
+`nuget.config`:
+
+```xml
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" minPublishAgeHours="72" />
+    <add key="loja" value="https://nuget.loja.example/v3/index.json" />
+  </packageSources>
+  <packageSourceMapping>
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+    <packageSource key="loja">
+      <package pattern="Loja.*" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>
+```
+
+`Directory.Build.props`:
+
+```xml
+<Project>
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>low</NuGetAuditLevel>
+    <WarningsAsErrors>$(WarningsAsErrors);NU1903;NU1904</WarningsAsErrors>
+  </PropertyGroup>
+</Project>
+```
+
+`.npmrc` e `package.json`:
+
+```ini
+min-release-age=3
+ignore-scripts=true
+```
+
+```json
+"devEngines": { "packageManager": { "name": "npm", "version": ">=11.10.0", "onFail": "error" } }
+```
+
+- **Fonte.** `<clear />` corta a fonte herdada da máquina de cada um, e o mapeamento impede que um `Loja.Comum` público, de versão maior, entre no lugar do interno.
+- **Trava.** No pipeline, `npm ci` e o restore travado: trava que não bate com o projeto falha com `NU1004` (provado).
+- **Auditoria.** Falha alta ou crítica reprova o restore (`NU1903`, `NU1904`), inclusive em pacote que veio de carona.
+- **Idade mínima.** Com `min-release-age=3`, o npm trouxe a versão anterior no lugar da publicada 5 horas antes e recusou a exata. O npm 10.9 ignorou a opção calado e instalou a de 5 horas: é o `devEngines` que o faz parar (provado). No NuGet a opção vale a partir do SDK 11 (o 10 também a ignora calado) e só para versão que ele escolhe; a escrita à mão no projeto passa (Microsoft).
+- **Correção urgente, de menos de três dias.** Exceção por nome, retirada depois: `min-release-age-exclude[]=<pacote>`; no NuGet, `<minPublishAgeExceptions>`.
+- **Script de instalação.** O `postinstall` é por onde o pacote tomado roda. O que precisa compilar ganha `npm rebuild <pacote>`, um a um; do npm 12 em diante o bloqueio é o padrão, e `allowScripts` no `package.json` libera por nome.
+
+Não faça: `*`, `latest` ou versão flutuante; `npx <pacote>` fora da trava em pipeline; fonte `http://`; revisar PR sem olhar o que entrou no arquivo de trava; `dangerously-allow-all-scripts`.
 
 ## segredos
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Callable, NamedTuple
 
 from fragilidades import CONFIG, DESCONHECIDA, ENTRADA, PARAMETRO, Achado
-from fragilidades_cs import FonteCs, _sem_generico
+from fragilidades_cs import CLASSES, FonteCs, _sem_generico
 
 ENVIAM = {"Send", "SendAsync", "Publish", "PublishAsync", "Dispatch", "DispatchAsync", "Enviar", "EnviarAsync", "Publicar", "PublicarAsync",
           "Execute", "ExecuteAsync", "InvokeAsync", "Request", "RequestAsync", "QueryAsync", "Enqueue", "Schedule"}
@@ -35,7 +35,6 @@ RE_FALA_DO_USUARIO = re.compile(
 RE_TIPO_DE_QUEM_PEDE = re.compile(
     r"^(?:IUser|I?(?:Current|Logged|Authenticated)\w*User\w*|I?User(?:Context|Accessor|Identity|Session|Info|Principal)|I?IdentityService|"
     r"I?Usuario(?:Atual|Logado|Corrente|Autenticado|Contexto|Da\w+|De\w+)\w*|I?(?:Contexto|Sessao)\w*Usuario\w*|I?\w*(?:Tenant|Inquilino)\w*|ClaimsPrincipal|I?WorkContext)$")
-RE_CONFERE_ASSINATURA = re.compile(r"(?i)hmac|signature|assinatura|FixedTimeEquals|ConstructEvent|x-hub")
 
 
 class Chamada(NamedTuple):
@@ -58,7 +57,6 @@ class Metodo:
     chamadas: list[Chamada] = field(default_factory=list)
     extensao: bool = False
     fala_do_usuario: bool = False
-    confere_assinatura: bool = False
 
     @property
     def rotulo(self) -> str:
@@ -94,6 +92,16 @@ def _tipos_da_classe(f: FonteCs, classe) -> dict[str, str]:
     return tipos
 
 
+def _tipos_das_lambdas(f: FonteCs, no) -> dict[str, str]:
+    """Parâmetros com tipo das lambdas em volta do nó: `(CriarPedido comando, ISender envio) => envio.Send(comando)`."""
+    tipos, atual = {}, no.parent
+    while atual is not None and atual.type not in CLASSES:
+        if atual.type == "lambda_expression":
+            tipos = {**{n: t for t, n, _ in f.parametros(atual) if t}, **tipos}
+        atual = atual.parent
+    return tipos
+
+
 def coletar_metodos(f: FonteCs) -> list[Metodo]:
     metodos: dict[int, Metodo] = {}
     tipos: dict[int, dict[str, str]] = {}
@@ -110,8 +118,7 @@ def coletar_metodos(f: FonteCs) -> list[Metodo]:
             metodos[no.id] = Metodo(f.t(classe.child_by_field_name("name")), f.t(no.child_by_field_name("name")), f.caminho, no.start_point[0] + 1,
                                     no.end_point[0] + 1, tuple(n for _, n, _ in parametros),
                                     extensao=bool(parametros) and "this " in f.t(parametros[0][2])[:40],
-                                    fala_do_usuario=bool(RE_FALA_DO_USUARIO.search(texto)) or any(re.search(rf"\b{re.escape(n)}\b\s*[?!]?\.", texto) for n in quem_pede),
-                                    confere_assinatura=bool(RE_CONFERE_ASSINATURA.search(texto)))
+                                    fala_do_usuario=bool(RE_FALA_DO_USUARIO.search(texto)) or any(re.search(rf"\b{re.escape(n)}\b\s*[?!]?\.", texto) for n in quem_pede))
             tipos[no.id] = {**por_classe[classe.id], **{n: t for t, n, _ in parametros}}
     if f.nos["global_statement"]:
         metodos[f.raiz.id] = Metodo("", "Program", f.caminho, 1, f.raiz.end_point[0] + 1)
@@ -134,11 +141,13 @@ def coletar_metodos(f: FonteCs) -> list[Metodo]:
                 _elemento(tipos[escopo].get(f.t(laco.child_by_field_name("right")), ""))
     for no in f.nos["invocation_expression"]:
         escopo = f._raiz_do_escopo(no).id
+        if escopo not in metodos and f.classe(no) is None:
+            escopo = f.raiz.id  # lambda ou função local solta no Program.cs
         dono = metodos.get(escopo)
         if dono is None:
             continue
         receptor, nome = f.chamada(no)
-        limpo, conhecidos = re.sub(r"^this\.|[?!]", "", receptor), tipos[escopo]
+        limpo, conhecidos = re.sub(r"^this\.|[?!]", "", receptor), {**tipos[escopo], **_tipos_das_lambdas(f, no)}
         if limpo in ("", "this", "base"):
             tipo = dono.classe
         else:
@@ -244,6 +253,12 @@ class Alcance:
                 pilha += [d for _, destinos in self.vai[atual] for d in destinos]
         return visitados
 
+    def texto_alcancado(self, porta) -> str:
+        """O código da porta e dos métodos a que ela chega, sem comentários: para perguntar se um assunto aparece. Um `\\f` separa cada um, a porta primeiro."""
+        propria = (porta.arquivo, porta.linha, max(porta.linha_final, porta.linha))
+        alcancados = {(m.arquivo, m.linha, m.linha_final) for m in map(self.metodos.__getitem__, self.alcancados(porta))} - {propria}
+        return "\n\f\n".join("\n".join(self.ler.codigo(arquivo).splitlines()[inicio - 1:fim]) for arquivo, inicio, fim in [propria, *sorted(alcancados)])
+
     def _argumento(self, chamador: int, chamada: Chamada, alvo: int, parametros: tuple[str, ...]) -> tuple[int, tuple[str, ...]]:
         """(origem do que o chamador passa nos parâmetros que interessam, parâmetros do chamador de onde isso vem)."""
         if not parametros or not chamada.fim:
@@ -253,19 +268,21 @@ class Alcance:
         if no is None:
             return DESCONHECIDA, ()
         if alvo in {i for mensagem in chamada.mensagens for i in self.tratadores.get(mensagem, ())}:
-            valores = [v for _, v in f.argumentos(no)]
+            campos = {p.partition(".")[2] for p in parametros}
+            valores = [(v, campo) for _, v in f.argumentos(no) for campo in campos]
         else:
             valores = []
             for p in parametros:
-                posicao = m.parametros.index(p) - m.extensao if p in m.parametros else -1
+                nome, _, campo = p.partition(".")
+                posicao = m.parametros.index(nome) - m.extensao if nome in m.parametros else -1
                 funcao = no.child_by_field_name("function")
-                valores.append(f.argumento(no, posicao, p) if posicao >= 0 else
-                               funcao.child_by_field_name("expression") if funcao.type == "member_access_expression" else None)
-        origens = [(f.origem(v), v) for v in valores if v is not None]
+                valores.append((f.argumento(no, posicao, nome) if posicao >= 0 else
+                                funcao.child_by_field_name("expression") if funcao.type == "member_access_expression" else None, campo))
+        origens = [f.origem_do_campo(v, campo) for v, campo in valores if v is not None]
         if not origens:
             return DESCONHECIDA, ()
         maior = max(o for o, _ in origens)
-        return maior, tuple(sorted({p for o, v in origens if o == maior for p in f.parametros_de(v)}))
+        return maior, tuple(sorted({p for o, nomes in origens if o == maior for p in nomes}))
 
     def caminhos(self, a: Achado, limite: int = 12) -> list[Caminho]:
         """Trajetos das portas até o achado. `provado` só quando cada argumento foi seguido até a entrada do usuário."""

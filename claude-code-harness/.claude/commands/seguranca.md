@@ -20,6 +20,15 @@ O detector acha o que tem forma conhecida. O resto quem acha é você, lendo o c
 ## Sinal de invasão em curso: pare aqui
 Página que executa comando recebido (webshell), pacote que a base marca como malicioso, processo, usuário, chave, agendamento ou commit que ninguém reconhece: **não apague, não altere e não reinicie nada** — é evidência. Avise o humano na hora, com o local e o motivo da suspeita, e recomende: acionar quem cuida de incidente; isolar a máquina sem desligar; preservar os registros (CloudTrail, GuardDuty, logs da aplicação e da esteira); trocar as credenciais que aquele código alcançava. Continue a varredura nos outros repositórios.
 
+A ordem, quando a invasão se confirma, para o humano levar a quem responde pelo incidente:
+1. **Preservar** a evidência antes de recriar máquina ou limpar log.
+2. **Conter entrada e saída.** Fechar só a entrada não corta a conexão que parte de dentro.
+3. **Revogar e trocar** chave de nuvem, segredo de webhook, client secret, certificado, token e credencial da esteira, combinando a troca com o parceiro. Suspeita não tem período de convivência: a velha morre na hora.
+4. **Achar por onde entrou.** Sem isso, ninguém afirma que o conserto cobre a causa.
+5. **Conciliar** o período com o extrato do banco ou do provedor, se havia dinheiro no caminho.
+6. **Jurídico e Compliance no mesmo dia:** incidente com risco a titular se comunica à ANPD em três dias úteis (Resolução CD/ANPD 15/2024), e contrato ou norma do setor pode exigir aviso a parceiro e regulador. Quem decide é o Jurídico, com a edição vigente.
+7. **Reabrir** só com os testes de recusa verdes (`harness_exemplo webhook-assinado` e `webhook-pix` trazem os do webhook).
+
 ## 1. Base em dia
 `python .harness/seguranca.py --estado`. Nunca baixada ou vencida: pergunte uma vez — atualizar agora (`python .harness/seguranca.py --atualizar`, recomendado) ou seguir com a que há. Sem base, os pacotes não são conferidos, e o relatório diz isso.
 
@@ -49,9 +58,11 @@ Um repositório por vez, do mais exposto (porta aberta e dado sensível) ao meno
 | Número | Negativo, zero, arredondamento, moeda trocada, quantidade absurda, página de um milhão de linhas |
 | Conta | Recuperação de senha com token de uso único, prazo e dono; resposta que não revela se o e-mail existe; troca de e-mail, telefone ou senha que pede a senha atual; segundo fator que não se pula chamando a rota seguinte; sessão que morre no logout e na troca de senha; tentativa de código com limite |
 | Mensagem e chamada interna | Consumer que acredita na empresa, no valor ou no usuário que veio no corpo; rota "interna" sem login porque "só o gateway chama"; cabeçalho de identidade (`X-User-Id`) aceito sem prova; a mesma credencial entre serviços, com poder demais |
-| Vazamento | Rastro de pilha ou SQL na resposta; DTO com mais do que a tela mostra; token, senha ou documento no log; cache sem o usuário na chave; link assinado que dura meses; documentação da API, métricas e diagnóstico abertos |
-| E-mail, template e arquivo | Quem chama escolhe o destinatário, o conteúdo ou o modelo; HTML montado com dado sem codificar; anexo por caminho ou endereço; conversor de PDF, imagem ou planilha que abre endereço de fora |
-| Nuvem e esteira | Balde, fila, tópico ou função com acesso público; papel com `*`; credencial fixa no lugar de papel; segredo na esteira alcançado por código de PR; imagem e pacote sem versão fixa |
+| Vazamento | Rastro de pilha ou SQL na resposta; DTO com mais do que a tela mostra; token, senha ou documento no log; cache sem o usuário na chave; filtro ou ordenação por campo que a tela não mostra (adivinha-se o valor letra a letra); link assinado que dura meses; documentação da API, métricas e diagnóstico abertos |
+| Aviso de fora: webhook, Pix, callback | É recusada a chamada sem certificado ou assinatura, com certificado válido de **outro** titular, com corpo alterado, antiga ou repetida? O receptor responde sem passar pelo proxy? Cabeçalho de identidade mandado de fora é apagado? Valor, moeda, recebedor e cobrança saem da API do provedor, e não do corpo? A resposta sai antes de gravar? A devolução do mesmo pagamento entra? Há conciliação, fila de mortos com dono e alerta de vencimento de certificado? (`webhook-sem-assinatura`, `webhook-incompleto`, `mtls-sem-efeito`) |
+| E-mail, template e arquivo | Quem chama escolhe o destinatário, o conteúdo ou o modelo; HTML montado com dado sem codificar; anexo por caminho ou endereço; conversor de PDF, imagem ou planilha que abre endereço de fora; planilha exportada em que o texto do usuário vira fórmula |
+| Nuvem e esteira | Balde, fila, tópico ou função com acesso público; papel com `*`; credencial fixa no lugar de papel; segredo na esteira alcançado por código de PR; imagem e pacote sem versão fixa; papel da nuvem que a esteira de qualquer repositório ou ramo assume |
+| Agente de IA e editor | Arquivo do repositório que manda no agente ou no editor (`.claude/`, `.cursor/`, `.kiro/`, `.mcp.json`, `AGENTS.md`, `.vscode/tasks.json`): comando que roda ao abrir a pasta, servidor MCP sem versão, aprovação automática, instrução escondida; esteira em que o texto de uma issue ou de um PR de qualquer pessoa chega a um agente com permissão de escrita (`agente-exposto`, `texto-invisivel`) |
 | Esquecidos | Versão antiga da rota ainda publicada, rota de teste, usuário e senha de carga inicial, chave que desliga a conferência, projeto desligado que ainda sobe, domínio apontando para recurso apagado |
 
 `python .harness/seguranca.py --explicar <tema, regra, CWE ou folha>` dá o ataque, o conserto e a folha da OWASP de cada item. Nome de regra que não existe é recusado, com a lista das que existem.

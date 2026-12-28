@@ -136,5 +136,7 @@
       }
     ]
   },
-  "enableAllProjectMcpServers": true
+  "enabledMcpjsonServers": [
+    "harness"
+  ]
 }

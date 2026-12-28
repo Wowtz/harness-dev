@@ -12,10 +12,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 
+import lista_fechada
 import regras_codigo
 from estrutura_codigo import _parser
 from fragilidades import (CANDIDATO, CONFIG, DESCONHECIDA, ENTRADA, FIXO, GUARDADO, NOME_ORIGEM, PARAMETRO, PROVADO,
-                          Achado, de_teste, mascarar)
+                          Achado, de_teste, mascarar, prazo_longo)
 
 CHAMAVEIS = ("method_declaration", "local_function_statement", "constructor_declaration", "lambda_expression",
              "anonymous_method_expression", "property_declaration", "operator_declaration")
@@ -26,7 +27,7 @@ LITERAIS = {"string_literal", "verbatim_string_literal", "raw_string_literal", "
             "sizeof_expression"}
 # Tipos que não carregam texto: não há como pôr ataque dentro de um Guid.
 _SEM_CARGA = (r"(?:System\.)?(?:u?int|u?long|u?short|s?byte|bool|decimal|double|float|Int(?:16|32|64)|Guid|DateTime|DateTimeOffset|DateOnly|"
-              r"TimeOnly|TimeSpan|CancellationToken|Version|Ulid)\??")
+              r"TimeOnly|TimeSpan|CancellationToken|Version|Ulid|CultureInfo|RegionInfo)\??")
 RE_TIPO_SEM_CARGA = re.compile(rf"^(?:{_SEM_CARGA}|(?!byte){_SEM_CARGA}\[\]\??|(?:IEnumerable|I?List|I?(?:ReadOnly)?Collection|IReadOnlyList|HashSet)"
                                rf"<{_SEM_CARGA}>\??)$")
 RE_TIPO_DE_CONFIG = re.compile(r"IOptions|IConfiguration|IConfigurationSection|\w*(?:Options|Settings|Config|Configuration|"
@@ -40,16 +41,21 @@ RE_REQUISICAO = re.compile(
     r"Context\.|filterContext\.|actionContext\.)?[rR]equest[!?]?\s*(?:\[|\.(?:Query|Form|Headers|Body|BodyReader|Cookies|RouteValues|"
     r"Path|QueryString|Params|Url|InputStream|RawUrl|UserAgent|UrlReferrer|Files|ReadForm|ReadFromJson|PathParameters|"
     r"QueryStringParameters|GetDisplayUrl|GetEncodedUrl|Host|Content))|^(?:this\.)?RouteData\b|^(?:this\.)?Request\b(?=\[)")
+RE_TIPO_DE_REQUISICAO = re.compile(r"(?:^|\.)I?(?:Http|HttpListener|Owin)Request(?:Base|Data|Message|Wrapper)?\??$|^I?Request\??$|APIGateway|ApplicationLoadBalancer|FunctionUrl")
 RE_MAPEAMENTO = re.compile(r"^Map(Get|Post|Put|Delete|Patch|Methods)$|^(?:Get|Post|Put|Delete|Patch)$")
 RE_IDENTIDADE_ASSINADA = re.compile(r"^(?:this\.)?(?:\w*[cC]ontext\w*[!?]?\.|\w*[aA]ccessor[!?]?\.HttpContext[!?]?\.)?User\b")
 TIPOS_QUE_CONVERTEM = {"int", "long", "short", "decimal", "double", "float", "bool", "Guid", "DateTime", "DateTimeOffset", "DateOnly",
                        "Enum", "Int32", "Int64", "byte", "TimeSpan", "Ulid"}
 RE_LEITURA = re.compile(r"^(?:Get|Find|First|Single|Last|Load|Fetch|Obter|Obtem|Obtém|Buscar?|Consultar?|Recuperar?|Carregar?|Listar?|"
                         r"Query|Read|Receive|Send|Download|ToList|ToArray|Execute)")
+# o que entra sai no resultado: juntar, trocar, decodificar, mapear. Nos outros métodos, só lendo o que devolvem
+RE_LEVA_O_ARGUMENTO = re.compile(r"^(?:Append\w*|Concat|Union|Insert|Replace|Prepend|Add\w*|With\w*|Combine|Join|Format|Map|Adapt|Project\w*|Pad\w+|Coalesce|IfEmpty|"
+                                 r"\w*(?:Decode|Encode|Escape|Unescape|Deserialize|Serialize|Base64|GetString|GetBytes|ToArray|ToString)\w*)$")
 RE_ARQUIVO_DO_SISTEMA = re.compile(r"^(?:System\.IO\.)?(?:File|FileSystem|_?fileSystem(?:\.File)?)$")
 LEITURA_FIXA = {"GetManifestResourceStream", "GetManifestResourceNames", "GetResourceString", "GetTempFileName", "GetRandomFileName",
-                "GetTempPath", "GetCurrentDirectory", "NewGuid", "GetExecutingAssembly", "GetEntryAssembly", "GetHashCode",
-                "nameof"}
+                "GetTempPath", "GetCurrentDirectory", "NewGuid", "GetExecutingAssembly", "GetEntryAssembly", "GetHashCode", "nameof",
+                "GetTableName", "GetSchema", "GetViewName", "GetColumnName", "GetSchemaQualifiedTableName", "GetDefaultTableName",  # modelo do EF
+                "QuoteIdentifier", "DelimitIdentifier"}  # põe o nome entre aspas e dobra as que vierem dentro
 LEITURA_DE_CONFIG = {"GetSection", "GetValue", "GetConnectionString", "GetEnvironmentVariable", "GetRequiredSection"}
 NEUTROS_DE_CAMINHO = frozenset({"GetFileName", "GetFileNameWithoutExtension", "GetRandomFileName", "GetExtension", "GetInvalidFileNameChars",
                                 "SanitizarNome", "SanitizeFileName"})
@@ -83,6 +89,8 @@ class FonteCs:
         self._locais: dict[int, dict[str, list]] = {}
         self._trilhas: dict[tuple[int, int], tuple[int, frozenset]] = {}  # expressão → (origem, parâmetros de onde ela veio)
         self._trilha: set[str] = set()
+        self._lendo: frozenset = frozenset()  # métodos do arquivo que estão sendo lidos agora
+        self.conferencia = lista_fechada.EmCs(self)
         pedacos, fim = [], 0
         for c in sorted(self.nos["comment"], key=lambda n: n.start_byte):
             pedacos += [self.src[fim:c.start_byte], re.sub(rb"[^\n]", b" ", self.src[c.start_byte:c.end_byte])]
@@ -257,9 +265,9 @@ class FonteCs:
             return bool(re.match(r"On(?:Get|Post|Put|Delete)", nome))
         return bool(re.search(r"\b(?:Hub|Endpoint(?:WithoutRequest)?)(?:<|$)", bases)) or "APIGateway" in tipos
 
-    def _origem_do_parametro(self, tipo: str, no, chamavel) -> int:
+    def _origem_do_parametro(self, tipo: str, no, chamavel, prof: int = 0, vistos: frozenset = frozenset()) -> int:
         atributos = self.t(no)[:200] if no.type == "parameter" else ""
-        if RE_TIPO_SEM_CARGA.match(tipo):
+        if RE_TIPO_SEM_CARGA.match(tipo) or self._limitado_pelo_atributo(no):
             return FIXO
         if "[FromServices]" in atributos or "[FromKeyedServices" in atributos:
             return DESCONHECIDA
@@ -273,12 +281,24 @@ class FonteCs:
             return DESCONHECIDA if RE_SERVICO_INJETADO.match(tipo) else ENTRADA
         if chamavel.type in ("lambda_expression", "anonymous_method_expression"):
             invocacao = self.ancestral(chamavel, "invocation_expression")
-            funcao = invocacao.child_by_field_name("function") if invocacao is not None else None
+            if invocacao is None:
+                return DESCONHECIDA
+            funcao = invocacao.child_by_field_name("function")
+            if self.parametros(chamavel)[1:2] == [(tipo, self.t(no.child_by_field_name("name")), no)] and self.chamada(invocacao)[1] in ("Select", "Where"):
+                return FIXO  # `itens.Select((item, indice) => …)`: o segundo é número
             if funcao is not None and funcao.type == "member_access_expression":
-                return self.origem(funcao.child_by_field_name("expression"), prof=3)
+                return self.origem(funcao.child_by_field_name("expression"), prof=max(prof + 1, 3), vistos=vistos)
             return DESCONHECIDA
         return DESCONHECIDA if RE_SERVICO_INJETADO.match(tipo) and not tipo.startswith(("IEnumerable", "IList", "IReadOnly", "ICollection",
                                                                                        "IDictionary", "IForm")) else PARAMETRO
+
+    def _limitado_pelo_atributo(self, no) -> bool:
+        """`[AllowedValues("a", "b")]` ou `[RegularExpression(@"^\\w+$")]` no parâmetro, onde o ASP.NET recusa sozinho ou o código confere o ModelState."""
+        texto = self.t(no) if no.type == "parameter" else ""
+        if "AllowedValues(" not in texto and "RegularExpression(" not in texto or not re.search(r"\bApiController\b|ModelState\.IsValid|AddValidation\(", self.codigo):
+            return False
+        padrao = re.search(r'RegularExpression\(\s*@?"((?:[^"\\]|\\.)*)"', texto)
+        return padrao is None or lista_fechada.so_nome(padrao.group(1), False, inteiro=True)
 
     def _valores_locais(self, escopo) -> dict[str, list]:
         """nome → valores atribuídos no escopo (declaração, atribuição, laço, `out var`, desconstrução)."""
@@ -356,12 +376,14 @@ class FonteCs:
                     if parametro == nome:
                         if chamavel.type in ("method_declaration", "constructor_declaration", "local_function_statement"):
                             self._trilha.add(nome)
-                        return self._origem_do_parametro(tipo, p, chamavel)
+                        return self._origem_do_parametro(tipo, p, chamavel, prof, vistos)
                 externo = chamavel
             if chamavel.type in CLASSES:
                 break
             chamavel = chamavel.parent
         valores = self._valores_locais(externo if externo is not None else self.raiz).get(nome)
+        if not valores and externo is not None and chamavel is None:  # lambda do Program.cs que usa variável de fora dela
+            valores = self._valores_locais(self.raiz).get(nome)
         if valores:
             return max(self.origem(v, neutros, prof + 1, vistos) for v in valores[:6])
         do_membro = self._do_membro(no, nome, prof, vistos)
@@ -387,6 +409,19 @@ class FonteCs:
         return resultado
 
     def _origem(self, no, neutros: frozenset, prof: int, vistos: frozenset) -> int:
+        antes = set(self._trilha)
+        return self._conferido(no, self._de_onde(no, neutros, prof, vistos), bool(neutros), antes)
+
+    def _conferido(self, no, resultado: int, folga: bool, antes: set) -> int:
+        """A origem depois da conferência: item de lista fechada é texto do projeto; predicado de outro arquivo deixa dúvida."""
+        if no is None or resultado <= CONFIG or no.type not in ("identifier", "member_access_expression", "element_access_expression"):
+            return resultado
+        trilha, self._trilha = self._trilha, set()
+        nivel = self.conferencia.nivel(no, self.t(no), folga)
+        self._trilha = antes if nivel else trilha
+        return (resultado, min(resultado, PARAMETRO), FIXO)[nivel]
+
+    def _de_onde(self, no, neutros: frozenset, prof: int, vistos: frozenset) -> int:
         if no is None or prof > 9:
             return DESCONHECIDA
         tipo = no.type
@@ -417,14 +452,14 @@ class FonteCs:
         if tipo in ("identifier", "this_expression", "this"):
             return self._do_nome(no, self.t(no), neutros, prof, vistos) if tipo == "identifier" else DESCONHECIDA
         texto = self.t(no)
-        if RE_REQUISICAO.match(texto):
+        if RE_REQUISICAO.match(texto) and not self._request_do_projeto(no):
             return ENTRADA
         if RE_IDENTIDADE_ASSINADA.match(texto):
             return CONFIG
         if tipo == "conditional_access_expression":
             return seguir(no.child_by_field_name("condition"))
         if tipo == "member_access_expression":
-            return self._do_acesso(no, seguir)
+            return self._do_acesso(no, seguir, prof, vistos)
         if tipo == "element_access_expression":
             return seguir(no.child_by_field_name("expression"))
         if tipo == "invocation_expression":
@@ -438,11 +473,22 @@ class FonteCs:
                                                              if a.type == "assignment_expression"]
             return max((seguir(v) for v in valores), default=FIXO)
         if tipo in ("collection_expression", "array_creation_expression", "implicit_array_creation_expression",
-                    "initializer_expression", "collection_element"):
+                    "initializer_expression", "collection_element", "expression_element", "spread_element"):
             return max((seguir(c) for c in no.named_children if c.type not in ("array_type", "predefined_type")), default=FIXO)
         return DESCONHECIDA
 
-    def _do_acesso(self, no, seguir) -> int:
+    def _request_do_projeto(self, no) -> bool:
+        """`request.Path` em que `request` é comando do MediatR, DTO ou a chamada que o código monta para fora, e não a requisição que chegou."""
+        while no.type != "identifier" and no.named_children:
+            no = no.named_children[0]
+        if self.t(no) != "request":
+            return False
+        if tipo := self._tipo_do_nome(no):
+            return not RE_TIPO_DE_REQUISICAO.search(tipo)
+        valores = self._valores_locais(self._raiz_do_escopo(no)).get("request")
+        return bool(valores) and not any(re.search(r"(?:^|[.!?])Request[!?]?$", self.t(v)) for v in valores)
+
+    def _do_acesso(self, no, seguir, prof: int, vistos: frozenset) -> int:
         base, nome = no.child_by_field_name("expression"), self.t(no.child_by_field_name("name"))
         if nome in ("Length", "Count", "HasValue", "Empty", "NewLine", "Ticks"):
             return FIXO
@@ -453,7 +499,10 @@ class FonteCs:
             if criados:  # `var c = new X { P = v }` ou `c.P = v`: o que vale é a propriedade, não o objeto
                 postos = locais.get(f"{raiz}.{nome}", []) + [a for a in (self.atribuicoes_de(v).get(nome) for v in criados) if a is not None]
                 return max((seguir(v) for v in postos[:5]), default=CONFIG if RE_NOME_DE_CONFIG.search(raiz) else DESCONHECIDA)
-            conhecido = self._do_nome(base, raiz, frozenset(), 1, frozenset())
+            antes = frozenset(self._trilha)
+            conhecido = self._do_nome(base, raiz, frozenset(), prof + 1, vistos)
+            if raiz in self._trilha - antes:
+                self._trilha = (self._trilha - {raiz}) | {f"{raiz}.{nome}"}  # a prova segue o campo, não o objeto inteiro
             if conhecido == ENTRADA and any(self._chama_metodo_do_projeto(v) for v in locais.get(raiz, [])):
                 self._trilha.clear()  # `var r = Processar(modelo); r.Url`: o método pode ter conferido o valor, então não é prova
                 return PARAMETRO
@@ -498,13 +547,55 @@ class FonteCs:
         if simples in ("string", "String", "Path", "Uri", "Encoding", "Convert", "Regex", "JsonSerializer", "JsonConvert") or \
                 receptor.endswith(("Encoding.UTF8", "Encoding.ASCII", "Encoding.Unicode")):
             return max((seguir(a) for a in argumentos), default=FIXO)
+        trilha, self._trilha = self._trilha, set()
+        filtrada = self.conferencia.filtra(no, bool(neutros))
+        self._trilha = trilha
+        if filtrada:
+            return FIXO
+        if nome in ("Select", "ConvertAll") and argumentos and argumentos[0].type == "lambda_expression" and \
+                (corpo := argumentos[0].child_by_field_name("body")) is not None and corpo.type != "block":
+            return seguir(corpo)  # `ids.Select((_, i) => $"@p{i}")`: vale o que a projeção escreve
         do_receptor = seguir(base) if base is not None else DESCONHECIDA
+        if nome in ("TryGetValue", "GetValueOrDefault") and base is not None:  # vale o que o dicionário ou o cache guarda, não a chave
+            return max(GUARDADO if do_receptor == DESCONHECIDA else do_receptor, seguir(argumentos[1]) if nome == "GetValueOrDefault" and len(argumentos) > 1 else FIXO)
+        antes = set(self._trilha)
         dos_argumentos = max((seguir(a) for a in argumentos if a.type != "lambda_expression"), default=FIXO)
+        if dos_argumentos >= PARAMETRO and not RE_LEVA_O_ARGUMENTO.match(nome) and not self._devolve_o_que_recebe(receptor, nome, argumentos):
+            dos_argumentos, self._trilha = PARAMETRO, antes  # o método pode ter conferido, sorteado ou só consultado: não é prova
         if base is not None and do_receptor in (DESCONHECIDA, CONFIG) and RE_LEITURA.match(nome):
             return GUARDADO  # repositório, banco, HTTP ou mediator: o valor já estava guardado em algum lugar
         if base is None:
             return max(dos_argumentos, DESCONHECIDA)
         return max(do_receptor, dos_argumentos)
+
+    def _devolve_o_que_recebe(self, receptor: str, nome: str, argumentos: list) -> bool:
+        """`MontarCaminho(arquivo)`, deste mesmo arquivo, que devolve `Path.Combine(pasta, arquivo)`: o valor passou inteiro por ele."""
+        metodo = self.metodo_do_arquivo(nome)
+        if metodo is None or metodo.id in self._lendo or receptor not in ("", "this", self.t(self.classe(metodo).child_by_field_name("name")) if self.classe(metodo) is not None else ""):
+            return False
+        trilha, self._lendo = self._trilha, self._lendo | {metodo.id}
+        try:
+            entram = {p for (_, p, _), a in zip(self.parametros(metodo), argumentos) if self.origem(a, prof=1) >= PARAMETRO}
+            for devolvido in self.conferencia.retornos(metodo):
+                self._trilha = set()
+                if self.origem(devolvido, prof=1) >= PARAMETRO and entram & {p.split(".")[0] for p in self._trilha}:
+                    return True
+            return False
+        finally:
+            self._trilha, self._lendo = trilha, self._lendo - {metodo.id}
+
+    def origem_do_campo(self, no, campo: str) -> tuple[int, frozenset]:
+        """(origem, parâmetros de onde vem) do que se entrega a um método que só lê `campo`. De `new X { A = a }` vale o que foi posto nele."""
+        resultado, nomes, texto = self.origem(no), self.parametros_de(no), self.t(no)
+        locais = self._valores_locais(self._raiz_do_escopo(no)) if campo else {}
+        criados = [v for v in ([no] if no.type != "identifier" else locais.get(texto, [])) if campo and "object_creation" in v.type]
+        if criados:
+            postos = [a for v in criados if (a := self.atribuicoes_de(v).get(campo)) is not None] + locais.get(f"{texto}.{campo}", []) + \
+                [a for v in criados for rotulo, a in self.argumentos(v) if campo.lower() == (rotulo or re.sub(r"\W+$", "", self.t(a)).split(".")[-1]).lower()]
+            origens = [(self.origem(a), self.parametros_de(a)) for a in postos]
+            maior = max((o for o, _ in origens), default=min(resultado, DESCONHECIDA))
+            return maior, frozenset().union(*(ps for o, ps in origens if o == maior))
+        return resultado, frozenset(f"{p}.{campo}" if campo and p == texto else p for p in nomes)
 
     def _tipo_local(self, no) -> str:
         """Tipo declarado (ou do `new`) da variável no começo da expressão `x.Y`."""
@@ -527,6 +618,9 @@ class FonteCs:
 
     def inicio(self, no, prof: int = 0) -> int:
         """Origem do COMEÇO do texto: em `$"{baseUrl}/x/{id}"` quem escolhe o servidor é `baseUrl`, não `id`."""
+        return self._conferido(no, self._comeco(no, prof), True, set())
+
+    def _comeco(self, no, prof: int) -> int:
         if no is None or prof > 6:
             return DESCONHECIDA
         if no.type == "interpolated_string_expression":
@@ -568,6 +662,42 @@ class FonteCs:
             if valores and not any(self.t(v) == self.t(no) for v in valores):
                 return max(self.inicio(v, prof + 1) for v in valores[:5])
         return self.origem(no)
+
+    def so_nomes_do_projeto(self, no) -> bool:
+        """Todo pedaço do SQL é constante, configuração ou item de lista fechada. Número, data e Guid não injetam, mas são valor: vão por parâmetro."""
+        return self.origem(no) <= CONFIG and not any(self._e_valor(p) for p in self._pedacos(no))
+
+    def _pedacos(self, no, prof: int = 0):
+        """As expressões que entram no texto: `$"… {a} …" + b` → a, b, também pela variável local que guarda o texto."""
+        dentro = None
+        if no is None or prof > 6:
+            return
+        if no.type == "interpolated_string_expression":
+            dentro = [v for c in no.children if c.type == "interpolation" for v in c.named_children[:3] if not v.type.startswith("interpolation")]
+        elif no.type in ("binary_expression", "parenthesized_expression", "conditional_expression"):
+            dentro = no.named_children[1 if no.type == "conditional_expression" else 0:]  # a condição escolhe, não entra no texto
+        elif no.type == "invocation_expression" and self.chamada(no)[0] in ("string", "String"):
+            dentro = [v for _, v in self.argumentos(no)]
+        elif no.type == "identifier" and self.montado(no):
+            dentro = self._valores_locais(self._raiz_do_escopo(no)).get(self.t(no))
+        if dentro is None:
+            yield no
+        for parte in dentro or []:
+            yield from self._pedacos(parte, prof + 1)
+
+    def _e_valor(self, no, prof: int = 0) -> bool:
+        """Número, data ou Guid: `id`, `id.ToString("N")`, `DateTime.Now`, `int.Parse(x)`, o item do laço sobre `int[]`."""
+        texto = re.sub(r"\.ToString\([^()]*\)$", "", self.t(no))
+        if re.match(rf"(?:{'|'.join(sorted(TIPOS_QUE_CONVERTEM - {'Enum'}))})\.", texto):
+            return True
+        if not re.fullmatch(r"\w+", texto) or no.type in LITERAIS or prof > 3:
+            return False
+        dono = no if no.type == "identifier" else next(iter(_descendentes(no, ("identifier",))), no)
+        if RE_TIPO_SEM_CARGA.match(self._tipo_do_nome(dono)):
+            return True
+        return any(v is not None and v.type not in LITERAIS and
+                   (v.parent is not None and v.parent.type == "variable_declarator" and RE_TIPO_SEM_CARGA.match(self.t(v.parent.parent.child_by_field_name("type")))
+                    or self._e_valor(v, prof + 1)) for v in self._valores_locais(self._raiz_do_escopo(dono)).get(texto, []))
 
     def montado(self, no, prof: int = 0) -> bool:
         """O texto junta pedaços (interpolação, +, Format), direto ou pela variável local."""
@@ -932,6 +1062,7 @@ def _saida_http(f: FonteCs):
 METODOS_DE_ARQUIVO = re.compile(r"^(?:Read|Write|Append|Open|Create|Delete|Copy|Move|Replace)\w*$")
 RE_GUARDA_DE_CAMINHO = re.compile(r"GetFullPath[\s\S]{0,600}StartsWith|StartsWith[\s\S]{0,600}GetFullPath|GetInvalidFileNameChars|"
                                   r"(?i:sanitiz\w*(?:file|nome|path)|IsValidFileName)")
+RE_FLUXO = re.compile(r"(?:^|\.)(?:Body|\w*Stream)$|Stream\w*\([^()]*\)$|\.Open\w*\(\)$|^new \w*Stream\(|^(?:System\.IO\.)?File\.Open")  # o conteúdo, não o caminho
 
 
 def _caminhos(f: FonteCs):
@@ -953,7 +1084,9 @@ def _caminhos(f: FonteCs):
     for no in f.nos["object_creation_expression"]:
         tipo = f.t(no.child_by_field_name("type")).split(".")[-1]
         if tipo in ("FileStream", "StreamReader", "StreamWriter", "FileInfo", "DirectoryInfo", "PhysicalFileResult"):
-            alvos.append((no, f.argumento(no, 0, "path", "fileName")))
+            alvo = f.argumento(no, 0, "path", "fileName")
+            if alvo is not None and not RE_FLUXO.search(f.t(alvo)) and not (alvo.type == "identifier" and "Stream" in (f._tipo_do_nome(alvo) or f._tipo_local(alvo))):
+                alvos.append((no, alvo))
     conferem = {f.t(m.child_by_field_name("name")) for m in f.nos["method_declaration"] if RE_GUARDA_DE_CAMINHO.search(f.t(m))}
     for no, alvo in alvos:
         if alvo is None or RE_GUARDA_DE_CAMINHO.search(f.contexto(no)) or any(re.search(rf"(?<![\w.]){re.escape(n)}\(", f.contexto(no)) for n in conferem):
@@ -1207,6 +1340,104 @@ def _tls(f: FonteCs):
             yield f.achado("tls-antigo", no, f"Habilita {achado.group(1)}.")
 
 
+RE_DE_QUEM_E_O_CERTIFICADO = re.compile(r"Thumbprint|GetCertHash|\.Subject\b|SubjectName|\.Issuer\b|IssuerName|SerialNumber|GetNameInfo|RawCertData|RawData|\.Fail\(|EventsType|CustomTrustStore|"
+                                        r"CustomRootTrust|\bX509Chain\b|\.Verify\(")
+
+
+def _mtls(f: FonteCs):
+    """O certificado do cliente que o servidor pede e não confere: aceita qualquer um, aceita a falta dele ou só olha se veio."""
+    pelo_certificado = "CertificateAuthenticationDefaults" in f.codigo or f.tem_using(r"Microsoft\.AspNetCore\.Authentication\.Certificate")
+    confere = bool(RE_DE_QUEM_E_O_CERTIFICADO.search(f.codigo))
+    for no in f.nos["invocation_expression"]:
+        receptor, nome = f.chamada(no)
+        if nome == "AllowAnyClientCertificate":
+            yield f.achado("mtls-sem-efeito", no, "O Kestrel aceita qualquer certificado, até um feito em casa.", certeza=CANDIDATO if confere or pelo_certificado else PROVADO,
+                           gravidade="baixa" if f.so_em_desenvolvimento(no) else "alta", trecho="AllowAnyClientCertificate()")
+        elif nome == "AddCertificate" and pelo_certificado and not confere:
+            yield f.achado("mtls-sem-efeito", no, "Entra qualquer certificado emitido por autoridade em que o servidor confia: falta conferir de quem ele é, em `OnCertificateValidated`, ou aceitar só a "
+                           "autoridade do parceiro (`CustomTrustStore`).", certeza=CANDIDATO, trecho="AddCertificate(…)")
+        elif nome == "AddCertificateForwarding" and not re.search(r"UseWhen\([^;]*RemoteIpAddress[^;]*UseCertificateForwarding", f.codigo):
+            yield f.achado("identidade-por-cabecalho", no, "O certificado do cliente chega por cabeçalho: confira se o proxy apaga o que vem de fora e se só ele alcança o serviço.", certeza=CANDIDATO,
+                           gravidade="media", trecho="AddCertificateForwarding(…)")
+    for no in f.nos["assignment_expression"]:
+        esquerda, valor = f.t(no.child_by_field_name("left")), f.t(no.child_by_field_name("right"))
+        nome = esquerda.split(".")[-1]
+        if nome == "ClientCertificateValidation" and _aceita_tudo(f, no.child_by_field_name("right")):
+            yield f.achado("mtls-sem-efeito", no, "A conferência do certificado do cliente devolve sempre verdadeiro.", gravidade="baixa" if f.so_em_desenvolvimento(no) else "alta")
+        elif nome == "AllowedCertificateTypes" and re.search(r"\b(?:All|SelfSigned)\b", valor) and not confere:
+            yield f.achado("mtls-sem-efeito", no, "Aceita certificado autoassinado sem conferir de quem é: qualquer um faz o próprio.", gravidade="baixa" if f.so_em_desenvolvimento(no) else "alta")
+        elif nome == "RevocationMode" and valor.endswith("NoCheck") and pelo_certificado:
+            yield f.achado("mtls-sem-efeito", no, "Certificado revogado continua entrando.", certeza=CANDIDATO, gravidade="baixa")
+        elif nome == "CertificateValidationMode" and valor.endswith(".None"):
+            do_cliente = "ClientCertificate" in esquerda
+            yield f.achado("mtls-sem-efeito" if do_cliente else "tls-sem-validacao", no, f"O WCF não confere o certificado do {'cliente' if do_cliente else 'servidor'}.",
+                           gravidade="baixa" if f.so_em_desenvolvimento(no) else "alta")
+    for no in f.nos["member_access_expression"]:
+        texto = f.t(no)
+        if re.search(r"\bClientCertificateMode\.(?:Allow|Delay)Certificate$", texto) and not pelo_certificado and not re.search(r"\.ClientCertificate\b|GetClientCertificate", f.codigo):
+            yield f.achado("mtls-sem-efeito", no, "Pede o certificado e deixa passar quem não manda; nada neste arquivo confere depois.", certeza=CANDIDATO, gravidade="media")
+        elif re.search(r"(?:Connection|Request)\.ClientCertificate$", texto) and _so_pergunta_se_veio(f, no):
+            yield f.achado("mtls-sem-efeito", no, "Só confere se veio um certificado, não de quem ele é.", certeza=CANDIDATO)
+
+
+def _so_pergunta_se_veio(f: FonteCs, no) -> bool:
+    """O valor só é comparado com nulo: nenhum campo dele é lido, nem ele é passado adiante."""
+    dono = f.ancestral(no, "variable_declarator")
+    nome = f.t(dono.child_by_field_name("name")) if dono is not None else f.t(no)
+    contexto = f.contexto(no)
+    if dono is not None:
+        contexto = contexto.replace(f.t(dono), "")
+    usos = len(re.findall(rf"(?<![\w.]){re.escape(nome)}(?!\w)", contexto))
+    nulos = len(re.findall(rf"(?<![\w.]){re.escape(nome)}\s*(?:[=!]=\s*null|is\s+(?:not\s+)?null|is\s*(?:not\s*)?\{{\s*\}})|null\s*[=!]=\s*{re.escape(nome)}(?!\w)", contexto))
+    return usos == nulos > 0
+
+
+# Dura mais de propósito: renovação e "lembrar este aparelho". E não é sessão: licença, convite e descadastro.
+RE_DURA_MAIS = re.compile(r"(?i)refresh|renov|remember|lembrar|persist|licen[sc]|invit|convite|unsubscri|descadastr")
+_MINUTOS = {"Seconds": 1 / 60, "Minutes": 1, "Hours": 60, "Days": 1440, "Months": 43200, "Years": 525600}
+
+
+def _minutos(f: FonteCs, no) -> float:
+    """Duração de `TimeSpan.FromDays(30)`, `UtcNow.AddHours(8)` ou `new TimeSpan(30, 0, 0, 0)`; 0 quando vem de fora do código."""
+    texto = f.constante(no)
+    if m := re.search(r"\b(?:From|Add)(Seconds|Minutes|Hours|Days|Months|Years)\(\s*([\w.]+)\s*\)", texto):
+        valor = m.group(2)
+        if not valor[:1].isdigit():
+            valor = next((f.t(v) for v in f._valores_locais(f._raiz_do_escopo(no)).get(valor, []) + f._valor_do_campo(no, valor) if v is not None), "")
+        return float(valor) * _MINUTOS[m.group(1)] if re.fullmatch(r"\d+(?:\.\d+)?", valor) else 0
+    if m := re.search(r"TimeSpan\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(,)?", texto):
+        dias, horas, minutos = map(int, m.groups()[:3]) if m.group(4) else (0, int(m.group(1)), int(m.group(2)))
+        return dias * 1440 + horas * 60 + minutos
+    return 0
+
+
+def _validade(f: FonteCs):
+    """Quanto tempo vale o que se rouba: token acima de um dia, sessão acima de 30 (o teto do NIST para acesso de um fator só)."""
+    alvos = []
+    for no in f.nos["assignment_expression"]:
+        nome, criacao = f.t(no.child_by_field_name("left")).split(".")[-1], f.ancestral(no, "object_creation_expression", "implicit_object_creation_expression")
+        tipo = f.t(criacao.child_by_field_name("type")).split(".")[-1] if criacao is not None else ""
+        if nome == "Expires" and (tipo == "SecurityTokenDescriptor" or not tipo and re.search(r"(?i)descriptor|tokenDesc", f.t(no.child_by_field_name("left")))):
+            alvos.append((no, no.child_by_field_name("right"), "O token de acesso", 1440))
+        elif nome in ("ExpireTimeSpan", "ExpiresUtc"):
+            alvos.append((no, no.child_by_field_name("right"), "A sessão", 43200))
+        elif nome == "TokenLifespan":
+            alvos.append((no, no.child_by_field_name("right"), "O link de confirmação ou de troca de senha", 1440))
+    for no, _ in f.criacoes("JwtSecurityToken"):
+        if (expira := next((v for n, v in f.argumentos(no) if n == "expires"), None)) is not None:
+            alvos.append((no, expira, "O token de acesso", 1440))
+    for no in f.nos["invocation_expression"]:
+        if f.chamada(no)[1] == "ExpirationTime" and "Jwt" in f.contexto(no):
+            alvos.append((no, f.argumento(no, 0), "O token de acesso", 1440))
+    for no, valor, sujeito, teto in alvos:
+        minutos = _minutos(f, valor)
+        chamada = f.ancestral(no, "invocation_expression")  # `Configure<TwoFactorRememberTokenProviderOptions>(o => …)`, `AddCookie("TwoFactorRememberMe", o => …)`
+        nomes = f.nomes_ao_redor(no) + (f" {f.t(chamada.child_by_field_name('function'))} {f.t(f.argumento(chamada, 0))[:80]}" if chamada is not None else "")
+        if minutos > teto and not RE_DURA_MAIS.search(nomes) and not f.so_em_desenvolvimento(no):
+            frase, certeza, gravidade = prazo_longo(sujeito, minutos)
+            yield f.achado("sessao-longa", no, frase, certeza=certeza, gravidade=gravidade, trecho=f.t(valor))
+
+
 def _jwt(f: FonteCs):
     renova = re.compile(r"(?i)refresh|expir|renov|vencid")
     for no in f.nos["assignment_expression"]:
@@ -1417,6 +1648,7 @@ def _cabecalho_cors(f: FonteCs, no, nome, valor):
 RE_CABECALHO_DE_IDENTIDADE = re.compile(r"(?i)^x[-_]?(?:\w+[-_])*(?:user|usuario|username|userid|login|email|role|roles|perfil|admin|tenant|tenantid|"
                                         r"cpf|cnpj|documento|account|conta|client[-_]?id|cliente[-_]?id|customer|impersonat\w*|claims?|groups?|sub)"
                                         r"(?:[-_]?(?:id|name|nome|key|code|codigo))?$")
+RE_CABECALHO_DE_CERTIFICADO = re.compile(r"(?i)^(?:x-arr-clientcert|x-ssl-cert|x-ssl-client-[\w-]+|ssl-client-[\w-]+|x-client-cert[\w-]*|x-forwarded-client-cert|x-amzn-mtls-clientcert[\w-]*|client-cert(?:-chain)?)$")
 RE_CABECALHO_DE_IP = re.compile(r"(?i)^(?:x-forwarded-for|x-real-ip|x-original-(?:url|for|host)|x-client-ip|true-client-ip|cf-connecting-ip)$")
 
 
@@ -1442,6 +1674,9 @@ def _identidade(f: FonteCs):
             tenant = bool(re.search(r"(?i)tenant|client", cabecalho))
             yield f.achado("identidade-por-cabecalho", no, f"`{cabecalho}` vem de quem chama; confira se o serviço só é alcançado pelo gateway e se "
                            "ele apaga o cabeçalho de fora.", certeza=CANDIDATO, gravidade="media" if tenant else "alta")
+        elif RE_CABECALHO_DE_CERTIFICADO.match(cabecalho):
+            yield f.achado("identidade-por-cabecalho", no, f"O certificado do cliente vem do `{cabecalho}`, e certificado é público: quem chega aqui sem passar pelo proxy escreve o cabeçalho. Confira se o "
+                           "proxy apaga o que vem de fora e se só ele alcança o serviço.", certeza=CANDIDATO)
         elif RE_CABECALHO_DE_IP.match(cabecalho) and re.search(r"(?i)allow|permit|whitelist|blocked|bloque|autoriz|authoriz|isinternal|interno",
                                                                f.nomes_ao_redor(no)):
             yield f.achado("proxy-confiado", no, f"Decide acesso pelo `{cabecalho}`, que quem chama escolhe.", gravidade="alta")
@@ -1613,6 +1848,69 @@ def _registros(f: FonteCs):
             break
 
 
+def _log_forjado(f: FonteCs):
+    """Texto da requisição montado dentro da mensagem de log. Um por arquivo: o conserto é a saída em JSON, não linha a linha."""
+    if re.search(r"AddJsonConsole|CompactJsonFormatter|JsonFormatter|EcsTextFormatter", f.codigo):
+        return
+    for no in f.nos["invocation_expression"]:
+        receptor, nome = f.chamada(no)
+        if METODOS_DE_LOG.match(nome) and (re.match(r"Log[A-Z]", nome) or re.search(r"(?i)log|console|trace", receptor)):
+            montado = next((v for _, v in f.argumentos(no) if f.montado(v)), None)
+            if montado is not None and f.origem(montado) == ENTRADA and not re.search(r"Replace\([^)]{0,20}\\[rn]|ReplaceLineEndings|IsControl", f.contexto(no)):
+                yield f.achado("log-forjado", no, "A mensagem leva texto da requisição como veio.", certeza=CANDIDATO)
+                return
+
+
+RE_TRATA_FORMULA = re.compile(r"(?i)InjectionOptions|f[oó]rmula|(?:sanitiz|neutraliz|escap|limpa)\w*(?:csv|c[eé]lula|cell|campo|planilha|excel)|'='\s*(?:or|,)|\"=\+-@|\[=\+")
+
+
+def _planilha(f: FonteCs):
+    for no in f.nos["assignment_expression"]:
+        nome = f.t(no.child_by_field_name("left")).split(".")[-1]
+        if nome in ("FormulaA1", "FormulaR1C1", "Formula") and (origem := f.origem(no.child_by_field_name("right"))) >= PARAMETRO:
+            yield f.achado("formula-em-planilha", no, f"A célula recebe como fórmula um texto que vem de: {NOME_ORIGEM[origem]}.", origem, certeza=CANDIDATO, gravidade="alta" if origem == ENTRADA else "")
+    if RE_TRATA_FORMULA.search(f.codigo):
+        return
+    escritor = next((no for no, _ in f.criacoes("CsvWriter")), None) if f.tem_using(r"CsvHelper") else None
+    a_mao = next((no for no in f.nos["string_literal"] if re.fullmatch(r"\"(?:text|application)/(?:csv|comma-separated-values)[^\"]*\"", f.t(no))), None)
+    if escritor is not None:
+        yield f.achado("formula-em-planilha", escritor, "O CsvHelper grava a fórmula como veio (`InjectionOptions` começa em `None`). Confira se alguma coluna leva texto digitado por alguém.", certeza=CANDIDATO)
+    elif a_mao is not None and re.search(r"\bAppend(?:Line|Join|Format)?\(|[sS]tring\.Join\(|\bWriteLine(?:Async)?\(", f.codigo):
+        yield f.achado("formula-em-planilha", a_mao, "CSV montado à mão, sem tratar texto que começa com `=`, `+`, `-` ou `@`. Confira se alguma coluna leva texto digitado por alguém.", certeza=CANDIDATO)
+
+
+RE_LISTA_FECHADA = re.compile(r"(?i)\.Contains(?:Key)?\(|TryGetValue|\bswitch\b|allowed|permitid|whitelist|allowlist|Sieve\(")
+
+
+RE_USA_A_PROPRIEDADE = re.compile(r"\bExpression\.|OrderBy|ThenBy|\.Where\(|[GS]etValue\(")  # ler um atributo da propriedade não mostra nem muda dado
+
+
+def _filtro_do_cliente(f: FonteCs):
+    """O nome do campo por onde filtrar ou ordenar vem de quem chama, e com ele a coluna que a resposta esconde."""
+    vistos = set()
+    for no in f.nos["attribute"]:
+        nome, texto = _sem_generico(f.t(no.child_by_field_name("name"))).split(".")[-1].removesuffix("Attribute"), f.t(no)
+        if nome == "EnableQuery" and nome not in vistos and not re.search(r"Allowed\w+\s*=|MaxNodeCount", texto):
+            vistos.add(nome)
+            yield f.achado("filtro-do-cliente", no, "OData aberto a qualquer opção: `$filter` e `$orderby` alcançam toda propriedade do EDM, inclusive as de `$expand`. Confira se há campo que não deveria sair e se "
+                           "há limite de página.", certeza=CANDIDATO)
+        elif nome in ("UseFiltering", "UseSorting") and nome not in vistos and not re.search(r"<|typeof|Type\s*=|Scope\s*=", texto):
+            vistos.add(nome)
+            yield f.achado("filtro-do-cliente", no, "O HotChocolate monta o filtro com todas as propriedades da entidade, inclusive as que o tipo de saída esconde. Informe um tipo de filtro só com as que a tela usa.",
+                           certeza=CANDIDATO)
+    for no in f.nos["invocation_expression"]:
+        receptor, nome = f.chamada(no)
+        if re.fullmatch(r"Apply(?:Filtering|Ordering|FilteringOrderingPaging|FilteringAndOrdering|OrderingAndPaging)|Gridify(?:Queryable|Async)?", nome) and f.tem_using(r"Gridify") and \
+                len(f.argumentos(no)) < 2 and "Mapper" not in f.codigo and "Gridify" not in vistos:
+            vistos.add("Gridify")
+            yield f.achado("filtro-do-cliente", no, "O Gridify sem mapeador aceita filtrar por qualquer propriedade da entidade.", certeza=CANDIDATO)
+            continue
+        campo = f.argumento(no, 1) if nome in ("Property", "PropertyOrField") and receptor.split(".")[-1] in ("EF", "Expression") else \
+            f.argumento(no, 0) if nome == "GetProperty" and receptor.startswith("typeof(") and RE_USA_A_PROPRIEDADE.search(f.contexto(no)) else None
+        if campo is not None and (origem := f.origem(campo)) >= PARAMETRO and not RE_LISTA_FECHADA.search(f.contexto(no)):
+            yield f.achado("filtro-do-cliente", no, f"O nome da propriedade vem de: {NOME_ORIGEM[origem]}, sem lista fechada neste método.", origem, certeza=CANDIDATO)
+
+
 def _comparacoes(f: FonteCs):
     segredo = re.compile(r"(?i)(?:signature|assinatura|hmac|api_?key|chave_?(?:api|acesso)|secret|segredo)$")
     mestra = re.compile(r"(?i)^_?\w*(?:senha|password|passwd|pwd|api_?key|secret|segredo|token|pin)$")
@@ -1716,7 +2014,7 @@ def _filtro_de_painel(f: FonteCs):
 
 
 DETECTORES = (_injecoes, _sql, _comandos, _desserializacao, _xml, _saida_http, _caminhos, _saidas_html, _documentos, _criptografia, _aleatorio, _tls,
-              _jwt, _sessao, _aplicacao, _erros, _registros, _comparacoes, _expressoes_regulares, _uploads, _filtro_de_painel, _identidade,
+              _mtls, _jwt, _validade, _sessao, _aplicacao, _erros, _registros, _log_forjado, _planilha, _filtro_do_cliente, _comparacoes, _expressoes_regulares, _uploads, _filtro_de_painel, _identidade,
               _configuracao_exposta, _emails, _nuvem)
 # Sem nenhuma destas palavras não há o que detectar: o arquivo nem é parseado (a maioria dos DTOs e entidades).
 RE_VALE_PARSEAR = re.compile(
@@ -1729,7 +2027,8 @@ RE_VALE_PARSEAR = re.compile(
     r"SensitiveDataLogging|Known|PersistKeys|Hangfire|Elmah|Quartz|Antiforgery|MaxRequestBody|BodyLengthLimit|DetailedErrors|ExceptionDetail|"
     r"DisableRequestSize|ValidateInput|catch|Log|Console|signature|assinatura|apiKey|Regex|IFormFile|Hub\b|PageModel|WebMethod|ServiceContract|"
     r"Endpoint|ICarterModule|APIGateway|Headers|FromHeader|GetDebugView|EnvironmentVariables|Mail|SendGrid|S3|AWSCredentials|KeySize|IterationCount|"
-    r"KeyDerivation|JwtBuilder|JWT|PublicAccessType|DirectoryBrows|FileProvider|EnableSsl|BaseAddress|assword|enha\b|DbSet")
+    r"KeyDerivation|JwtBuilder|JWT|PublicAccessType|DirectoryBrows|FileProvider|EnableSsl|BaseAddress|assword|enha\b|DbSet|Csv|/csv|Formula|UseFiltering|UseSorting|Gridify|"
+    r"EF\.Property|Expression\.Property|\.GetProperty\(|Expire|Lifespan")
 
 
 def analisar(caminho: str, texto: str, usings_globais: frozenset[str] = frozenset(), entidades: set[str] | None = None,

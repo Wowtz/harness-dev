@@ -13,7 +13,7 @@ import re
 from datetime import date, datetime, timezone
 from pathlib import PurePosixPath
 
-from fragilidades import CANDIDATO, PROVADO, RE_TOKENS, Achado, de_teste, marcar, mascarar, rebaixar
+from fragilidades import CANDIDATO, PROVADO, RE_TOKENS, Achado, de_teste, marcar, mascarar, prazo_longo, rebaixar
 
 LIMITE_DE_TEXTO = 1_500_000
 RE_NAO_LER = re.compile(r"(?i)(?:^|/)(?:node_modules|bin|obj|dist|public/build|\.git|vendor|coverage|wwwroot/lib|bower_components|packages/[\w.-]+?\.\d+\.\d+[\w.-]*)/|"
@@ -43,7 +43,7 @@ RE_HOST_LOCAL = re.compile(r"(?i)^(?:tcp:)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|
                            r"(?-i:(?:[a-z0-9]+[-_])*(?:db|database|banco|sql|sqlserver|sql-server|sqldata|mssql|postgres|postgresql|pgsql|pg|mysql|mariadb|mongo|mongodb|redis|cache|"
                            r"rabbitmq|rabbit|kafka|broker|elasticsearch|elastic|localstack|minio|seq|keycloak|oracle|memcached|eventbus)(?:[-_]?\d|[-_](?:dev|local|test|teste|data|server))?))(?:[\\:,]|$)")
 RE_CONEXAO = re.compile(r"(?i)\b(?:server|host|data\s*source|address|addr|user\s*id|uid|username|database|initial\s*catalog)\s*=\s*[^;\"'\r\n]{1,200};")
-RE_TEM_PALAVRA = re.compile(r"(?i)senha|passw|pwd|secret|segredo|token|key|chave|credenc|passphrase|\bpass\b")
+PALAVRAS_DE_SEGREDO = ("senha", "pass", "pwd", "secret", "segredo", "token", "key", "chave", "credenc")  # sem nenhuma, não há chave nem conexão a olhar
 RE_TRADUCAO = re.compile(r"(?i)(?:^|/)(?:i18n|locales?|lang|languages?|translations?|traducoes|messages)/|(?:^|/)[a-z]{2}(?:[-_][a-z]{2})?\.json$")
 RE_SENHA_NA_CONEXAO = re.compile(r"(?i)(?<![\w-])(?:password|pwd)\s*=\s*(?:&quot;((?:(?!&quot;)[^\"\r\n])*)&quot;|'([^'\r\n]*)'|((?:&(?!quot;)|[^;\"'<>&\r\n])*))")
 RE_PAR_NO_VALOR = re.compile(r"(?i)[\"'>;]\s*(password|pwd|senha|credential|secret|api_?key|token|auth)\s*=\s*([^;\"'<>\s]{6,})")
@@ -106,7 +106,7 @@ CREDENCIAIS = (
 RE_JWT = re.compile(r"\beyJ[\w-]{8,}\.(eyJ[\w-]{8,})\.[\w-]{16,}")
 RE_DECLARA = re.compile(
     r"""(?x)
-    ["']?(?P<chave>[A-Za-z_][\w.:-]{1,80})["']?\s*(?:=>|:=|[:=])\s*(?P<aspas>["'])(?P<valor>[^"'\r\n]{3,300})(?P=aspas)        # chave: "valor", chave = 'valor'
+    ["']?(?<![A-Za-z_])(?P<chave>[A-Za-z_][\w.:-]{1,200})["']?\s*(?:=>|:=|[:=])\s*(?P<aspas>["'])(?P<valor>[^"'\r\n]{3,300})(?P=aspas)        # chave: "valor", chave = 'valor'
     |<add\s+(?:key|name)="(?P<chave_xml>[^"]+)"\s+(?:value|connectionString)="(?P<valor_xml>[^"]*)"
     |<(?P<chave_tag>[A-Za-z][\w.-]{2,60})>(?P<valor_tag>[^<>\r\n]{3,300})</(?P=chave_tag)>""")
 RE_DECLARA_SOLTA = re.compile(r"^\s*(?:-\s*|export\s+|ENV\s+|ARG\s+|set\s+)?(?P<chave>[A-Za-z_][\w.-]{1,80})\s*[:=]\s*(?P<valor>[^\s\"'#][^\r\n#]{2,300}?)\s*(?:#.*)?$")
@@ -115,6 +115,7 @@ RE_ARQUIVO_SOLTO = re.compile(r"(?i)(?:^|/)(?:\.env[\w.-]*|[\w.-]*\.(?:env|prope
 RE_CODIGO = re.compile(r"(?i)\.(?:cs|vb|ts|tsx|js|jsx|mjs|cjs|py|java|kt|go|rb|php|ps1|psm1|sh|bat|cmd|cshtml|razor|html?|vue)$")
 RE_AMBIENTE_LOCAL = re.compile(r"(?i)(?:^|[/._-])(?:development|desenvolvimento|local|localhost|docker-compose[\w.-]*|compose|launchsettings|example|exemplo|sample|template|dist|"
                                r"dev|debug|test|teste|tests)(?:[/._-]|$)")
+RE_MODELO_LOCAL = re.compile(r"(?i)^(?:\.env|(?:app|local|user)?settings|config|secrets?|application|values|(?:docker-)?compose)")
 RE_DOCUMENTO = re.compile(r"(?i)\.(?:md|txt|rst|adoc)$")
 RE_ARQUIVO_PROIBIDO = (
     (re.compile(r"(?i)\.(?:pfx|p12|jks|keystore|ppk)$"), "Arquivo com chave privada no repositório", "alta"),
@@ -148,11 +149,20 @@ def _linha(texto: str, posicao: int) -> int:
     return texto.count("\n", 0, posicao) + 1
 
 
+def de_ambiente_local(caminho: str) -> bool:
+    """Exemplo, desenvolvimento ou teste, pelo nome. `template.yaml` (SAM), `serverless.template` (Lambda em .NET) e
+    `default.conf.template` (nginx) vão para produção: ali a palavra "template" não quer dizer exemplo."""
+    nome = PurePosixPath(caminho).name
+    if not RE_MODELO_LOCAL.search(nome):
+        nome = re.sub(r"(?i)(?:^|\.)(?:template|tpl)(?=\.(?:ya?ml|json)$|$)", "", nome)
+    return bool(RE_AMBIENTE_LOCAL.search(nome))
+
+
 def _ajustar(caminho: str, gravidade: str, certeza: str, generico: bool = False) -> tuple[str, str]:
     """Ambiente local, teste e documento pesam menos: a credencial provavelmente não abre nada de produção."""
     if de_teste(caminho) or RE_DOCUMENTO.search(caminho):
         return rebaixar(gravidade, 2), CANDIDATO
-    if RE_AMBIENTE_LOCAL.search(PurePosixPath(caminho).name) or "/.devcontainer/" in f"/{caminho}":
+    if de_ambiente_local(caminho) or "/.devcontainer/" in f"/{caminho}":
         return rebaixar(gravidade, 1 + generico), CANDIDATO
     if generico and "/.github/" in f"/{caminho}":
         return rebaixar(gravidade), CANDIDATO
@@ -222,7 +232,8 @@ def segredos(caminho: str, texto: str, valores: dict[str, str] | None = None) ->
         if inicio not in vistas:
             vistas.add(inicio)
             achados += _conexao(caminho, texto, inicio, texto[inicio:fim if fim > 0 else len(texto)], novo)
-    if not RE_TEM_PALAVRA.search(texto) or de_teste(caminho) or RE_DOCUMENTO.search(caminho) or RE_TRADUCAO.search(caminho):
+    baixo = texto.lower()
+    if not any(p in baixo for p in PALAVRAS_DE_SEGREDO) or de_teste(caminho) or RE_DOCUMENTO.search(caminho) or RE_TRADUCAO.search(caminho):
         return achados  # `senha = "abc"` em teste, manual ou tradução não abre nada; as credenciais de formato conhecido já foram vistas
     solto, codigo = bool(RE_ARQUIVO_SOLTO.search(caminho)), bool(RE_CODIGO.search(caminho))
     pares = [] if codigo else [(m.start(1), m.end(), m.group(1), m.group(2)) for m in RE_PAR_NO_VALOR.finditer(texto)]
@@ -356,6 +367,7 @@ LINHAS = tuple((arquivo, regra, re.compile(padrao, re.I | re.M), detalhe, gravid
     (_NUGET, "origem-de-pacote-insegura", r"value=\"http://[^\"]+\"|allowInsecureConnections=\"true\"", "Fonte de pacotes por http.", "", P),
     (_MSBUILD, "origem-de-pacote-insegura", r"<NuGetAudit>\s*false|<NoWarn>[^<]*NU190[1-4]", "Aviso de pacote vulnerável silenciado no build.", "", P),
     (_MSBUILD, "desserializacao-insegura", r"<EnableUnsafeBinaryFormatterSerialization>\s*true", "BinaryFormatter religado no projeto.", "", P),
+    (_MSBUILD, "sem-arquivo-de-trava", r"<Package(?:Reference|Version)\b[^>]*\bVersion=\"[^\"]*\*[^\"]*\"", "Versão flutuante: o build pega a publicada há uma hora, inclusive a do invasor.", "", P),
     # arquivo de política de outro domínio
     (re.compile(r"(?i)crossdomain\.xml$|clientaccesspolicy\.xml$"), "cors-aberto", r"(?:domain|uri)=\"\*\"", "Política que libera qualquer domínio.", "", P),
 ))
@@ -377,7 +389,7 @@ def _por_linha(caminho: str, texto: str) -> list[Achado]:
                 if (m.group("v").lower() == "true") != bool(ignora):
                     continue
             grave = gravidade or ""
-            if RE_AMBIENTE_LOCAL.search(PurePosixPath(caminho).name) or de_teste(caminho):
+            if de_ambiente_local(caminho) or de_teste(caminho):
                 if regra in ("configuracao-de-depuracao", "trafego-sem-cifra", "tls-sem-validacao"):
                     continue
                 grave = "baixa"
@@ -388,6 +400,115 @@ def _por_linha(caminho: str, texto: str) -> list[Achado]:
 def _em_comentario_xml(texto: str, posicao: int) -> bool:
     abre = texto.rfind("<!--", 0, posicao)
     return abre >= 0 and texto.find("-->", abre, posicao) < 0
+
+
+# ---------------------------------------------------------------- certificado do cliente na borda
+# A mesma escolha (pedir o certificado e atender quem não manda) tem um nome em cada borda.
+# (padrão, detalhe, gravidade, certeza, regra, o que no arquivo mostra que alguém confere depois)
+RE_FALA_DE_MTLS = re.compile(r"(?i)ssl_?verify_?client|tls-verify-client|PeerAuthentication|OPTIONAL_MUTUAL|clientAuthType|\bverify\s+optional|SslNegotiateCert|ClientCertificateMode|"
+                             r"client_?cert(?:ificate)?_?mode|mutual_?(?:tls_?)?authentication|certificateValidationMode")
+_SO_PEDE = "atende também quem não manda certificado"
+CERTIFICADO_NA_BORDA = tuple((re.compile(padrao, re.I | re.M), detalhe, gravidade, certeza, regra, re.compile(confere, re.I) if confere else None)
+                             for padrao, detalhe, gravidade, certeza, regra, confere in (
+    (r"^\s*ssl_verify_client\s+optional_no_ca\s*;", "O nginx pede o certificado e não confere quem o emitiu.", "alta", PROVADO, "mtls-sem-efeito", r"\$ssl_client_(?:verify|fingerprint)"),
+    (r"^\s*ssl_verify_client\s+optional\s*;", f"O nginx {_SO_PEDE}.", "alta", PROVADO, "mtls-sem-efeito", r"\$ssl_client_verify"),
+    (r"^\s*SSLVerifyClient\s+optional(?:_no_ca)?\b", f"O Apache {_SO_PEDE}.", "alta", PROVADO, "mtls-sem-efeito", r"SSL_CLIENT_(?:VERIFY|S_DN|M_SERIAL)|SSLRequire\b"),
+    (r"^\s*bind\b[^\n]*\bverify\s+optional\b", f"O HAProxy {_SO_PEDE}.", "alta", PROVADO, "mtls-sem-efeito", r"ssl_c_(?:used|verify|s_dn|sha1)|ssl_fc_has_crt"),
+    (r"auth-tls-verify-client[\"']?\s*:\s*[\"']?(?:optional(?:_no_ca)?|off)\b", f"O ingress {_SO_PEDE}.", "alta", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\bclientAuthType[\"']?\s*[:=]\s*[\"']?(?:Request|RequireAny)ClientCert\b", "O Traefik pede o certificado e não confere quem o emitiu.", "alta", PROVADO, "mtls-sem-efeito", None),
+    (r"\bclientAuthType[\"']?\s*[:=]\s*[\"']?VerifyClientCertIfGiven\b", f"O Traefik {_SO_PEDE}.", "alta", PROVADO, "mtls-sem-efeito", None),
+    (r"^kind:\s*PeerAuthentication\b(?:(?!^---)[\s\S])*?\bmode:\s*[\"']?(?:PERMISSIVE|DISABLE)\b", "A malha aceita chamada sem certificado entre os serviços: `PERMISSIVE` é para a migração.",
+     "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"^\s*mode:\s*[\"']?OPTIONAL_MUTUAL\b", f"O gateway do Istio {_SO_PEDE}.", "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\bsslFlags=\"(?![^\"]*SslRequireCert)[^\"]*SslNegotiateCert[^\"]*\"", f"O IIS {_SO_PEDE}: falta `SslRequireCert`.", "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\"ClientCertificateMode\"\s*:\s*\"(?:Allow|Delay)Certificate\"", f"O Kestrel {_SO_PEDE}: confira se a aplicação recusa.", "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\bclient_?cert(?:ificate)?_?mode[\"']?\s*[:=]\s*[\"']?Optional(?:InteractiveUser)?\b", f"O App Service {_SO_PEDE}: confira se a aplicação recusa.", "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\bmutual_authentication\s*\{[^{}]*\bmode\s*=\s*\"passthrough\"|\bMutualAuthentication[\"']?\s*:[^\n]*\n?[^\n]*\n?[^\n]*\bMode[\"']?\s*:\s*[\"']?passthrough\b",
+     "O balanceador repassa qualquer certificado, no cabeçalho `X-Amzn-Mtls-Clientcert`: quem confere a cadeia e o titular tem de ser a aplicação.", "media", CANDIDATO, "mtls-sem-efeito", None),
+    (r"\bmutual_tls_authentication\s*\{|\bMutualTlsAuthentication[\"']?\s*:", "O mTLS vale no domínio próprio; o endereço padrão da API (`execute-api`) continua atendendo sem certificado. Desligue-o "
+     "(`disable_execute_api_endpoint`, `DisableExecuteApiEndpoint`).", "alta", CANDIDATO, "mtls-sem-efeito", r"disable_?execute_?api_?endpoint[\"']?\s*[:=]\s*[\"']?true"),
+    (r"<clientCertificate>(?:(?!</clientCertificate>)[\s\S])*?certificateValidationMode=\"None\"", "O WCF não confere o certificado do cliente.", "alta", PROVADO, "mtls-sem-efeito", None),
+    (r"<serviceCertificate>(?:(?!</serviceCertificate>)[\s\S])*?certificateValidationMode=\"None\"", "O WCF não confere o certificado do servidor.", "alta", PROVADO, "tls-sem-validacao", None),
+))
+# o provedor do Pix deixa cadastrar o aviso sem mTLS: vale em qualquer arquivo, inclusive no código e no script de cadastro
+RE_CADASTRO_SEM_MTLS = re.compile(r"(?i)x-skip-mtls-checking[\"']?\]?\s*(?:[:=,]|=>)\s*[\"']?true\b|\bvalidate_?mtls[\"']?\]?\s*(?:[:=]|=>)\s*[\"']?false\b")
+
+
+def _certificado_na_borda(caminho: str, texto: str) -> list[Achado]:
+    achados = []
+
+    def novo(m: re.Match, detalhe: str, gravidade: str, certeza: str, regra: str = "mtls-sem-efeito", trecho: str = "") -> None:
+        fim = m.end() if "\n" not in m.group(0).strip() else m.start() + len(m.group(0).rstrip())
+        inicio = texto.rfind("\n", 0, fim) + 1  # a linha do valor: em YAML e XML o bloco começa bem antes
+        linha = texto[inicio:(texto.find("\n", fim) + len(texto) + 1) % (len(texto) + 1) or len(texto)]
+        if not re.match(r"\s*(?:#|//|<!--|--|;|\*)", linha) and not _em_comentario_xml(texto, fim - 1):
+            gravidade, certeza = _ajustar(caminho, gravidade, certeza)
+            achados.append(Achado(regra, caminho, _linha(texto, inicio), trecho or linha.strip(), detalhe, certeza, gravidade))
+
+    documento = bool(RE_DOCUMENTO.search(caminho))
+    if not documento and not RE_CODIGO.search(caminho) and RE_FALA_DE_MTLS.search(texto):
+        for padrao, detalhe, gravidade, certeza, regra, confere in CERTIFICADO_NA_BORDA:
+            for m in padrao.finditer(texto):
+                if confere and (visto := [v for v in confere.finditer(texto)]):
+                    if not all(re.search(r"\b(?:proxy_set_header|fastcgi_param|uwsgi_param|grpc_set_header|log_format)\s[^;{}\n]*$", texto[max(0, v.start() - 200):v.start()]) for v in visto):
+                        continue
+                    novo(m, f"{detalhe[:-1]}, e só repassa o resultado: confira se a aplicação recusa quando não é `SUCCESS`.", "media", CANDIDATO, regra)
+                else:
+                    novo(m, detalhe, gravidade, certeza, regra)
+    if not documento and "mtls" in texto.lower():
+        for m in RE_CADASTRO_SEM_MTLS.finditer(texto):
+            novo(m, "O aviso do Pix está cadastrado sem mTLS: quem descobre o endereço manda um aviso falso. Se for exceção, registre o motivo e compense: origem do provedor na borda, segredo no "
+                    "endereço e consulta na API antes de liberar.", "alta", CANDIDATO, trecho=m.group(0))
+    return achados
+
+
+# ---------------------------------------------------------------- prazo de sessão e de token na configuração
+RE_PRAZO = re.compile(r"""^\s*(?:-\s*)?["']?(?P<chave>[\w.:-]*(?:expir\w*|lifetime|validade|dura[cç][aã]o|duration|timeout|ttl|max_?age)[\w.-]*)["']?\s*[:=]\s*["']?"""
+                      r"""(?:(?P<dias>\d+)\.\d\d:\d\d(?::\d\d)?|(?P<valor>\d+(?:\.\d+)?)\s*(?P<unidade>[a-z]*))["']?\s*,?\s*$""", re.I | re.M)
+RE_DE_ACESSO = re.compile(r"(?i)jwt|token|bearer|access|acesso|sess(?:ion|ao|ão)|auth|login|identity|cookie")
+RE_DE_OUTRA_COISA = re.compile(r"(?i)refresh|renov|remember|lembrar|reset|confirm|e-?mail|cache|lock|cert|http|request|sql|command|connect|signed|sas|url|upload|retry|circuit|redis|otp|code|codigo|invite|convite|clock")
+_UNIDADES = ((re.compile(r"(?i)milli|ms\b|milis"), 1 / 60_000), (re.compile(r"(?i)segundo|second|secs?\b|segs?\b"), 1 / 60), (re.compile(r"(?i)minut|mins?\b"), 1),
+             (re.compile(r"(?i)hora|hour|hrs?\b"), 60), (re.compile(r"(?i)dias?\b|days?\b|dias|days"), 1440))
+
+
+def _pai(texto: str, posicao: int) -> str:
+    """Nome da chave que contém a posição: `"Jwt": {`, no JSON, ou a linha de recuo menor, no YAML."""
+    if (abre := texto.rfind("{", 0, posicao)) >= 0 and _fim_do_bloco(texto, abre) > posicao:
+        m = re.search(r"([\w.:-]+)[\"']?\s*[:=]\s*$", texto[max(0, abre - 90):abre])
+        return m.group(1) if m else ""
+    linhas = texto[:posicao].splitlines()
+    atual = texto[texto.rfind("\n", 0, posicao) + 1:posicao + 80]
+    recuo = len(atual) - len(atual.lstrip())
+    return next((x.strip() for x in reversed(linhas[-60:]) if x.strip() and len(x) - len(x.lstrip()) < recuo), "")
+
+
+def _sessao_na_config(caminho: str, texto: str) -> list[Achado]:
+    achados = []
+
+    def novo(onde: int, trecho: str, sujeito: str, minutos: float, teto: int) -> None:
+        if minutos > teto:
+            frase, certeza, gravidade = prazo_longo(sujeito, minutos)
+            gravidade, certeza = _ajustar(caminho, gravidade, certeza)
+            achados.append(Achado("sessao-longa", caminho, _linha(texto, onde), trecho, frase, certeza, gravidade))
+
+    if _XML_DE_CONFIG.search(caminho):
+        for m in re.finditer(r"<(?:forms|sessionState)\b[^>]*\btimeout=\"(\d+)\"[^>]*>", texto, re.I):
+            if not _em_comentario_xml(texto, m.start()):
+                novo(m.start(), m.group(0), "A sessão", int(m.group(1)), 1440)
+        return achados
+    for m in RE_PRAZO.finditer(texto):
+        onde = f"{_pai(texto, m.start('chave'))} {m.group('chave')}"
+        if not RE_DE_ACESSO.search(onde) or RE_DE_OUTRA_COISA.search(onde):
+            continue
+        if m.group("dias"):
+            minutos = int(m.group("dias")) * 1440
+        else:
+            escrita = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds"}.get((m.group("unidade") or "").lower(), m.group("unidade")) or re.sub(r"(?<=[a-z])(?=[A-Z])|_", " ", m.group("chave"))
+            vale = next((v for padrao, v in _UNIDADES if padrao.search(escrita)), 0)
+            minutos = float(m.group("valor")) * vale
+        sessao = re.search(r"(?i)sess|cookie", onde) and not re.search(r"(?i)token|jwt", onde)
+        novo(m.start("chave"), m.group(0), "A sessão" if sessao else "O token de acesso", minutos, 43_200 if sessao else 1440)
+    return achados
 
 
 # ---------------------------------------------------------------- Dockerfile
@@ -590,6 +711,31 @@ def _politicas(caminho: str, texto: str) -> list[Achado]:
     return achados
 
 
+RE_LOGIN_SOCIAL = re.compile(r"(?i)cognito|accounts\.google\.com|graph\.facebook\.com|www\.amazon\.com|appleid")
+
+
+def _confianca_oidc(caminho: str, texto: str) -> list[Achado]:
+    """Papel da AWS que o pipeline assume com o token do GitHub (ou de outro emissor): quem o assume é o que o `sub` deixa."""
+    achados, yaml = [], bool(_YAML.search(caminho))
+    for m in re.finditer(r"(?i)sts:AssumeRoleWithWebIdentity", texto):
+        bloco = _item_de_yaml(texto, m.start()) if yaml else _bloco_ao_redor(texto, m.start())
+        if not re.search(r"(?i)federated", bloco) or RE_LOGIN_SOCIAL.search(bloco) or re.search(r"(?i)effect[\"']?\s*[:=]\s*[\"']?deny", bloco):
+            continue
+        do_github = "githubusercontent" in texto
+        repos = re.findall(r"\brepo:([^\"'\s,\]]+)", bloco)
+        if not re.search(r":sub\b", bloco):
+            novo = ("Falta a condição no `sub`: " + ("qualquer repositório do GitHub assume este papel." if do_github else "qualquer identidade desse emissor assume este papel."), "critica" if do_github else "alta", PROVADO)
+        elif solto := next((r for r in repos if re.match(r"\*|[^/]*\*[^/]*/|[^/]+/\*", r)), None):
+            novo = (f"`repo:{solto}`: " + ("qualquer repositório do GitHub assume este papel." if solto.startswith("*") else "qualquer repositório da organização, de qualquer branch, assume este papel."),
+                    "critica" if solto.startswith("*") else "media", PROVADO if solto.startswith("*") else CANDIDATO)
+        elif solto := next((r for r in repos if r.endswith(":*")), None):
+            novo = (f"`repo:{solto}`: qualquer branch, tag ou PR do repositório assume este papel. Prenda ao `main` (`:ref:refs/heads/main`) ou ao ambiente (`:environment:producao`).", "baixa", CANDIDATO)
+        else:
+            continue
+        achados.append(Achado("nuvem-aberta", caminho, _linha(texto, m.start()), m.group(0), novo[0], novo[2], novo[1]))
+    return achados
+
+
 def _cloudformation(caminho: str, texto: str) -> list[Achado]:
     achados, yaml = [], bool(_YAML.search(caminho))
     for m in re.finditer(r"[\"']?\bCidrIp(?:v6)?[\"']?\s*:\s*[\"']?(?:0\.0\.0\.0/0|::/0)", texto):
@@ -645,8 +791,19 @@ def _blocos_de_script(texto: str):
         yield inicio, corpo
 
 
+RE_INSTALA_SEM_TRAVA = re.compile(r"(?<![\w-])npm\s+(?:install|i)(?:\s+--?[\w-]+(?:=\S+)?)*\s*(?=$|&&|;|\||\\)")
+
+
+def _instala_sem_trava(caminho: str, numeradas) -> list[Achado]:
+    """`npm install` sem pacote, no pipeline ou na imagem: reescreve a trava em vez de obedecer a ela."""
+    for n, linha in numeradas:
+        if (m := RE_INSTALA_SEM_TRAVA.search(linha)) and not re.search(r"(?:^|\s)(?:-g|--global|--package-lock-only)\b|^\s*#", linha):
+            return [Achado("sem-arquivo-de-trava", caminho, n, m.group(0), "`npm install` pode trocar as versões da trava: use `npm ci`.")]
+    return []
+
+
 def _pipeline(caminho: str, texto: str) -> list[Achado]:
-    achados = []
+    achados = _instala_sem_trava(caminho, [(inicio + n, linha) for inicio, corpo in _blocos_de_script(texto) for n, linha in enumerate(corpo)])
     github = ".github/" in caminho
     for inicio, corpo in _blocos_de_script(texto):
         for n, linha in enumerate(corpo):
@@ -661,6 +818,9 @@ def _pipeline(caminho: str, texto: str) -> list[Achado]:
             achados.append(Achado("pipeline-injetavel", caminho, _linha(texto, m.start()) + 1 * m.group(0).startswith("\n"), m.group(0).strip(), "O pipeline pode escrever em tudo.", CANDIDATO, "media"))
         soltas = [(m.group(1), _linha(texto, m.start(1))) for m in re.finditer(r"(?m)^\s*(?:-\s*)?uses:\s*[\"']?([\w.-]+/[\w./-]+@[\w./-]+)", texto)
                   if not re.search(r"@[0-9a-f]{40}$", m.group(1)) and not m.group(1).startswith(("actions/", "github/"))]
+        if m := re.search(r"(?m)^\s*aws-access-key-id:\s*\$\{\{\s*secrets\.[^}]*\}\}", texto):
+            achados.append(Achado("nuvem-aberta", caminho, _linha(texto, texto.find("aws-access-key-id", m.start())), m.group(0).strip(), "Chave fixa da AWS no pipeline: quem a leva entra na conta até "
+                                  "alguém revogar. Troque por OIDC (`role-to-assume`), com o `sub` preso ao repositório e ao ambiente.", CANDIDATO, "baixa"))
         if soltas:
             achados.append(Achado("acao-sem-versao-fixa", caminho, soltas[0][1], ", ".join(sorted({s for s, _ in soltas}))[:170],
                                   f"{len(soltas)} ação(ões) de terceiro presa(s) a tag ou branch, que muda(m) sem aviso."))
@@ -700,21 +860,24 @@ def analisar(caminho: str, texto: str) -> list[Achado]:
     """Todos os achados de configuração de um arquivo de texto (qualquer extensão que `interessa`)."""
     if len(texto) > LIMITE_DE_TEXTO or "\0" in texto[:2000]:
         return []
-    achados = segredos(caminho, texto) + _por_linha(caminho, texto)
+    achados = segredos(caminho, texto) + _por_linha(caminho, texto) + _certificado_na_borda(caminho, texto)
     baixo = caminho.lower()
     if _DOCKERFILE.search(caminho):
-        achados += _dockerfile(caminho, texto)
+        achados += _dockerfile(caminho, texto) + _instala_sem_trava(caminho, enumerate(texto.splitlines(), 1))
     if baixo.endswith(".tf"):
         achados += _terraform(caminho, texto)
     if baixo.endswith((".tf", ".json", ".yml", ".yaml", ".template")):
         if RE_ACAO_TOTAL.search(texto) or RE_PRINCIPAL_TOTAL.search(texto):
             achados += _politicas(caminho, texto)
+        achados += _confianca_oidc(caminho, texto)
     if baixo.endswith((".yml", ".yaml", ".json", ".template")):
         achados += _cloudformation(caminho, texto) + _segredo_do_kubernetes(caminho, texto)
     if baixo.endswith((".yml", ".yaml")) and (re.search(r"(?i)\.github/(?:workflows|actions)/|azure-pipelines|pipelines?/|\.gitlab-ci|bitbucket-pipelines", caminho)):
         achados += _pipeline(caminho, texto)
     if "jenkinsfile" in baixo:
         achados += _jenkins(caminho, texto)
+    if _APPSETTINGS.search(caminho) or _XML_DE_CONFIG.search(caminho):
+        achados += _sessao_na_config(caminho, texto)
     if _NGINX.search(caminho):
         achados += _nginx(caminho, texto)
     if _NUGET.search(caminho):
@@ -755,7 +918,7 @@ def segredos_de_linha(texto: str, caminho: str = "") -> list[tuple[str, str, str
     for m in RE_URL_COM_SENHA.finditer(texto):
         if not e_marcador(m.group(3)) and m.group(3).lower() not in SENHAS_PADRAO and not RE_HOST_LOCAL.match(m.group(4)) and not m.group(4).endswith(("example.com", "example.org")):
             novo(f"Senha na URL ({m.group(1)})", m.group(3), "critica")
-    if not achados and (_APPSETTINGS.search(caminho) or _XML_DE_CONFIG.search(caminho)) and not RE_AMBIENTE_LOCAL.search(PurePosixPath(caminho).name):
+    if not achados and (_APPSETTINGS.search(caminho) or _XML_DE_CONFIG.search(caminho)) and not de_ambiente_local(caminho):
         for m in [*RE_DECLARA.finditer(texto), *RE_DECLARA_SOLTA.finditer(texto)]:
             grupos = m.groupdict()
             chave = grupos.get("chave") or grupos.get("chave_xml") or grupos.get("chave_tag") or ""

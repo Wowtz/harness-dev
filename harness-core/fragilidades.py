@@ -78,6 +78,19 @@ REGRAS: dict[str, Regra] = {
         "`*)(uid=*` no login vira \"qualquer usuário\" no diretório; no XPath, a condição passa a ser sempre verdadeira.",
         "Escape o valor pelo RFC 4515 (LDAP) ou use variável no XPath; valide por lista de caracteres permitidos.",
         "LDAP_Injection_Prevention"),
+    "filtro-do-cliente": Regra(
+        "Quem chama escolhe por qual campo filtrar", "media", "CWE-943", "A01:2025 · API3:2023",
+        "O campo não aparece na resposta, mas dá para filtrar por ele: `$filter=startswith(SenhaHash,'a')` responde sim ou não, e "
+        "letra por letra o valor inteiro sai (ORM leak).",
+        "Lista fechada: nome público → expressão, só do que a tela usa. OData: esconda a propriedade no EDM e fixe `PageSize`, "
+        "`AllowedQueryOptions` e `AllowedOrderByProperties`. GraphQL: tipo de filtro próprio. Prisma, Sequelize e Django: monte o "
+        "`where` campo a campo, nunca com a query string inteira.", "Injection_Prevention"),
+    "formula-em-planilha": Regra(
+        "Texto do usuário vira fórmula na planilha exportada", "media", "CWE-1236", "A05:2025",
+        "Um nome cadastrado como `=HYPERLINK(…)` ou `@SUM(…)` executa quando alguém do time abre o CSV: manda o conteúdo das outras "
+        "células para fora ou abre um programa.",
+        "Apóstrofo na frente do texto que começa com `=`, `+`, `-`, `@`, tabulação ou quebra de linha, só nas colunas de texto: em "
+        "coluna numérica ele estraga o valor negativo. XLSX com célula tipada não tem o problema.", "Input_Validation", "exportar-planilha"),
     "html-sem-escape": Regra(
         "HTML montado sem escape (XSS)", "alta", "CWE-79", "A05:2025",
         "Um `<script>` ou `onerror=` no valor roda no navegador da vítima: rouba o token, age como ela ou troca a tela de "
@@ -184,6 +197,20 @@ REGRAS: dict[str, Regra] = {
         "Quem descobre a URL manda \"pagamento aprovado\" falso.",
         "Confira o HMAC do corpo bruto com `CryptographicOperations.FixedTimeEquals`, recuse carimbo de tempo velho e id "
         "repetido.", "Webhook_Security", "webhook-assinado"),
+    "webhook-incompleto": Regra(
+        "Webhook que confere a assinatura e esquece o resto", "media", "CWE-294", "A07:2025 · API10:2023",
+        "O aviso assinado e verdadeiro é capturado e mandado de novo: sem hora nem id único, cada repetição credita outra vez. "
+        "Sem conferir na API do provedor, a chave que vazou basta para fabricar \"pago\".",
+        "Hora do envio com tolerância de 5 minutos quando o provedor a assina, id do aviso com índice único, gravar ou enfileirar "
+        "antes de responder 2xx e, para dinheiro, buscar valor, situação e destinatário na API do provedor antes do efeito. "
+        "HMAC sobre os bytes recebidos, nunca sobre o JSON refeito.", "Webhook_Security", "webhook-assinado"),
+    "mtls-sem-efeito": Regra(
+        "Certificado do cliente pedido e não conferido", "alta", "CWE-295", "A07:2025 · API2:2023",
+        "O mTLS aparece na configuração, mas entra quem não manda certificado, quem fez o próprio em casa ou quem escreve o "
+        "cabeçalho que o proxy deveria preencher: o certificado é público, a chave é que não é.",
+        "Exija o certificado na borda (`ssl_verify_client on`, `RequireCertificate`), confira a cadeia **e** de quem ele é "
+        "(`OnCertificateValidated` com a digital ou o titular esperado), apague na borda o cabeçalho de certificado que vem de fora "
+        "e feche o caminho que não passa por ela.", "Transport_Layer_Security", "webhook-pix"),
     "painel-aberto": Regra(
         "Painel de operação aberto", "alta", "CWE-306", "A07:2025",
         "O painel do Hangfire, o Elmah ou o CrystalQuartz mostra parâmetros, erros e credenciais, e deixa disparar tarefa.",
@@ -224,6 +251,12 @@ REGRAS: dict[str, Regra] = {
         "Chave do provedor (`Authority`/JWKS) e, em `TokenValidationParameters`, `RequireSignedTokens`, `ValidateIssuer`, "
         "`ValidateAudience` e `ValidateLifetime` verdadeiros (é o padrão: basta não desligar), com `ValidAlgorithms` fixo.",
         "JSON_Web_Token", "autorizacao-padrao"),
+    "sessao-longa": Regra(
+        "Sessão ou token que vale tempo demais", "media", "CWE-1463", "A07:2025",
+        "Um token roubado serve até vencer: com 30 dias ou sem validade, o invasor volta depois do incidente fechado.",
+        "Token de acesso de 5 a 60 minutos com renovação que gira e pode ser revogada; sessão com limite por inatividade (15 a 30 "
+        "minutos, menos em operação de valor) e absoluto (4 a 8 horas, até 24 com MFA); trocar a senha encerra as outras.",
+        "Session_Management", "sessao-no-navegador"),
     "cookie-fragil": Regra(
         "Cookie de sessão sem proteção", "media", "CWE-1004", "A02:2025",
         "Sem `HttpOnly`, um XSS lê a sessão; sem `Secure`, ela passa em http; com `SameSite=None`, outro site a usa.",
@@ -376,22 +409,38 @@ REGRAS: dict[str, Regra] = {
         "O pacote rouba credencial ou abre porta na máquina que instala: a do desenvolvedor e a do pipeline.",
         "Remova, trate toda máquina que instalou como comprometida e troque as credenciais que ela tinha.",
         "Software_Supply_Chain_Security"),
+    "pacote-suspeito": Regra(
+        "Pacote novo sem lastro", "alta", "CWE-1357", "A03:2025 · A08:2025",
+        "O assistente de IA escreve nome de pacote que parece certo e não existe, e há quem registre esses nomes à espera. Já o pacote "
+        "conhecido, quando invadido, costuma ficar algumas horas no ar com a versão ruim.",
+        "Ache o nome na documentação do projeto e prefira versão com mais de três dias. O prazo mínimo também fica no gerenciador: "
+        "`min-release-age` no .npmrc (npm 11.10 em diante; o anterior ignora calado) e `minPublishAgeHours` na fonte do nuget.config (SDK 11).",
+        "Software_Supply_Chain_Security", "pacotes"),
     "plataforma-sem-suporte": Regra(
         "Plataforma fora de suporte", "alta", "CWE-1104", "A03:2025",
         "Falha nova não recebe correção: a janela de ataque só cresce.",
         "Migre para versão com suporte (.NET 10 LTS, Node LTS atual) no TFM, no `global.json` e na imagem base.",
         "Legacy_Application_Management"),
+    "servidor-com-falha-explorada": Regra(
+        "Servidor IIS precisa da correção de uma falha já explorada", "critica", "CWE-1395", "A03:2025",
+        "A falha está no .NET Framework do servidor, não no código: pacote em dia e revisão limpa não a fecham, e já há ataque "
+        "usando.",
+        "Instale em todo servidor com IIS a atualização cumulativa do .NET Framework mais recente (ela traz as anteriores) e "
+        "reinicie. Nas versões atuais do Windows ela é separada da atualização do sistema: confira o KB da sua versão na página do "
+        "mês (learn.microsoft.com/dotnet/framework/release-notes) e, no servidor, em `Get-HotFix`. Em contêiner Windows, "
+        "reconstrua com a imagem do mês. Conferido, registre: `--descartar <chave> --motivo \"KB… em todos os servidores\"`.",
+        "Vulnerable_Dependency_Management"),
     "origem-de-pacote-insegura": Regra(
         "Origem de pacote insegura", "media", "CWE-427", "A03:2025 · A08:2025",
         "Com fonte pública e privada misturadas, o invasor publica no nuget.org um pacote com o nome do interno e versão maior, "
         "e o build instala o dele.",
-        "`packageSourceMapping` no nuget.config, escopo com registro próprio no `.npmrc`, sempre https e com TLS conferido.",
-        "Software_Supply_Chain_Security"),
+        "`<clear />` e `packageSourceMapping` no nuget.config, escopo com registro próprio no `.npmrc`, sempre https e com TLS conferido.",
+        "Software_Supply_Chain_Security", "pacotes"),
     "sem-arquivo-de-trava": Regra(
         "Dependências sem arquivo de trava", "baixa", "CWE-1357", "A03:2025",
         "Cada build pode baixar versão diferente, inclusive a publicada por um invasor há uma hora.",
         "Versione `package-lock.json` e use `npm ci`; no .NET, `RestorePackagesWithLockFile` com `--locked-mode`.",
-        "NPM_Security"),
+        "NPM_Security", "pacotes"),
     "pipeline-injetavel": Regra(
         "Pipeline que executa texto de fora", "alta", "CWE-94", "A03:2025 · A05:2025",
         "Título de issue, nome de branch ou código de um fork roda no pipeline e leva os segredos e a permissão de deploy.",
@@ -401,11 +450,30 @@ REGRAS: dict[str, Regra] = {
         "Ação do pipeline sem versão fixa", "baixa", "CWE-829", "A03:2025 · A08:2025",
         "Quem invade o repositório da ação move a tag e roda no seu pipeline (foi o caso do tj-actions).",
         "Fixe pelo SHA do commit, com a versão em comentário, e deixe o Dependabot atualizar.", "GitHub_Actions_Security"),
+    "agente-exposto": Regra(
+        "Arquivo do repositório que manda no agente de IA ou no editor", "media", "CWE-829", "A08:2025",
+        "Quem consegue um commit (ou um fork que alguém abre) escolhe o comando que roda na máquina do desenvolvedor, com os tokens "
+        "dela: gancho do agente, servidor MCP baixado na hora, tarefa que dispara ao abrir a pasta.",
+        "Trate esses arquivos como código: revisão obrigatória (CODEOWNERS), versão fixa em todo servidor MCP, sem modo que pula "
+        "permissão e sem aprovação automática total. Endereço da API do modelo só o oficial ou o da empresa.",
+        "Software_Supply_Chain_Security"),
+    "texto-invisivel": Regra(
+        "Caractere invisível no arquivo", "alta", "CWE-506", "A08:2025",
+        "O que a pessoa revisa não é o que a máquina lê: marca de direção troca a ordem do código na tela (Trojan Source) e letra "
+        "invisível leva ordem escondida ao agente de IA.",
+        "Apague os caracteres, descubra quem os pôs e trate o commit como suspeito. No editor, ligue a exibição de Unicode "
+        "invisível.", "Software_Supply_Chain_Security"),
     # ------------------------------------------------------------ registro (A09)
     "dado-sensivel-no-log": Regra(
         "Senha, token ou documento no log", "media", "CWE-532", "A09:2025",
         "Quem lê o CloudWatch ou o Kibana lê a credencial; log costuma ter mais leitores do que o banco.",
         "Tire o valor do log ou registre só o final mascarado; com LoggerMessage, `[LogProperties]` com redação.", "Logging"),
+    "log-forjado": Regra(
+        "Texto da requisição escrito cru no log", "baixa", "CWE-117", "A09:2025",
+        "Uma quebra de linha no nome do usuário cria uma linha falsa no log (o CloudWatch a guarda como outro evento), e um código de "
+        "cor esconde o que veio antes: a investigação segue a pista errada.",
+        "Saída em JSON (`AddJsonConsole`, `CompactJsonFormatter`): ela escapa a quebra e o código de cor. Passar o valor como "
+        "parâmetro do template é o certo para buscar, mas em saída de texto não resolve sozinho.", "Logging", "observabilidade"),
 }
 
 # Detectores que rodam o código do invasor ou lhe dão os dados: alcançados sem login, são críticos.
@@ -443,6 +511,16 @@ def ordem(achado: Achado) -> tuple:
 
 def pior(*gravidades: str) -> str:
     return min((g for g in gravidades if g), key=GRAVIDADES.index)
+
+
+def por_extenso(minutos: float) -> str:
+    return f"{minutos / 1440:.0f} dias" if minutos >= 2880 else f"{minutos / 60:.0f} horas" if minutos >= 60 else f"{minutos:.0f} minutos"
+
+
+def prazo_longo(sujeito: str, minutos: float) -> tuple[str, str, str]:
+    """(frase, certeza, gravidade) de um prazo já acima do teto: com 30 dias ou mais não há o que confirmar."""
+    longo = minutos >= 43_200
+    return f"{sujeito} vale {por_extenso(minutos)}.", PROVADO if longo else CANDIDATO, "alta" if longo and "token" in sujeito else "media"
 
 
 def rebaixar(gravidade: str, passos: int = 1) -> str:

@@ -267,7 +267,7 @@ def _credenciais_por_formato(c: _Coleta) -> None:
 
 
 def _credenciais(c: _Coleta, caminho: str) -> None:
-    texto, local = c.texto, bool(configuracao.RE_AMBIENTE_LOCAL.search(caminho.rpartition("/")[2]))
+    texto, local = c.texto, configuracao.de_ambiente_local(caminho)
     _credenciais_por_formato(c)
     valores: dict[str, str] = {}
     for a in configuracao.segredos(caminho, texto, valores):

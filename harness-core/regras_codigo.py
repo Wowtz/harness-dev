@@ -770,6 +770,13 @@ def _primeiro_argumento(no, src: bytes):
     return argumentos[0].named_children[-1] if argumentos and argumentos[0].named_children else None
 
 
+def _so_nomes_do_projeto(no, src: bytes, fonte) -> bool:
+    """O SQL só junta nome de tabela ou coluna que o projeto escreve: constante, configuração ou item de lista fechada."""
+    alvo = no.child_by_field_name("right") if no.type == "assignment_expression" else _primeiro_argumento(no, src)
+    achado = fonte.raiz.descendant_for_byte_range(alvo.start_byte, alvo.end_byte) if alvo is not None else None
+    return achado is not None and fonte.so_nomes_do_projeto(achado)
+
+
 def _sql_montado(no, src: bytes, ef6: bool) -> str | None:
     metodo = _metodo_que_contem(no)
     conserto = ("valor vira parâmetro: FromSql/SqlQuery/ExecuteSql com $\"\" no EF Core, @parametro no Dapper e no "
@@ -1600,6 +1607,7 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         return sorted({(_linha(no), trecho.replace("\n", " ")[:240])
                        for no, trecho in _telemetria_por_instancia(raiz, src, texto, caminho, fatos)})
     ef6 = detector == "sql-concatenado" and re.search(r"^\s*using\s+System\.Data\.Entity\s*;", texto, re.M) is not None
+    fonte = None  # o leitor de origem dos valores, criado só quando há SQL montado
 
     for no in _nos(raiz):
         t = no.type
@@ -1761,7 +1769,10 @@ def detectar(texto: str, caminho: str, detector: str, cfg: dict | None = None,
         elif detector == "sql-concatenado" and t in ("invocation_expression", "object_creation_expression",
                                                      "assignment_expression"):
             problema = _sql_montado(no, src, ef6)
-            if problema:
+            if problema and fonte is None:
+                from fragilidades_cs import FonteCs  # aqui para não fechar o círculo: fragilidades_cs importa este módulo
+                fonte = FonteCs(caminho, texto)
+            if problema and not _so_nomes_do_projeto(no, src, fonte):
                 achar(no, problema)
         elif detector == "catch-morto-em-agregado" and t == "try_statement":
             corpo = no.child_by_field_name("body")

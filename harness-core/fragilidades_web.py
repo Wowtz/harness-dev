@@ -6,16 +6,19 @@ parâmetro, banco ou outro serviço é `candidato`, para a leitura confirmar. Py
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
 import estrutura_codigo
-from fragilidades import (CANDIDATO, CONFIG, DESCONHECIDA, ENTRADA, FIXO, GUARDADO, NOME_ORIGEM, PARAMETRO, PROVADO, Achado, de_teste, mascarar)
+import lista_fechada
+from fragilidades import (CANDIDATO, CONFIG, DESCONHECIDA, ENTRADA, FIXO, GUARDADO, NOME_ORIGEM, PARAMETRO, PROVADO, Achado, de_teste, mascarar,
+                          prazo_longo)
 from fragilidades_config import e_marcador
-from fragilidades_cs import RE_CONFERE_ACESSO, RE_COOKIE_DE_SESSAO, RE_FALA_DE_CREDENCIAL, RE_NOME_SENSIVEL, RE_PARA_SEGREDO, RE_PARA_SENHA, RE_REPETICAO_ANINHADA, RE_SO_CONFERE
-from portas_cs import ANONIMO, ANONIMO_DECLARADO, PROTEGIDO, Porta
+from fragilidades_cs import (RE_CONFERE_ACESSO, RE_COOKIE_DE_SESSAO, RE_FALA_DE_CREDENCIAL, RE_LISTA_FECHADA, RE_NOME_SENSIVEL, RE_PARA_SEGREDO, RE_PARA_SENHA, RE_DURA_MAIS, RE_REPETICAO_ANINHADA, RE_SO_CONFERE)
+from portas_cs import ANONIMO, ANONIMO_DECLARADO, PROTEGIDO, Porta, conferir_aviso
 from regras_codigo import RE_PARECE_SQL
 
 FUNCOES = {"function_declaration", "function_expression", "arrow_function", "method_definition", "generator_function_declaration", "generator_function"}
@@ -44,7 +47,8 @@ RE_PROTEGE = re.compile(r"(?i)auth(?!ors?(?:\b|_|id\b|name))|jwt|isloggedin|requ
                         r"signature|deny")
 RE_PROTEGE_TUDO = re.compile(  # app.use(x) sem caminho: aqui o nome precisa dizer que barra, não só citar login
     r"(?i)\b(?:is|require[sd]?|ensure|check|verify|validate|with|enforce)_?(?:auth(?:enticated|entication|orized|orization)?|jwt|token|login|loggedin|session|api_?key)\b|\bauthenticate\b|\bauthorize\b|"
-    r"\b(?:auth|jwt|token|login)_?(?:guard|middleware|required|handler|check)\b|\b(?:express-?)?jwt\(|\bauth\(|\.protect\(|\bdenyAll\b|\b(?:autenticar|autorizar|(?:verificar|validar|exigir)(?:token|login|sessao|jwt))\b")
+    r"\b(?:auth|jwt|token|login)_?(?:guard|middleware|required|handler|check)\b|\b(?:express-?)?jwt\(|\bauth\(|\.protect\(|\bdenyAll\b|\b(?:autenticar?|autorizar?|"
+    r"(?:verificar?|validar?|exigir?|exige|requer|checar?|conferir?|confere)_?(?:token|login|sess[aã]o|jwt|autentica(?:cao|ção|do)|acesso|usu[aá]rio(?:logado)?))\b")
 RE_SO_PREPARA = re.compile(r"(?i)\.initialize\(|helmet|policy|cookie-?parser|\bsession\(|\bcors\b|logger|morgan")
 RE_DENTRO_DO_ZIP = re.compile(r"(?i)(?:^|\.)\w*(?:entry|header)\.(?:path|fileName|entryName|name)$")
 
@@ -61,7 +65,9 @@ class FonteTs:
         self.campos: dict[str, list] = defaultdict(list)  # this.x = v
         self.servidor = bool(RE_SERVIDOR.search(texto))
         self.descompacta = bool(re.search(r"""['"](?:unzipper|adm-zip|yauzl|node-stream-zip|tar(?:-stream|-fs)?|decompress|jszip)['"]""", texto))
-        self.texto = texto
+        self.texto, self.folga = texto, False
+        self.conferencia = lista_fechada.EmTs(self)
+        self._pares: dict[int, dict[str, object]] = {}
         pilha = [self.raiz]
         while pilha:
             no = pilha.pop()
@@ -74,6 +80,14 @@ class FonteTs:
 
     def linha(self, no) -> int:
         return no.start_point[0] + 1 + self.linha_base
+
+    def sem_comentarios(self) -> str:
+        """O código com o comentário trocado por espaço, na mesma linha de antes."""
+        partes, fim = [], 0
+        for c in sorted(self.nos["comment"], key=lambda c: c.start_byte):
+            partes += [self.src[fim:c.start_byte], re.sub(rb"[^\n]", b" ", self.src[c.start_byte:c.end_byte])]
+            fim = c.end_byte
+        return b"".join([*partes, self.src[fim:]]).decode("utf-8", "replace")
 
     def funcao(self, no):
         atual = no.parent
@@ -125,8 +139,10 @@ class FonteTs:
     def pares(self, objeto) -> dict[str, object]:
         if objeto is None or objeto.type != "object":
             return {}
-        pares = {self.t(p.child_by_field_name("key")).strip("'\""): p.child_by_field_name("value") for p in objeto.named_children if p.type == "pair"}
-        return pares | {self.t(p): p for p in objeto.named_children if p.type == "shorthand_property_identifier"}
+        if objeto.id not in self._pares:  # cada par pergunta pelos irmãos: numa tradução de 5 mil chaves, refazer custaria 25 milhões de leituras
+            pares = {self.t(p.child_by_field_name("key")).strip("'\""): p.child_by_field_name("value") for p in objeto.named_children if p.type == "pair"}
+            self._pares[objeto.id] = pares | {self.t(p): p for p in objeto.named_children if p.type == "shorthand_property_identifier"}
+        return self._pares[objeto.id]
 
     def texto_fixo(self, no) -> str | None:
         if no is None or no.type not in ("string", "template_string", "number", "true", "false", "null", "undefined"):
@@ -161,6 +177,8 @@ class FonteTs:
             alvo = chamada.child_by_field_name("function")
             if alvo is not None and alvo.type == "member_expression" and self.t(alvo.child_by_field_name("property")) in COM_RETORNO_DO_RECEPTOR:
                 return self.origem(alvo.child_by_field_name("object"), prof + 1, vistos)
+        if chamada is not None and posicao == 1 and re.search(r"\.(?:map|filter|forEach|flatMap|some|every|find)$", self.nome_da_chamada(chamada)):
+            return FIXO  # `ids.map((_, i) => …)`: o segundo é o índice
         return PARAMETRO
 
     def _do_nome(self, no, nome: str, prof: int, vistos: frozenset) -> int:
@@ -181,6 +199,15 @@ class FonteTs:
 
     def origem(self, no, prof: int = 0, vistos: frozenset = frozenset()) -> int:
         """De onde vem o valor da expressão, de FIXO a ENTRADA."""
+        return self._conferido(no, self._de_onde(no, prof, vistos), self.folga)
+
+    def _conferido(self, no, resultado: int, folga: bool) -> int:
+        """A origem depois da conferência: item de lista fechada é texto do projeto; predicado de outro arquivo deixa dúvida."""
+        if no is None or resultado <= CONFIG or no.type not in ("identifier", "member_expression", "subscript_expression"):
+            return resultado
+        return (resultado, min(resultado, PARAMETRO), FIXO)[self.conferencia.nivel(no, self.conferencia.texto(no), folga)]
+
+    def _de_onde(self, no, prof: int, vistos: frozenset) -> int:
         if no is None or prof > 9:
             return DESCONHECIDA
         tipo = no.type
@@ -234,13 +261,22 @@ class FonteTs:
         if re.search(r"(?:^|\.)readFile(?:Sync)?$", nome):
             caminho = self.origem(argumentos[0], prof + 1, vistos) if argumentos else DESCONHECIDA
             return FIXO if caminho <= CONFIG else caminho
+        if self.conferencia.filtra(no, self.folga):
+            return FIXO
+        if simples in ("map", "flatMap") and argumentos and argumentos[0].type == "arrow_function" and \
+                (corpo := argumentos[0].child_by_field_name("body")) is not None and corpo.type != "statement_block":
+            return self.origem(corpo, prof + 1, vistos)  # ids.map((_, i) => `$${i + 1}`): vale o que a projeção escreve
         do_objeto = funcao is not None and funcao.type == "member_expression"
         receptor = self.origem(funcao.child_by_field_name("object"), prof + 1, vistos) if do_objeto else DESCONHECIDA
         dos_argumentos = max((self.origem(a, prof + 1, vistos) for a in argumentos if a.type not in FUNCOES), default=FIXO)
-        if re.match(r"^(?:String|JSON|path|Buffer|Object|Array|decodeURIComponent|unescape|atob|btoa|_|lodash|qs|querystring|util|url|URL)\b", nome):
-            return dos_argumentos
+        if re.fullmatch(r"(?:String|JSON|path|Buffer|Object|Array|decodeURIComponent|unescape|atob|btoa|_|lodash|qs|querystring|util|url|URL)(?:\.\w+)*", nome):
+            return dos_argumentos  # sem parêntese no nome: em `String(req.query.x).split(",")` o valor está no receptor
         if simples in TRANSFORMA_TEXTO:
             return max(receptor, dos_argumentos)
+        if simples == "format" and argumentos and "%I" in self.t(argumentos[0]) and not re.search(r"%(?:\d+\$)?s", self.t(argumentos[0])):
+            return FIXO  # pg-format: %I põe o nome entre aspas e %L escapa o valor; só o %s entra cru
+        if simples == "get" and do_objeto and receptor <= CONFIG:
+            return receptor  # MAPA.get(chave): vale o que o mapa guarda
         if receptor >= PARAMETRO:
             return receptor  # params.get('x')
         if LEITURA.search(nome) and (simples not in ("get", "text", "json") or receptor == DESCONHECIDA) or dos_argumentos >= PARAMETRO:
@@ -249,6 +285,9 @@ class FonteTs:
 
     def inicio(self, no, prof: int = 0) -> int:
         """Origem do começo do texto: em `${base}/x/${id}` quem escolhe o servidor é `base`."""
+        return self._conferido(no, self._comeco(no, prof), True)
+
+    def _comeco(self, no, prof: int) -> int:
         if no is None or prof > 6:
             return DESCONHECIDA
         if no.type == "template_string":
@@ -396,7 +435,9 @@ def _pontos(f: FonteTs):
             alvo = argumentos[p.argumento] if -len(argumentos) <= p.argumento < len(argumentos) else None
             if alvo is None or alvo.type in FUNCOES:
                 continue
+            f.folga = p.regra in ("caminho-de-entrada", "html-sem-escape", "redirecionamento-aberto")  # onde `-` e `.` não fazem mal
             origem = f.inicio(alvo) if p.pelo_inicio else f.origem(alvo)
+            f.folga = False
             if origem < p.minima or origem == FIXO or (p.guarda and re.search(p.guarda, f.contexto(no))):
                 continue
             yield f.achado(p.regra, no, f"{p.frase}: {NOME_ORIGEM[origem]}.", origem, gravidade="media" if origem <= p.media_ate else "")
@@ -603,7 +644,10 @@ def _pares(f: FonteTs):
         chave, valor = f.t(no.child_by_field_name("key")).strip("'\""), no.child_by_field_name("value")
         texto = f.t(valor)
         irmaos = f.pares(no.parent)
-        if chave in ("rejectUnauthorized", "strictSSL") and texto == "false":
+        if chave == "rejectUnauthorized" and texto == "false" and f.t(irmaos.get("requestCert")) == "true":
+            if not re.search(r"\.authorized\b", f.texto):
+                yield f.achado("mtls-sem-efeito", no, "Pede o certificado do cliente e atende mesmo quem não manda ou manda um inválido: nada aqui confere `socket.authorized`.")
+        elif chave in ("rejectUnauthorized", "strictSSL") and texto == "false":
             yield f.achado("tls-sem-validacao", no, "Aceita qualquer certificado: quem está na rede lê e altera a conversa.")
         elif chave == "$where":
             origem = f.origem(valor)
@@ -634,7 +678,136 @@ def _pares(f: FonteTs):
             yield f.achado("segredo-na-url", no, f"`{m.group(1)}` na URL fica em log, histórico e cabeçalho Referer.")
 
 
+# ---------------------------------------------------------------- validade do token e da sessão
+_MINUTOS = {"ms": 1 / 60_000, "s": 1 / 60, "m": 1, "h": 60, "d": 1440, "w": 10_080, "y": 525_600}
+RE_DURACAO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|[smhdwy])?[a-z]*\s*$", re.I)
+
+
+def _minutos(f: FonteTs, no, do_numero: float) -> float:
+    """Minutos de `'30d'`, de `60 * 60 * 24` ou da constante com isso; 0 quando vem de fora do código. `do_numero`: quanto vale o número sem unidade."""
+    if no is None:
+        return 0
+    texto = f.t(no)
+    if no.type == "identifier":
+        texto = next(iter(re.findall(rf"\b{re.escape(texto)}\s*(?::\s*\w+\s*)?=\s*([^;\n]+)", f.texto)), "").strip()
+    if re.fullmatch(r"[\d\s*_.()]*\d[\d\s*_.()]*", texto):
+        return math.prod(float(n) for n in re.findall(r"\d+(?:\.\d+)?", texto.replace("_", ""))) * do_numero
+    m = RE_DURACAO.match(texto.strip("'\"`"))
+    return float(m.group(1)) * _MINUTOS[(m.group(2) or "ms").lower()] if m else 0
+
+
+def _validade(f: FonteTs):
+    if re.search(r"jsonwebtoken|\bjwt\b|\bJwt(?:Module|Service)\b|SignJWT", f.texto):
+        for no in f.nos["pair"]:
+            if f.t(no.child_by_field_name("key")).strip("'\"") == "expiresIn" and not RE_DURA_MAIS.search(f.nomes_ao_redor(no) + f.t(no.parent.parent)):
+                yield from _passou_do_teto(f, no, "O token de acesso", _minutos(f, no.child_by_field_name("value"), 1 / 60), 1440)
+        for no in f.nos["call_expression"]:
+            nome, argumentos = f.nome_da_chamada(no), f.argumentos(no)
+            opcoes = next((a for a in argumentos[2:3] if a.type not in FUNCOES), None)
+            if re.fullmatch(r"(?:jwt|jsonwebtoken|JWT)\.sign", nome) and argumentos and (opcoes is None or opcoes.type == "object" and "..." not in f.t(opcoes)) and \
+                    not re.search(r"expiresIn|\bexp\b", f.t(no)) and not re.search(r"\bexp\s*[:=]", f.contexto(no)):
+                literal = argumentos[0].type == "object" and "..." not in f.t(argumentos[0])
+                yield f.achado("sessao-longa", no, "O token nunca vence: falta `expiresIn`.", certeza=PROVADO if literal else CANDIDATO, gravidade="alta", trecho=f"{nome}({f.t(argumentos[0])[:60]}, …)")
+        for no in f.nos["new_expression"]:
+            if not f.nome_da_chamada(no).endswith("SignJWT"):
+                continue
+            topo = no
+            while topo.parent is not None and topo.parent.type in ("member_expression", "call_expression"):
+                topo = topo.parent
+            vence = next((c for c in _dentro(topo, "call_expression") if f.nome_da_chamada(c).endswith("setExpirationTime")), None)
+            if vence is None and ".sign" in f.t(topo):
+                yield f.achado("sessao-longa", no, "O token nunca vence: falta `setExpirationTime`.", certeza=CANDIDATO, gravidade="alta")
+            elif vence is not None and f.argumentos(vence) and not RE_DURA_MAIS.search(f.nomes_ao_redor(no)):
+                yield from _passou_do_teto(f, vence, "O token de acesso", _minutos(f, f.argumentos(vence)[0], 0), 1440, f.t(f.argumentos(vence)[0]))
+    for no in f.nos["pair"] if f.servidor else ():
+        if f.t(no.child_by_field_name("key")) != "maxAge" or RE_DURA_MAIS.search(f.nomes_ao_redor(no)):
+            continue
+        dona = no.parent
+        while dona is not None and dona.type not in ("call_expression", *FUNCOES):
+            dona = dona.parent
+        nome, argumentos = (f.nome_da_chamada(dona), f.argumentos(dona)) if dona is not None and dona.type == "call_expression" else ("", [])
+        if re.fullmatch(r"session|cookieSession|expressSession", nome) or nome.endswith((".cookie", ".setCookie")) and argumentos and RE_COOKIE_DE_SESSAO.search(f.texto_fixo(argumentos[0]) or ""):
+            yield from _passou_do_teto(f, no, "A sessão", _minutos(f, no.child_by_field_name("value"), 1 / 60_000), 43_200)
+
+
+def _passou_do_teto(f: FonteTs, no, sujeito: str, minutos: float, teto: int, trecho: str = ""):
+    if minutos > teto:
+        frase, certeza, gravidade = prazo_longo(sujeito, minutos)
+        yield f.achado("sessao-longa", no, frase, certeza=certeza, gravidade=gravidade, trecho=trecho)
+
+
+# ---------------------------------------------------------------- planilha e log
+RE_ESCREVE_CSV = re.compile(r"\bunparse\(|\.exportCSV\(|\.exportDataAsCsv\(|\bsheet_to_csv\(|\bjson2csv\(|['\"](?:csv-stringify|@fast-csv/format|json2csv|@json2csv/|csv-writer|json-2-csv|export-to-csv)|"
+                            r"\bcsv\.(?:format|write\w*)\(|(?:Blob\(|[cC]ontent-?[tT]ype)[^;]{0,200}?text/csv")
+RE_TRATA_FORMULA_TS = re.compile(r"(?i)escapeFormulae|escape_formulas|escapeFormulas|preventCsvInjection|exportFunction|processCellCallback|f[oó]rmula|(?:sanitiz|neutraliz|escap|limpa)\w*(?:csv|cell|c[eé]lula|campo)|"
+                                 r"\[=\+|\['='\s*,")
+
+
+def _planilha(f: FonteTs):
+    if not RE_ESCREVE_CSV.search(f.texto) or RE_TRATA_FORMULA_TS.search(f.texto):
+        return
+    codigo = f.sem_comentarios()
+    m = RE_ESCREVE_CSV.search(codigo)
+    if m and ("text/csv" not in m.group(0) or ".join(" in codigo):
+        inicio = codigo.rfind("\n", 0, m.start()) + 1
+        yield Achado("formula-em-planilha", f.caminho, codigo.count("\n", 0, m.start()) + 1 + f.linha_base, codigo[inicio:].split("\n", 1)[0].strip(),
+                     "O CSV leva o texto como veio, e a planilha executa o que começa com `=`, `+`, `-` ou `@`. Confira se alguma coluna leva texto digitado por alguém e ligue a opção da biblioteca "
+                     "(`escapeFormulae`, `escape_formulas`, `escapeFormulas`, `preventCsvInjection`; no PrimeNG, `exportFunction`).", CANDIDATO)
+
+
+def _log_forjado(f: FonteTs):
+    if not f.servidor or re.search(r"['\"](?:pino|bunyan)['\"]|format\.json\(", f.texto):
+        return
+    for no in f.nos["call_expression"]:
+        if re.search(r"^(?:console|logger|log|winston|(?:this\.)?_?logger)\.(?:log|info|debug|warn|error|verbose|trace)$", f.nome_da_chamada(no)):
+            montado = next((a for a in f.argumentos(no) if f.montado(a)), None)
+            if montado is not None and f.origem(montado) == ENTRADA:
+                yield f.achado("log-forjado", no, "A mensagem leva texto da requisição como veio.", certeza=CANDIDATO)
+                return
+
+
 # ---------------------------------------------------------------- dados
+RE_REQUISICAO_INTEIRA = re.compile(r"^\(?(?:req|request|ctx\.request|ctx|event)\.(?:query|body|params|queryStringParameters)\)?(?:\s+as\s.+)?$", re.S)
+
+
+def _leva_a_requisicao(f: FonteTs, no) -> bool:
+    """O valor é a requisição inteira: `req.query`, `{ ...req.query }` ou a variável que a guarda."""
+    if no is None:
+        return False
+    if no.type == "object":
+        return any(RE_REQUISICAO_INTEIRA.match(re.sub(r"^\.\.\.", "", f.t(c))) for c in no.named_children if c.type == "spread_element")
+    if no.type == "identifier":
+        funcao = f.funcao(no)
+        valores = f.locais[funcao.id if funcao is not None else 0].get(f.t(no), [])
+        return len(valores) == 1 and valores[0].type != "identifier" and _leva_a_requisicao(f, valores[0])
+    return bool(RE_REQUISICAO_INTEIRA.match(f.t(no)))
+
+
+def _filtro_do_cliente(f: FonteTs):
+    if not f.servidor:
+        return
+    for no in f.nos["pair"]:
+        chave, valor = f.t(no.child_by_field_name("key")).strip("'\""), no.child_by_field_name("value")
+        if chave == "where" and _leva_a_requisicao(f, valor):
+            yield f.achado("filtro-do-cliente", no, "O filtro inteiro vem da requisição: dá para filtrar por senha, token ou papel, mesmo que a resposta não os mostre.", ENTRADA)
+        elif chave in ("orderBy", "order", "sort") and re.search(r"\b(?:req|request)\.(?:query|body)\b", f.t(valor)) and not re.search(r"\.includes\(|\.has\(|\?|" + RE_LISTA_FECHADA.pattern.replace("(?i)", ""),
+                                                                                                                                     f.contexto(no)):
+            yield f.achado("filtro-do-cliente", no, "Quem chama escolhe a coluna da ordenação, sem lista fechada nesta função.", certeza=CANDIDATO)
+    for no in f.nos["call_expression"]:
+        nome, argumentos = f.nome_da_chamada(no), f.argumentos(no)
+        if argumentos and re.search(r"(?i)(?:^|\.)prisma\.\w+\.(?:find\w+|count|aggregate|groupBy|update\w*|delete\w*|upsert)$", nome):
+            if _leva_a_requisicao(f, argumentos[0]):
+                yield f.achado("filtro-do-cliente", no, "A consulta inteira do Prisma vem da requisição: `include` e `select` trazem tabelas que a tela não mostra.", ENTRADA, gravidade="alta")
+                continue
+            for chave, valor in f.pares(f.pares(argumentos[0]).get("where")).items():
+                if re.match(r"^(?:req|request)\.(?:body|query)\.\w+$", f.t(valor)):
+                    yield f.achado("filtro-do-cliente", no, f"`{chave}` aceita objeto: `{{\"not\": \"\"}}` ou `{{\"startsWith\": \"a\"}}` na requisição vira operador do Prisma. Converta com `String(…)`.", ENTRADA,
+                                   gravidade="alta" if re.search(r"(?i)token|senha|password|secret|codigo|code|otp|pin", chave) else "")
+                    break
+        elif argumentos and re.search(r"(?:^|\.)(?:where|andWhere|filter)$", nome) and "knex" in f.texto and _leva_a_requisicao(f, argumentos[0]):
+            yield f.achado("filtro-do-cliente", no, "O filtro inteiro vem da requisição: dá para filtrar por qualquer coluna da tabela.", ENTRADA)
+
+
 def _dados(f: FonteTs):
     if not f.servidor:
         return
@@ -643,6 +816,8 @@ def _dados(f: FonteTs):
         nome, argumentos = f.nome_da_chamada(no), f.argumentos(no)
         if not argumentos:
             continue
+        if re.search(r"create(?:Hmac|Hash|Sign|Verify)\(", nome):
+            continue  # createHmac(…).update(req.body) resume o corpo, não grava registro
         simples, corpo = nome.rsplit(".", 1)[-1], re.compile(r"^(?:\{\s*\.\.\.)?(?:req|request|ctx\.request)\.body(?:\s*\})?$")
         if simples in ("create", "build", "update", "updateOne", "updateMany", "insert", "insertOne", "insertMany", "findByIdAndUpdate", "findOneAndUpdate", "upsert", "bulkCreate"):
             if any(corpo.match(f.t(a).strip()) for a in argumentos):
@@ -650,6 +825,8 @@ def _dados(f: FonteTs):
         elif nome in ("Object.assign", "_.merge", "lodash.merge", "_.defaultsDeep", "_.extend", "merge", "deepmerge") and any(corpo.match(f.t(a).strip()) for a in argumentos[1:]):
             yield f.achado("escrita-em-massa", no, "Mistura o corpo da requisição num objeto do servidor: qualquer campo, inclusive `__proto__`.", ENTRADA)
         if mongo and simples in ("find", "findOne", "update", "updateOne", "updateMany", "deleteOne", "deleteMany", "remove", "count", "countDocuments", "findOneAndUpdate"):
+            if _leva_a_requisicao(f, argumentos[0]):
+                yield f.achado("nosql-concatenado", no, "O filtro inteiro vem da requisição: aceita qualquer campo e operador, como `$where` e `$regex`.", ENTRADA)
             for chave, valor in f.pares(argumentos[0]).items():
                 if valor is not None and re.match(r"^(?:req|request)\.(?:body|query)\b", f.t(valor)):
                     yield f.achado("nosql-concatenado", no, f"`{chave}` aceita objeto: `{{\"$ne\": null}}` na requisição casa com tudo. Converta com `String(…)`.", ENTRADA)
@@ -659,13 +836,13 @@ def _dados(f: FonteTs):
             yield f.achado("regex-catastrofica", no, "Repetição dentro de repetição: um texto preparado trava o processo.", certeza=CANDIDATO)
 
 
-DETECTORES = (_pontos, _opcoes_do_motor, _pagina, _protecoes, _guardas, _dados)
+DETECTORES = (_pontos, _opcoes_do_motor, _pagina, _protecoes, _validade, _guardas, _planilha, _log_forjado, _filtro_do_cliente, _dados)
 RE_VALE_PARSEAR = re.compile(
     r"innerHTML|outerHTML|srcdoc|insertAdjacentHTML|document\.write|bypassSecurity|dangerouslySet|\beval\b|Function\(|\bvm2?\.|child_process|exec\w*\(|spawn|\.query|\.raw|Raw|\$where|execute|"
     r"compile\(|render\w*\(|template\(|mjml|parseAndRender|localStorage|sessionStorage|[cC]ookie|postMessage|['\"]message['\"]|createHash|createHmac|createCipher|CryptoJS|md5|Math\.random|pbkdf2|bcrypt|"
     r"jwt|canActivate|\bnext\(|\.sign\(|rejectUnauthorized|strictSSL|TLS_REJECT|cors|Access-Control|redirect|location|window\.open|sendFile|download\(|readFile|createReadStream|writeFile|unlink|axios|fetch\(|request\(|got\(|"
     r"https?\.|page\.|sendMail|noent|serveIndex|express\.static|errorhandler|\.stack\b|console\.|logger|req\.body|unserialize|HttpInterceptor|http://|[?&](?:token|senha|password)=|RegExp|"
-    r"@(?:Get|Post|Put|Delete|Patch|All)\(|\.(?:get|post|put|delete|patch|all)\(|\.html\(")
+    r"@(?:Get|Post|Put|Delete|Patch|All)\(|\.(?:get|post|put|delete|patch|all)\(|\.html\(|[cC][sS][vV]|unparse|expiresIn|SignJWT|\bwhere\s*:|orderBy|requestCert")
 RE_NAO_LER = re.compile(r"(?i)\.min\.|\.bundle\.|\.d\.ts$|(?:^|/)(?:node_modules|dist|vendor|bower_components|coverage|\.angular|\.next|storybook-static|public/build)/|(?:^|/)wwwroot/lib/|[.-]\d+\.\d+\.\d+.*\.js$")
 
 
@@ -683,7 +860,10 @@ def analisar_ts(caminho: str, texto: str, linha_base: int = 0) -> tuple[list[Ach
             if (a.regra, a.linha, a.trecho) not in vistos:
                 vistos.add((a.regra, a.linha, a.trecho))
                 achados.append(a)
-    return achados, list(_rotas(f))
+    rotas = list(_rotas(f))
+    for p in (p for p in rotas if p.recebe_aviso):
+        conferir_aviso(p, f.sem_comentarios())
+    return achados, rotas
 
 
 # ---------------------------------------------------------------- rotas de Node
@@ -786,6 +966,9 @@ def analisar_marcacao(caminho: str, texto: str) -> tuple[list[Achado], list[Port
         if "integrity" not in m.group(1) + m.group(3) and not RE_SCRIPT_QUE_MUDA.search(m.group(2)):
             achados.append(Achado("script-externo-sem-integridade", caminho, _linha(texto, m.start()), m.group(0), f"`{re.sub(r'^(?:https:)?//', '', m.group(2)).split('/')[0]}` pode trocar o arquivo sem ninguém ver.",
                                   PROVADO))
+    if (m := re.search(r"=\"[^\"]*\b\w+\.exportCSV\([^\"]*\"", texto)) and "exportFunction" not in texto:
+        achados.append(Achado("formula-em-planilha", caminho, _linha(texto, m.start()), m.group(0)[1:], "O `exportCSV` do PrimeNG só dobra as aspas: o texto que começa com `=`, `+`, `-` ou `@` vira fórmula. Trate a "
+                              "coluna de texto em `[exportFunction]`.", CANDIDATO))
     portas = []
     for m in RE_SCRIPT_NA_PAGINA.finditer(texto):
         if RE_VALE_PARSEAR.search(m.group(1)) and not _embutido(m.group(1)):

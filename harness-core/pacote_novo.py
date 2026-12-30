@@ -34,7 +34,7 @@ NOVO, RECENTE = timedelta(days=30), timedelta(hours=72)
 POUCO_USO = {"npm": (500, "por semana"), "NuGet": (5_000, "no total")}
 PRAZO, PRAZO_TOTAL, LIMITE_BYTES = 6, 12, 60 << 20  # segundos: o gancho do Claude Code é cortado aos 20
 SITE = {"NuGet": "nuget.org", "npm": "registro do npm", "PyPI": "PyPI"}
-DESLIGA = "HARNESS_SEM_REGISTRO"  # para a máquina sem saída: `1` pula a consulta, e a base local continua valendo
+DESLIGA = base.SEM_REDE
 BOM, DUVIDA, RECUSA = "bom", "duvida", "recusa"
 
 

@@ -422,13 +422,14 @@ REGRAS: dict[str, Regra] = {
         "Migre para versão com suporte (.NET 10 LTS, Node LTS atual) no TFM, no `global.json` e na imagem base.",
         "Legacy_Application_Management"),
     "servidor-com-falha-explorada": Regra(
-        "Servidor IIS precisa da correção de uma falha já explorada", "critica", "CWE-1395", "A03:2025",
-        "A falha está no .NET Framework do servidor, não no código: pacote em dia e revisão limpa não a fecham, e já há ataque "
-        "usando.",
-        "Instale em todo servidor com IIS a atualização cumulativa do .NET Framework mais recente (ela traz as anteriores) e "
+        "Servidor precisa da correção de uma falha já explorada", "critica", "CWE-1395", "A03:2025",
+        "A falha está na plataforma que roda o código, não nele: pacote em dia e revisão limpa não a fecham, e já há ataque usando.",
+        ".NET Framework: instale em todo servidor com IIS a atualização cumulativa mais recente (ela traz as anteriores) e "
         "reinicie. Nas versões atuais do Windows ela é separada da atualização do sistema: confira o KB da sua versão na página do "
         "mês (learn.microsoft.com/dotnet/framework/release-notes) e, no servidor, em `Get-HotFix`. Em contêiner Windows, "
-        "reconstrua com a imagem do mês. Conferido, registre: `--descartar <chave> --motivo \"KB… em todos os servidores\"`.",
+        "reconstrua com a imagem do mês. .NET moderno: reconstrua e publique as imagens com o runtime do mês (o que já está no ar "
+        "não se atualiza sozinho), instale o Hosting Bundle novo no servidor com IIS e republique o que vai com o runtime junto. "
+        "Conferido, registre: `--descartar <chave> --motivo \"KB… em todos os servidores\"`.",
         "Vulnerable_Dependency_Management"),
     "origem-de-pacote-insegura": Regra(
         "Origem de pacote insegura", "media", "CWE-427", "A03:2025 · A08:2025",

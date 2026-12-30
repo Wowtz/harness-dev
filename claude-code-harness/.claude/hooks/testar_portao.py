@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parent / "portao_escrita.py"
@@ -729,6 +730,7 @@ def testar_lembrete() -> int:
         checar("nunca atualizada: escrita em código espera, e a recusa traz o comando", saida == 2 and "ATUALIZAR LISTA DE FRAGILIDADES DE CÓDIGO E CVEs" in erro and "seguranca.py --atualizar" in erro and "--adiar" in erro, erro)
         checar("o dossiê do trabalho não espera", portao("Write", {"file_path": ".harness/trabalhos/novo.md"})[0] == 0)
         checar("o próprio comando de atualizar não espera", portao("Bash", {"command": "python .harness/seguranca.py --atualizar"})[0] == 0)
+        checar("nem o de ver as falhas exploradas", portao("Bash", {"command": "python .harness/seguranca.py --exploradas"})[0] == 0)
         hoje, mes_passado = date.today(), date.today().replace(day=1) - timedelta(days=1)
         situacao({"atualizado_em": hoje.isoformat()})
         checar("atualizada neste mês: escreve", portao(*codigo)[0] == 0)
@@ -743,6 +745,47 @@ def testar_lembrete() -> int:
         checar("adiada hoje por uma pessoa: escreve", portao(*codigo)[0] == 0)
         situacao({"atualizado_em": mes_passado.isoformat(), "adiado": {"em": (hoje - timedelta(days=1)).isoformat(), "quem": "Ana"}})
         checar("adiada ontem: pede de novo", portao(*codigo)[0] == 2)
+        print("\n=== falha explorada no meio do mês, na abertura da sessão")
+        situacao({"atualizado_em": hoje.isoformat()})
+        subprocess.run(["git", "init", "-q"], cwd=raiz, capture_output=True)
+        script, fotografia = raiz / ".harness" / "seguranca.py", raiz / ".harness" / ".sessao-baseline.json"
+        (raiz / ".harness" / "exploradas.py").write_text("", encoding="utf-8")
+
+        def com_script(corpo: str) -> str:
+            script.write_text(corpo, encoding="utf-8")
+            fotografia.unlink(missing_ok=True)
+            return abrir_sessao()
+
+        inicio = com_script("")
+        checar("nada a contar: o preflight sai como sempre, em texto", inicio.startswith("## preflight do harness") and "EXPLORADA" not in inicio, inicio[-300:])
+        aviso = "FALHA EXPLORADA EM ATAQUES REAIS:\n- CVE-2099-0400 · não corrigida: painel 14.1.0 (corrige em 14.2.25)."
+        inicio = com_script(f"import sys\nprint({aviso!r} if sys.argv[1:] == ['--exploradas', '--breve'] else 'pedido errado')\n")
+        try:
+            dados = json.loads(inicio)
+        except ValueError:
+            dados = {}
+        saida = dados.get("hookSpecificOutput") or {}
+        contexto = saida.get("additionalContext", "")
+        checar("havendo aviso, a pessoa também o vê, com acento", dados.get("systemMessage") == aviso and saida.get("hookEventName") == "SessionStart", inicio[-400:])
+        checar("e o modelo recebe o preflight inteiro, com o aviso na frente e a ordem de contar", aviso in contexto and "contando isto ao humano" in contexto and 0 < contexto.index("CVE-2099-0400") < contexto.index("geração"), contexto[-400:])
+        inicio = com_script("import sys\nsys.exit('faltam parsers base')\n")
+        checar("se a conferência falhar, a sessão abre e diz por quê", inicio.startswith("## preflight") and "NÃO CONFERIDAS (RuntimeError: faltam parsers base)" in inicio, inicio[-300:])
+        checar("a fotografia da sessão não depende dela", fotografia.is_file())
+        script.write_text("import time\ntime.sleep(20)\n", encoding="utf-8")
+        sys.path.insert(0, str(HOOK.parent))
+        import estado_sessao
+        prazo, estado_sessao.PRAZO, comeco = estado_sessao.PRAZO, 0, time.monotonic()
+        try:
+            estado_sessao.falhas_exploradas(raiz)
+            cortou = False
+        except subprocess.TimeoutExpired:
+            cortou = time.monotonic() - comeco < 10
+        finally:
+            estado_sessao.PRAZO = prazo
+        checar("rede lenta não segura a abertura além do prazo do gancho", cortou and prazo < 20)
+        script.unlink()
+        (raiz / ".harness" / "exploradas.py").unlink()
+
         (raiz / ".harness" / "base_seguranca.py").write_text("def pendencia(:\n", encoding="utf-8")
         checar("defeito no módulo do lembrete não impede ninguém de escrever", portao(*codigo)[0] == 0)
         checar("mas a sessão diz que a lista não foi conferida", "NÃO CONFERIDA (SyntaxError" in (inicio := abrir_sessao()), inicio[-300:])

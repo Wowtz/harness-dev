@@ -1156,6 +1156,6 @@ if [ "${SEM_POWER:-0}" != "1" ] && [ -f "$AQUI/instalar-power.sh" ]; then
 fi
 
 etapa "instalação concluída"
-echo "segurança, uma vez por mês: python .harness/seguranca.py --atualizar   (varredura: /seguranca)"
+echo "segurança, uma vez por mês: python .harness/seguranca.py --atualizar   (varredura: /seguranca; falha já usada em ataque avisa sozinha)"
 echo "ok. git status deve estar limpo:"
 git -C "$REPO" status --short | head -5

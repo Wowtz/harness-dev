@@ -116,7 +116,7 @@ def erros_de_linha(raiz: Path, envelope: Path) -> tuple[list[str], list[str]]:
 
 def contar_bloqueio(agente: str) -> int:
     """Quantas vezes este subagente já foi segurado; o arquivo some com a pasta temporária."""
-    arquivo = Path(tempfile.gettempdir()) / "harness-hooks" / f"analista-{re.sub(r'[^\w.-]', '_', agente)}.json"
+    arquivo = Path(tempfile.gettempdir()) / "harness-hooks" / ("analista-" + re.sub(r"[^\w.-]", "_", agente) + ".json")
     try:
         atual = json.loads(arquivo.read_text(encoding="utf-8")).get("bloqueios", 0)
     except (OSError, json.JSONDecodeError):

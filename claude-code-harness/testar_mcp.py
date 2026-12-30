@@ -178,6 +178,16 @@ def main() -> int:
         (seguro / ".harness" / "base_seguranca.py").write_text("def pendencia(:\n", encoding="utf-8")
         checar("módulo com defeito: o preflight sai inteiro e diz que não conferiu", "situação não conferida (SyntaxError" in asyncio.run(m.harness_preflight(raiz=str(seguro))))
         (seguro / ".harness" / "base_seguranca.py").write_text(inteiro, encoding="utf-8")
+        modulo = seguro / ".harness" / "seguranca.py"
+        guardado = modulo.read_text(encoding="utf-8")
+        checar("sem falha explorada em uso, o preflight não fala dela", "exploradas" not in asyncio.run(m.harness_preflight(raiz=str(seguro))).lower())
+        modulo.write_text("def aviso_do_dia(raiz):\n    return f'FALHA EXPLORADA EM ATAQUES REAIS: CVE-2099-0400 em {raiz.name}'\n", encoding="utf-8")
+        linhas = asyncio.run(m.harness_preflight(raiz=str(seguro))).splitlines()
+        checar("falha explorada no meio do mês: vem antes do resto do preflight, com a ordem de contar",
+               linhas[1] == "- FALHA EXPLORADA EM ATAQUES REAIS: CVE-2099-0400 em repo-seguro" and "Conte isto ao humano" in linhas[2], str(linhas[:4]))
+        modulo.write_text("raise SystemExit('faltam parsers base')\n", encoding="utf-8")
+        checar("máquina sem os parsers: o preflight sai inteiro e diz o que falta", "falhas exploradas: não conferidas (SystemExit: faltam parsers base)" in asyncio.run(m.harness_preflight(raiz=str(seguro))))
+        modulo.write_text(guardado, encoding="utf-8")
         checar("tema em palavras devolve regra, conserto e exemplo", all(x in m.harness_seguranca("upload", raiz=str(seguro)) for x in ("upload-sem-controle", "Conserto:", "harness_exemplo arquivo-seguro")))
         checar("regra pelo nome", "CWE-1336" in m.harness_seguranca("template-de-entrada", raiz=str(seguro)))
         checar("sem assunto: situação da base e a lista de regras", all(x in m.harness_seguranca(raiz=str(seguro)) for x in ("situação: em dia", "Regras: ", "sql-concatenado")))

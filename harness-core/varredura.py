@@ -63,12 +63,21 @@ ANCORAS_DO_LOG_EM_JSON = ("JsonConsole", "JsonFormatter", "TextFormatter", "Form
 RE_IDENTIFICA = re.compile(r"(?i)^(?:id|\w+id|codigo|numero|cpf|cnpj|documento|guid|uuid|protocolo|chave)$")
 
 
+def _identidade(nome: str, remoto: str) -> str:
+    """A mesma para todo clone do repositório: é a chave dos vereditos, da ficha e da comparação com a varredura anterior."""
+    return re.sub(r"^(?:\w+://|[\w.-]+@)|\.git$", "", remoto).replace(":", "/").lower() or nome.lower()
+
+
 @dataclass
 class Repositorio:
     raiz: Path
     nome: str
     remoto: str = ""          # endereço sem usuário nem senha
     credencial: str = ""      # senha ou token gravado no endereço do remoto
+
+    @property
+    def identidade(self) -> str:
+        return _identidade(self.nome, self.remoto)
 
 
 @dataclass
@@ -87,11 +96,11 @@ class Resultado:
     avisos: list[str] = field(default_factory=list)
     segundos: float = 0.0
     erro: str = ""
+    usa: dict = field(default_factory=dict)  # dependencias_codigo.resumo: vai para a ficha do repositório
 
     @property
     def identidade(self) -> str:
-        """A mesma para todo clone do repositório: é a chave dos vereditos e da comparação com a varredura anterior."""
-        return re.sub(r"^(?:\w+://|[\w.-]+@)|\.git$", "", self.remoto).replace(":", "/").lower() or self.nome.lower()
+        return _identidade(self.nome, self.remoto)
 
 
 # ---------------------------------------------------------------- git e pasta
@@ -103,10 +112,23 @@ def _git(raiz: Path, *argumentos: str, prazo: int = 60) -> str | None:
     return feito.stdout.decode("utf-8", "replace") if feito.returncode == 0 else None
 
 
-def _remoto(pasta: Path) -> tuple[str, str]:
+def _pasta_do_git(pasta: Path) -> Path:
+    """No clone é o `.git`; no worktree o `.git` é um arquivo que aponta para a pasta do clone principal, onde está o `config`."""
+    marca = pasta / ".git"
+    try:
+        if not marca.is_file():
+            return marca
+        propria = pasta / marca.read_text(encoding="utf-8", errors="replace").partition("gitdir:")[2].strip()
+        comum = propria / "commondir"
+        return (propria / comum.read_text(encoding="utf-8", errors="replace").strip()).resolve() if comum.is_file() else propria
+    except OSError:
+        return marca
+
+
+def _remoto(do_git: Path) -> tuple[str, str]:
     """(endereço sem credencial, credencial) do `origin`, lido do arquivo: não precisa do git instalado."""
     try:
-        texto = (pasta / ".git" / "config").read_text(encoding="utf-8", errors="replace")
+        texto = (do_git / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "", ""
     achado = re.search(r'\[remote "origin"\][^\[]*?\n\s*url\s*=\s*(\S+)', texto) or re.search(r"\n\s*url\s*=\s*(\S+)", texto)
@@ -122,8 +144,11 @@ def _e_o_harness(pasta: Path) -> bool:
 
 
 def repositorio(pasta: Path) -> Repositorio:
-    remoto, credencial = _remoto(pasta)
-    return Repositorio(pasta, pasta.resolve().name, remoto, credencial)
+    """No worktree, nome e remoto são os do clone principal: o que se decidiu num lugar vale no outro."""
+    do_git = _pasta_do_git(pasta)
+    remoto, credencial = _remoto(do_git)
+    dono = do_git.parent if do_git.name == ".git" else pasta
+    return Repositorio(pasta, dono.resolve().name, remoto, credencial)
 
 
 def repositorios(pasta: Path, profundidade: int = 4) -> tuple[list[Repositorio], list[tuple[str, str]]]:
@@ -177,6 +202,11 @@ def arquivos_de(raiz: Path) -> tuple[list[str], str]:
         filhas[:] = [f for f in filhas if f.lower() not in {"node_modules", "bin", "obj", "dist", ".git", ".vs", "venv", ".venv", "__pycache__"} and not (Path(pasta) / f / ".git").exists()]
         lista += [(Path(pasta) / n).relative_to(raiz).as_posix() for n in nomes]
     return sorted(lista), "o git não respondeu nesta pasta: a lista de arquivos veio do disco e pode incluir arquivo ignorado"
+
+
+def o_que_usa(raiz: Path) -> dict:
+    """Só as dependências, sem ler o código: rápido o bastante para a abertura da sessão."""
+    return dependencias_codigo.resumo(dependencias_codigo.coletar(raiz, [a for a in arquivos_de(raiz)[0] if not RE_DO_HARNESS.match(a)]))
 
 
 def _ler(caminho: Path) -> str | None:
@@ -573,6 +603,7 @@ def _varrer(repo: Repositorio, raiz: Path, con, prazo_do_historico: float, hoje:
             inventario = dependencias_codigo.coletar(raiz, arquivos)
             resultado.achados += dependencias_codigo.avaliar(con, inventario, hoje)
             resultado.avisos += inventario.avisos
+            resultado.usa = dependencias_codigo.resumo(inventario)
     if prazo_do_historico and (raiz / ".git").exists():
         with _etapa(resultado, "histórico do git"):
             novos, aviso = historico(raiz, {a.marca for a in resultado.achados if a.marca}, prazo_do_historico)

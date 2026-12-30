@@ -12,6 +12,7 @@ Nunca bloqueia: erro aqui vira aviso, não parede — quem barra escrita é o po
 from __future__ import annotations
 
 import json
+import os
 import time
 import re
 import subprocess
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 
 BASELINE = ".harness/.sessao-baseline.json"
+INICIO, PRAZO = time.monotonic(), 17  # o settings.json corta o hook aos 20 s, e cortado ele não mostra nada
 
 
 DIAS_DA_FOTOGRAFIA = 7
@@ -128,6 +130,20 @@ def trabalhos(raiz: Path) -> tuple[list[str], list[str]]:
     return aprovados, abertos
 
 
+def falhas_exploradas(raiz: Path) -> str:
+    """A falha que entrou em ataque no meio do mês e atinge repositório desta máquina; vazio quando não há o que contar."""
+    if not (raiz / ".harness" / "exploradas.py").is_file():
+        return ""
+    processo = subprocess.run(
+        [sys.executable, str(raiz / ".harness" / "seguranca.py"), "--exploradas", "--breve"], cwd=raiz, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        timeout=max(1.0, PRAZO - (time.monotonic() - INICIO)),
+    )
+    if processo.returncode != 0:
+        raise RuntimeError(((processo.stderr or "").strip().splitlines() or [f"código {processo.returncode}"])[-1][:160])
+    return processo.stdout.strip()
+
+
 def main() -> int:
     try:
         entrada = json.load(sys.stdin) if not sys.stdin.isatty() else {}
@@ -217,7 +233,18 @@ def main() -> int:
         # "detecta o que o portao nao previne". Dizer isso e obrigatorio.
         linhas.append("- SEM FOTOGRAFIA INICIAL: a detecção pós-escrita fica cega nesta sessão; só o portão protege")
 
-    print("\n".join(linhas))
+    # Por último, porque pode ir à rede: o que vem antes não depende dela. No texto vai na frente.
+    exploradas = ""
+    try:
+        if exploradas := falhas_exploradas(raiz):
+            linhas.insert(1, f"- {exploradas}\n  Comece a primeira resposta contando isto ao humano, com o conserto. Não trava a escrita.")
+    except Exception as erro:
+        linhas.append(f"- FALHAS EXPLORADAS NÃO CONFERIDAS ({erro.__class__.__name__}: {erro}): rode `python .harness/seguranca.py --exploradas`")
+
+    texto = "\n".join(linhas)
+    if exploradas:  # `systemMessage` aparece para a pessoa; o texto comum só chega ao modelo
+        texto = json.dumps({"systemMessage": exploradas, "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": texto}}, ensure_ascii=False)
+    print(texto)
     return 0
 
 

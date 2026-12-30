@@ -11,6 +11,8 @@ A primeira chamada de toda tarefa é `harness_preflight`. `obsoleto` ou `ausente
 
 **Do dia 1 de cada mês em diante**, o preflight, a abertura da sessão e o portão pedem `ATUALIZAR LISTA DE FRAGILIDADES DE CÓDIGO E CVEs`. Pergunte ao humano uma vez, antes de codar: atualizar agora (`python .harness/seguranca.py --atualizar`, menos de um minuto, só baixa arquivo público) ou deixar para amanhã (`--adiar --quem "<nome>"`), e rode o que ele escolher. Fora disso não pesquise CVE nem fragilidade on-line: a base local responde por `harness_seguranca` — tema, regra, CWE ou `pacote@versão`.
 
+**Falha já usada em ataque não espera o mês:** a abertura da sessão baixa sozinha a lista da CISA e a cruza com o que os repositórios desta máquina usam. Se vier `FALHA EXPLORADA EM ATAQUES REAIS`, comece a resposta por ela: o que é, qual repositório e arquivo, a versão que corrige; e pergunte se conserta agora. Não trava a escrita. O aviso some quando o pacote é corrigido ou quando `python .harness/seguranca.py` põe a falha no relatório.
+
 ### 1. Mapa antes do código — qual ferramenta, e fatiar
 - Tarefa toca uma **porta** (endpoint, consumer, job, evento): `harness_fluxo` primeiro. O roteiro é a lista de `arquivo:linha` em ordem de execução; leia só essas linhas.
 - Sem porta: `harness_buscar` (o vocabulário expande sinônimos) → `harness_no` no que casou.

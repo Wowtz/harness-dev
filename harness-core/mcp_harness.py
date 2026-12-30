@@ -368,7 +368,8 @@ except ImportError:
 @ferramenta(ESTADO)
 async def harness_preflight(raiz: Optional[str] = None, ctx: Context = None) -> str:
     """PRIMEIRA chamada de toda tarefa. Estado dos artefatos gerados: existem? de que geração? o catálogo bate com o
-    HEAD/dirty do git? há envelope pendente ou falha de pipeline? Sem `raiz`, descobre o repo pela pasta aberta no
+    HEAD/dirty do git? há envelope pendente ou falha de pipeline? Traz também a falha já usada em ataque que atinge
+    repositório desta máquina: conte ao humano antes da tarefa. Sem `raiz`, descobre o repo pela pasta aberta no
     editor e o fixa para a sessão. Use em vez de abrir os JSONs. Retorna ok | obsoleto | ausente com os motivos."""
     try:
         aviso = await _descobrir_raiz(ctx) if not raiz and not _SESSAO["raiz"] else ""
@@ -423,11 +424,14 @@ def _preflight(raiz: Optional[str] = None) -> str:
     pedido = None
     try: pedido = _modulo_da_harness(h, "base_seguranca").pendencia()
     except Exception as e: info.append(f"lista de fragilidades e CVEs: situação não conferida ({type(e).__name__}: {e})")
+    exploradas = ""
+    try: exploradas = _modulo_da_harness(h, "seguranca").aviso_do_dia(r)
+    except (Exception, SystemExit) as e: info.append(f"falhas exploradas: não conferidas ({type(e).__name__}: {e}); rode `python .harness/seguranca.py --exploradas`")  # SystemExit: faltam os parsers
     nucleo = h / "nucleo.json"
     try: info.append(f"versão do harness: {json.loads(nucleo.read_text(encoding='utf-8-sig')).get('versao', '?')}")
     except Exception: info.append("versão do harness: nucleo.json ilegível ou ausente")
     estado = "obsoleto" if prob else "ok"
-    return f"{estado}\n" + (f"- {pedido}\n" if pedido else "") + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
+    return f"{estado}\n" + (f"- {pedido}\n" if pedido else "") + (f"- {exploradas}\n  Conte isto ao humano antes da tarefa, com o conserto. Não trava a escrita.\n" if exploradas else "") + "\n".join(f"- {p}" for p in prob) + ("\n" if prob else "") + "\n".join(f"- {i}" for i in info)
 
 @ferramenta()
 @guard

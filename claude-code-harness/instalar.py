@@ -468,7 +468,7 @@ def main() -> int:
         print("  2) abra o Claude Code na raiz do repo   (/mapear, /reuso, /implementar)")
     else:
         print("  abra o Claude Code na raiz do repo; /mapear, /reuso e /implementar ficam disponiveis")
-    print("  seguranca, uma vez por mes: python .harness/seguranca.py --atualizar   (varredura: /seguranca)")
+    print("  seguranca, uma vez por mes: python .harness/seguranca.py --atualizar   (varredura: /seguranca; falha ja usada em ataque avisa sozinha)")
     return 0
 
 

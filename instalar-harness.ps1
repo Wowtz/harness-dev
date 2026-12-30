@@ -102,4 +102,4 @@ $resultado | Format-Table -AutoSize
 if (-not $Quem -and -not $SemRegras) {
   Write-Host "regras recomendadas nao registradas: rode de novo com -Quem `"Seu Nome`" (ou, num repo, python .harness\arquitetura.py --regras-recomendadas --quem `"Seu Nome`")" -ForegroundColor Yellow
 }
-Write-Host "seguranca: uma vez por mes, python `"$(Join-Path $PSScriptRoot 'harness-core\seguranca.py')`" --atualizar; varrer tudo: o mesmo comando com --pasta `"$Raiz`"" -ForegroundColor Yellow
+Write-Host "seguranca: uma vez por mes, python `"$(Join-Path $PSScriptRoot 'harness-core\seguranca.py')`" --atualizar; varrer tudo: o mesmo comando com --pasta `"$Raiz`" (rode uma vez: e o que faz o aviso de falha explorada valer para todos)" -ForegroundColor Yellow

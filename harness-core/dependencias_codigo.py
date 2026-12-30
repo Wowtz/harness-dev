@@ -24,6 +24,7 @@ from fragilidades_config import LIMITE_DE_TEXTO, _bloco_ao_redor, _item_de_yaml,
 RE_PROJETO = re.compile(r"\.(?:cs|vb|fs)proj$", re.I)
 RE_PROJETO_DE_TESTE = re.compile(r"(?i)(?:tests?|testes?|specs?|benchmarks?)\.(?:cs|vb|fs)proj$|(?:^|/)(?:tests?|testes?)/")
 RE_WEB_DO_FRAMEWORK = re.compile(r"(?i)349c5851-65df-11da-9384-00065b846f21|MSBuild\.SDK\.SystemWeb|Microsoft\.NET\.Sdk\.Web\b")
+RE_APLICACAO = re.compile(r"(?i)Microsoft\.NET\.Sdk\.(?:Web|Worker)\b|<OutputType>\s*(?:Win)?Exe\b")  # roda por conta própria: biblioteca usa o runtime de quem a hospeda
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,8 @@ def _dotnet(raiz: Path, arquivos: list[str], inventario: Inventario) -> None:
             alvos = ["net" + t[1:].replace(".", "") if re.fullmatch(r"v[\d.]+", t) else t for t in alvos]
             for tfm in alvos:
                 inventario.plataformas.append(("tfm", tfm, rel, _linha(texto, texto.find("TargetFramework")), projeto))
+                if re.match(r"net(?:coreapp)?\d+\.\d", tfm) and RE_APLICACAO.search(texto):
+                    inventario.plataformas.append(("dotnet", tfm, rel, _linha(texto, texto.find("TargetFramework")), projeto))
                 if re.match(r"net[234]\d", tfm) and RE_WEB_DO_FRAMEWORK.search(texto):
                     no_iis.add(str(PurePosixPath(rel).parent))
                     inventario.plataformas.append(("iis", tfm, rel, _linha(texto, texto.find("TargetFramework")), projeto))
@@ -434,17 +437,23 @@ def _texto_das_falhas(falhas: list[dict]) -> str:
             (f"A pior: {pior_delas['resumo'].rstrip('.')}. " if pior_delas["resumo"] else ""))
 
 
-def _pacotes(con: sqlite3.Connection, dependencias: list[Dependencia]) -> list[Achado]:
+def _agrupadas(dependencias: list[Dependencia]) -> list[tuple[list[Dependencia], bool]]:
+    """Um grupo por pacote e versão, com o uso principal na frente, e se em execução quem vale é a plataforma, não o pacote."""
     grupos: dict[tuple[str, str, str], list[Dependencia]] = defaultdict(list)
     for d in dependencias:
         grupos[(d.eco, base.nome_pacote(d.eco, d.nome), d.versao)].append(d)
+    ordenados = [sorted(usos, key=lambda d: (d.dev, not d.direta, d.arquivo)) for usos in grupos.values()]
+    return [(usos, usos[0].eco == "NuGet" and bool(DA_PLATAFORMA.match(usos[0].nome)) and all(re.match(r"net(?:coreapp[3-9]|[5-9]\.|\d\d\.)", d.tfm) for d in usos)) for usos in ordenados]
+
+
+def _pacotes(con: sqlite3.Connection, dependencias: list[Dependencia]) -> list[Achado]:
     achados = []
-    for (eco, _, versao), usos in grupos.items():
-        falhas = base.vulnerabilidades(con, eco, usos[0].nome, versao)
+    for usos, da_plataforma in _agrupadas(dependencias):
+        principal, dev, exata = usos[0], all(d.dev for d in usos), any(d.exata for d in usos)
+        eco, versao = principal.eco, principal.versao
+        falhas = base.vulnerabilidades(con, eco, principal.nome, versao)
         if not falhas:
             continue
-        usos.sort(key=lambda d: (d.dev, not d.direta, d.arquivo))
-        principal, dev, exata = usos[0], all(d.dev for d in usos), any(d.exata for d in usos)
         rotulo = f"{principal.nome} {versao}"
         projetos = sorted({d.projeto for d in usos if d.projeto and d.projeto != "."})
         onde = f"Usado por {', '.join(projetos[:5])}{f' e mais {len(projetos) - 5}' if len(projetos) > 5 else ''}. " if projetos else ""
@@ -457,8 +466,6 @@ def _pacotes(con: sqlite3.Connection, dependencias: list[Dependencia]) -> list[A
             gravidade = "critica"
         elif max((v["epss"] or 0 for v in falhas), default=0) >= 0.5:
             gravidade = pior(gravidade, "alta")
-        moderna = all(re.match(r"net(?:coreapp[3-9]|[5-9]\.|\d\d\.)", d.tfm) for d in usos)
-        da_plataforma = eco == "NuGet" and moderna and bool(DA_PLATAFORMA.match(principal.nome))
         if da_plataforma:
             gravidade = "baixa"
         elif dev:
@@ -531,20 +538,38 @@ def _plataformas(con: sqlite3.Connection, plataformas: list[tuple[str, str, str,
     return achados
 
 
-def _servidor_iis(con: sqlite3.Connection, plataformas: list[tuple[str, str, str, int, str]], hoje: date) -> list[Achado]:
-    """Aplicação que roda em ASP.NET do .NET Framework, quando há falha dele explorada no último ano. Um achado por repositório."""
-    sites = sorted({(arquivo, linha, projeto) for tipo, _, arquivo, linha, projeto in plataformas if tipo == "iis" and not de_teste(arquivo) and not RE_PROJETO_DE_TESTE.search(arquivo)})
-    exploradas = base.exploradas_no_iis(con, hoje) if sites else []
-    if not exploradas:
-        return []
-    nova, nomes = exploradas[0], list(dict.fromkeys(projeto for _, _, projeto in sites))
-    recente = nova["incluido"] >= f"{hoje - timedelta(days=180):%Y-%m-%d}"
-    return [Achado("servidor-com-falha-explorada", sites[0][0], sites[0][1], f".NET Framework no IIS: {nova['cve']}",
-                   f"{len(nomes)} aplicação(ões) em ASP.NET do .NET Framework: {', '.join(nomes[:6])}{f' e mais {len(nomes) - 6}' if len(nomes) > 6 else ''}. {nova['cve']} está no catálogo da CISA de falhas "
-                   f"exploradas desde {_data(nova['incluido'])}{', com uso em ransomware' if nova['resgate'] == 'Known' else ''}. O código não mostra se o servidor já recebeu a correção, que vale para o "
-                   "servidor inteiro, com os outros sites dele." + (f" Do último ano também: {', '.join(x['cve'] for x in exploradas[1:4])}." if exploradas[1:] else ""), CANDIDATO, "critica" if recente else "alta")]
+PLATAFORMAS = {  # qual → (como aparece, o que são as aplicações, o que o código não mostra)
+    "iis": (".NET Framework no IIS", "em ASP.NET do .NET Framework", "se o servidor já recebeu a correção, que vale para o servidor inteiro, com os outros sites dele"),
+    "dotnet": ("runtime do .NET", "em .NET", "a versão do runtime que está no ar: a imagem publicada antes da correção continua com a falha, mesmo com a etiqueta do canal")}
+
+
+def _aplicacoes(plataformas: list[tuple[str, str, str, int, str]], qual: str) -> list[tuple[str, int, str]]:
+    return sorted({(arquivo, linha, projeto) for tipo, _, arquivo, linha, projeto in plataformas if tipo == qual and not de_teste(arquivo) and not RE_PROJETO_DE_TESTE.search(arquivo)})
+
+
+def _servidor(con: sqlite3.Connection, plataformas: list[tuple[str, str, str, int, str]], hoje: date) -> list[Achado]:
+    """Aplicação cuja plataforma tem falha explorada no último ano. Um achado por plataforma em cada repositório."""
+    achados = []
+    for qual, (rotulo, quais, nao_mostra) in PLATAFORMAS.items():
+        usos = _aplicacoes(plataformas, qual)
+        if not usos or not (exploradas := base.exploradas_na_plataforma(con, qual, hoje)):
+            continue
+        nova, nomes = exploradas[0], list(dict.fromkeys(projeto for _, _, projeto in usos))
+        recente = nova["incluido"] >= f"{hoje - timedelta(days=180):%Y-%m-%d}"
+        achados.append(Achado("servidor-com-falha-explorada", usos[0][0], usos[0][1], f"{rotulo}: {nova['cve']}",
+                              f"{len(nomes)} aplicação(ões) {quais}: {', '.join(nomes[:6])}{f' e mais {len(nomes) - 6}' if len(nomes) > 6 else ''}. {nova['cve']} está no catálogo da CISA de falhas "
+                              f"exploradas desde {_data(nova['incluido'])}{', com uso em ransomware' if nova['resgate'] == 'Known' else ''}. O código não mostra {nao_mostra}." +
+                              (f" Do último ano também: {', '.join(x['cve'] for x in exploradas[1:4])}." if exploradas[1:] else ""), CANDIDATO, "critica" if recente else "alta"))
+    return achados
+
+
+def resumo(inventario: Inventario) -> dict:
+    """O que a ficha do repositório guarda para o aviso de falha explorada (exploradas.py): pacote por versão e aplicações por plataforma."""
+    return {"pacotes": [[usos[0].eco, usos[0].nome, usos[0].versao, usos[0].arquivo, all(d.dev for d in usos), any(d.exata for d in usos)]
+                        for usos, da_plataforma in _agrupadas(inventario.dependencias) if not da_plataforma],
+            **{qual: list(dict.fromkeys(projeto for _, _, projeto in _aplicacoes(inventario.plataformas, qual))) for qual in PLATAFORMAS}}
 
 
 def avaliar(con: sqlite3.Connection, inventario: Inventario, hoje: date | None = None) -> list[Achado]:
     hoje = hoje or date.today()
-    return inventario.achados + _pacotes(con, inventario.dependencias) + _plataformas(con, inventario.plataformas, hoje) + _servidor_iis(con, inventario.plataformas, hoje)
+    return inventario.achados + _pacotes(con, inventario.dependencias) + _plataformas(con, inventario.plataformas, hoje) + _servidor(con, inventario.plataformas, hoje)

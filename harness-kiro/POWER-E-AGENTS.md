@@ -4,7 +4,7 @@
 
 Até aqui o agente **lia** o mapa: grep no `catalogo.md`, abrir `arquitetura.md`, conferir `geracao` em três JSONs no preflight. Cada consulta gasta contexto e o modelo redescobre a cada turno onde as coisas estão.
 
-Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, só leitura, sem rede). Quinze ferramentas, cada uma devolve só a resposta:
+Agora o mapa é **servidor MCP** (`mcp_harness.py`, stdio, local, só leitura). Duas ferramentas usam a rede: `harness_preflight` baixa a lista pública da CISA de falhas já usadas em ataque, e `harness_seguranca`, quando o assunto é um pacote, pergunta por ele ao registro público. `HARNESS_SEM_REGISTRO=1` desliga as duas. Quinze ferramentas, cada uma devolve só a resposta:
 
 | ferramenta | responde |
 |---|---|

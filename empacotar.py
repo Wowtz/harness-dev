@@ -92,6 +92,12 @@ atualização antes de escrever código. Ela só baixa arquivo público; nada da
 
       python C:\\meusAgents\\harness-core\\seguranca.py --atualizar
 
+- uma lista não espera o mês: a de falhas já usadas em ataque (CISA). Ela baixa sozinha quando o agente
+  abre a sessão, e o aviso diz qual repositório da máquina é atingido, em que arquivo e que versão
+  corrige. Para valer para todos, rode uma vez a varredura da pasta, abaixo. Conferir na hora:
+
+      python C:\\meusAgents\\harness-core\\seguranca.py --exploradas
+
 - varrer todos os repositórios raiz de uma pasta (worktree, pasta `wts` e segundo clone ficam de fora),
   com aviso na tela a cada falha crítica e um relatório no fim:
 

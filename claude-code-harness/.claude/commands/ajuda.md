@@ -35,7 +35,7 @@ Feature grande, emergencial ou que exige paralelismo (às vezes em mais de um re
 - `/mapear` — aprofunda o mapa semântico quando o que você precisa ainda não foi lido. Pare no marco de suficiência; varredura completa é opcional.
 - `/arquitetura` — como se faz aqui, com decisão humana registrada.
 - `/saude` — onde dói, e se a dor é regra ou encanamento.
-- `/seguranca` — por onde um invasor entra: varre este repositório, ou uma pasta inteira de repositórios, avisa o crucial na hora e entrega o relatório. `python .harness/seguranca.py --atualizar`, uma vez por mês, mantém a lista de CVEs e fragilidades; do dia 1 em diante o harness pede.
+- `/seguranca` — por onde um invasor entra: varre este repositório, ou uma pasta inteira de repositórios, avisa o crucial na hora e entrega o relatório. `python .harness/seguranca.py --atualizar`, uma vez por mês, mantém a lista de CVEs e fragilidades; do dia 1 em diante o harness pede. Falha já usada em ataque não espera o mês: a lista baixa sozinha e o aviso sai na abertura; `--exploradas` confere na hora.
 - `/avaliar-mapeamento` — quanto cada modelo acerta no `/mapear`, contra um gabarito seu.
 - `/triagem-jira` — qual ticket vale pegar agora.
 - `/transcricao-contexto` — transcrição de reunião vira candidato rastreável.

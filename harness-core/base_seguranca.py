@@ -6,6 +6,9 @@ tudo num SQLite por MÁQUINA (não por repositório) e responde offline até o m
 anterior está vencida, e `pendencia()` devolve o pedido que o preflight, o hook de sessão e o portão mostram todo dia em
 que alguém for escrever código, até a atualização rodar ou o humano adiar para o dia seguinte.
 
+Uma lista não espera o mês: a do que está sendo explorado de verdade (CISA KEV). `atualizar_exploradas()` a baixa sozinha,
+a cada algumas horas de uso, e busca na OSV o aviso de cada CVE dela que a base do mês ainda não conhece.
+
 Só entra arquivo público, por HTTPS e de endereço fixo (FONTES). Nada do repositório sai: nem nome de pacote, nem
 trecho, nem caminho. Por isso a OSV vem inteira (a consulta por API mandaria a lista de dependências da empresa).
 
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import functools
 import gzip
 import io
 import json
@@ -38,11 +42,13 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 GITHUB = "https://raw.githubusercontent.com"
@@ -54,6 +60,13 @@ AGENTE = "harness-seguranca"  # genérico de propósito: a fonte não precisa sa
 LIMITE_BYTES = 900 * 1024 * 1024
 TENTATIVAS = 3
 VERSAO_ESQUEMA = 1
+SEM_REDE = "HARNESS_SEM_REGISTRO"  # para a máquina sem saída: `1` desliga o que vai à internet sozinho, e a base local continua valendo
+
+EXPLORADAS_VALEM = timedelta(hours=6)    # a CISA publica no meio da tarde daqui: quem abre de manhã e à tarde vê no mesmo dia
+NOVA_TENTATIVA = timedelta(hours=1)
+PRAZO_DAS_EXPLORADAS = 8                 # segundos: roda ao abrir a sessão, e a pessoa está esperando
+INTERROMPIDA = "a conferência anterior não terminou"
+JANELA_DO_AVISO = timedelta(days=30)     # o aviso que diz o pacote às vezes sai dias depois de a falha entrar na lista
 
 TOP10_ARQUIVOS = (
     "A01_{e}-Broken_Access_Control.md", "A02_{e}-Security_Misconfiguration.md",
@@ -123,22 +136,45 @@ def arquivo_estado() -> Path:
     return pasta_base() / "estado.json"
 
 
-# ---------------------------------------------------------------- estado e lembrete mensal
+def arquivo_exploradas() -> Path:
+    return pasta_base() / "exploradas.json"
 
-def ler_estado() -> dict:
+
+def guardar(caminho: Path, texto: str) -> Path:
+    """Escreve inteiro ou não escreve, e só o dono lê: relatório de falha é mapa para o atacante."""
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    parcial = caminho.with_name(f"{caminho.name}.{os.getpid()}.parcial")
+    parcial.write_text(texto, encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(caminho.parent, 0o700)
+        os.chmod(parcial, 0o600)
+    for tentativa in range(5):
+        try:
+            os.replace(parcial, caminho)
+            break
+        except PermissionError:  # no Windows, outra sessão lendo o arquivo neste instante
+            if tentativa == 4:
+                raise
+            time.sleep(0.05)
+    return caminho
+
+
+def ler_json(caminho: Path) -> dict:
     try:
-        estado = json.loads(arquivo_estado().read_text(encoding="utf-8-sig"))
-        return estado if isinstance(estado, dict) else {}
+        dados = json.loads(caminho.read_text(encoding="utf-8-sig"))
+        return dados if isinstance(dados, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
+# ---------------------------------------------------------------- estado e lembrete mensal
+
+def ler_estado() -> dict:
+    return ler_json(arquivo_estado())
+
+
 def gravar_estado(estado: dict) -> None:
-    destino = arquivo_estado()
-    destino.parent.mkdir(parents=True, exist_ok=True)
-    provisorio = destino.with_suffix(".json.tmp")
-    provisorio.write_text(json.dumps(estado, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(provisorio, destino)
+    guardar(arquivo_estado(), json.dumps(estado, ensure_ascii=False, indent=1))
 
 
 def _data(texto) -> date | None:
@@ -202,25 +238,35 @@ class Fonte:
     extras: dict = field(default_factory=dict)
 
 
-def _baixar(url: str, destino: Path) -> None:
-    """Um arquivo por HTTPS, com repetição e tamanho máximo. A verificação de certificado nunca é desligada."""
+@functools.cache
+def _tls() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
+def _baixar(url: str, destino: Path, ate: float | None = None) -> None:
+    """Um arquivo por HTTPS, com repetição e tamanho máximo. Com `ate` (no relógio de `time.monotonic`), uma tentativa só,
+    comprimida e dentro do prazo. A verificação de certificado nunca é desligada."""
     if not url.startswith("https://"):
         raise FonteFalhou(f"endereço sem HTTPS recusado: {url}")
-    ultimo = ""
-    for tentativa in range(TENTATIVAS):
+    ultimo, com_prazo = "", ate is not None
+    for tentativa in range(1 if com_prazo else TENTATIVAS):
         if tentativa:
             time.sleep(2 ** tentativa)
         try:
-            pedido = urllib.request.Request(url, headers={"User-Agent": AGENTE, "Accept-Encoding": "identity"})
-            with urllib.request.urlopen(pedido, timeout=60, context=ssl.create_default_context()) as resposta, \
-                    destino.open("wb") as saida:
+            pedido = urllib.request.Request(url, headers={"User-Agent": AGENTE, "Accept-Encoding": "gzip" if com_prazo else "identity"})
+            espera = min(5.0, max(0.5, ate - time.monotonic())) if com_prazo else 60
+            with urllib.request.urlopen(pedido, timeout=espera, context=_tls()) as resposta, destino.open("wb") as saida:
                 if not resposta.geturl().startswith("https://"):
                     raise FonteFalhou("a fonte redirecionou para endereço sem HTTPS")
-                esperado, lido = int(resposta.headers.get("Content-Length") or 0), 0
-                while bloco := resposta.read(1 << 20):
+                comprimida = resposta.headers.get("Content-Encoding") == "gzip"
+                corpo = gzip.GzipFile(fileobj=resposta) if comprimida else resposta
+                esperado, lido = 0 if comprimida else int(resposta.headers.get("Content-Length") or 0), 0
+                while bloco := corpo.read(1 << (16 if com_prazo else 20)):
                     lido += len(bloco)
                     if lido > LIMITE_BYTES:
                         raise FonteFalhou("arquivo maior que o limite")
+                    if com_prazo and time.monotonic() > ate:
+                        raise FonteFalhou("a rede está lenta e o prazo acabou")
                     saida.write(bloco)
                 if esperado and lido < esperado:
                     raise OSError(f"transferência cortada ({lido} de {esperado} bytes)")
@@ -229,7 +275,7 @@ def _baixar(url: str, destino: Path) -> None:
             ultimo = f"HTTP {erro.code}"
             if erro.code in (400, 401, 403, 404, 410):
                 break
-        except (OSError, ValueError) as erro:
+        except (OSError, ValueError, EOFError, zlib.error) as erro:
             ultimo = str(getattr(erro, "reason", None) or erro)
             if "CERTIFICATE_VERIFY_FAILED" in ultimo:
                 ultimo += (" — se a rede da empresa inspeciona TLS, aponte SSL_CERT_FILE para o certificado raiz dela; a "
@@ -267,6 +313,24 @@ def nome_pacote(eco: str, nome: str) -> str:
     return re.sub(r"[-_.]+", "-", nome).lower() if eco == "PyPI" else nome
 
 
+def _linhas_da_osv(aviso: dict, eco: str) -> tuple[tuple | None, list[tuple]]:
+    """O que o aviso diz deste ecossistema: (linha de `vuln`, None quando é pacote malicioso; linhas de `afetado` ou `malicioso`)."""
+    ident, malicioso, linhas = aviso["id"], aviso["id"].startswith("MAL-"), []
+    for afetado in aviso.get("affected") or []:
+        alvo = afetado.get("package") or {}
+        if (alvo.get("ecosystem") or "").split(":")[0] != eco:
+            continue
+        eventos = [r["events"] for r in afetado.get("ranges") or [] if r.get("type") != "GIT"]
+        versoes = afetado.get("versions") or []
+        linhas.append((eco, nome_pacote(eco, alvo["name"]), ident, json.dumps(eventos), json.dumps(versoes) if versoes and (malicioso or not eventos) else ""))
+    if malicioso:
+        return None, linhas
+    especifico, apelidos = aviso.get("database_specific") or {}, aviso.get("aliases") or []
+    cve = ident if ident.startswith("CVE-") else next((a for a in apelidos if a.startswith("CVE-")), "")
+    return (ident, eco, cve, " ".join(apelidos), (aviso.get("summary") or aviso.get("details") or "")[:300], SEVERIDADES.get(str(especifico.get("severity") or "").upper(), ""),
+            next((s.get("score", "") for s in aviso.get("severity") or []), ""), " ".join(especifico.get("cwe_ids") or []), (aviso.get("published") or "")[:10], (aviso.get("modified") or "")[:10]), linhas
+
+
 def _carregar_osv(con: sqlite3.Connection, arquivos: dict[str, Path], fonte: Fonte) -> int:
     eco = fonte.extras["eco"]
     vulns, afetados, maliciosos = [], [], []
@@ -277,26 +341,12 @@ def _carregar_osv(con: sqlite3.Connection, arquivos: dict[str, Path], fonte: Fon
             aviso = json.loads(pacote.read(item))
             if aviso.get("withdrawn"):
                 continue
-            ident, malicioso = aviso["id"], aviso["id"].startswith("MAL-")
-            for afetado in aviso.get("affected") or []:
-                alvo = afetado.get("package") or {}
-                if (alvo.get("ecosystem") or "").split(":")[0] != eco:
-                    continue
-                eventos = [r["events"] for r in afetado.get("ranges") or [] if r.get("type") != "GIT"]
-                versoes = afetado.get("versions") or []
-                linha = (eco, nome_pacote(eco, alvo["name"]), ident, json.dumps(eventos),
-                         json.dumps(versoes) if versoes and (malicioso or not eventos) else "")
-                (maliciosos if malicioso else afetados).append(linha)
-            if malicioso:
-                continue
-            especifico = aviso.get("database_specific") or {}
-            apelidos = aviso.get("aliases") or []
-            cve = ident if ident.startswith("CVE-") else next((a for a in apelidos if a.startswith("CVE-")), "")
-            vulns.append((ident, eco, cve, " ".join(apelidos), (aviso.get("summary") or aviso.get("details") or "")[:300],
-                          SEVERIDADES.get(str(especifico.get("severity") or "").upper(), ""),
-                          next((s.get("score", "") for s in aviso.get("severity") or []), ""),
-                          " ".join(especifico.get("cwe_ids") or []), (aviso.get("published") or "")[:10],
-                          (aviso.get("modified") or "")[:10]))
+            vuln, linhas = _linhas_da_osv(aviso, eco)
+            if vuln is None:
+                maliciosos += linhas
+            else:
+                vulns.append(vuln)
+                afetados += linhas
     if len(vulns) + len(maliciosos) < fonte.minimo:
         raise FonteFalhou(f"só {len(vulns)} avisos: arquivo incompleto")
     for tabela in ("vuln", "afetado", "malicioso"):
@@ -538,7 +588,7 @@ def essenciais(ecossistemas=ECOSSISTEMAS_PADRAO) -> set[str]:
 
 # ---------------------------------------------------------------- atualizar
 
-def abrir(caminho: Path | None = None, escrita: bool = False) -> sqlite3.Connection:
+def abrir(caminho: Path | None = None, escrita: bool = False, espera: float = 60) -> sqlite3.Connection:
     caminho = caminho or arquivo_base()
     if not escrita:
         if not caminho.is_file():
@@ -546,7 +596,7 @@ def abrir(caminho: Path | None = None, escrita: bool = False) -> sqlite3.Connect
         con = sqlite3.connect(f"{caminho.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     else:
         caminho.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(caminho, timeout=60)
+        con = sqlite3.connect(caminho, timeout=espera)
         con.executescript(ESQUEMA)
         con.execute(f"PRAGMA user_version = {VERSAO_ESQUEMA}")
     con.row_factory = sqlite3.Row
@@ -615,6 +665,79 @@ def atualizar(ecossistemas=ECOSSISTEMAS_PADRAO, origem: Path | None = None, avis
         estado.pop("adiado", None)
     gravar_estado(estado)
     return resultado
+
+
+# ---------------------------------------------------------------- o que está sendo explorado, sem esperar o mês
+def _momento(texto) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(texto))
+    except ValueError:
+        return None
+
+
+def ha_menos_de(texto, quanto: timedelta, agora: datetime) -> bool:
+    quando = _momento(texto)
+    return quando is not None and timedelta(0) <= agora - quando < quanto
+
+
+def atualizar_exploradas(forcar: bool = False, agora: datetime | None = None) -> dict:
+    """Baixa sozinha a lista da CISA e, na OSV, o aviso de cada CVE dela que a base do mês ainda não conhece: sem ele não se
+    sabe que pacote a falha atinge. O ciclo do mês não muda. Devolve o estado: `em`, a última vez que deu certo, e `erro`, da
+    última tentativa. Só saem daqui números de CVE, os da lista inteira: nada conta o que os repositórios usam."""
+    agora, estado = agora or datetime.now(), ler_json(arquivo_exploradas())
+    if not arquivo_base().is_file() or os.environ.get(SEM_REDE) == "1":
+        return estado
+    if not forcar and (ha_menos_de(estado.get("em"), EXPLORADAS_VALEM, agora) or ha_menos_de(estado.get("tentou"), NOVA_TENTATIVA, agora)):
+        baixando_agora = estado.get("erro") == INTERROMPIDA and ha_menos_de(estado["tentou"], timedelta(seconds=2 * PRAZO_DAS_EXPLORADAS), agora)
+        return estado | {"erro": ""} if baixando_agora else estado  # outra sessão abriu junto
+    ate, momento, fonte = time.monotonic() + PRAZO_DAS_EXPLORADAS, agora.isoformat(timespec="seconds"), next(f for f in fontes() if f.nome == "kev")
+    # marca antes de sair à rede: se este processo for cortado, o próximo não repete a espera logo em seguida
+    estado |= {"tentou": momento, "erro": INTERROMPIDA}
+    guardar(arquivo_exploradas(), json.dumps(estado, ensure_ascii=False))
+    try:
+        with tempfile.TemporaryDirectory(prefix="exploradas-") as pasta, contextlib.closing(abrir(escrita=True, espera=PRAZO_DAS_EXPLORADAS)) as con:
+            lista = {nome: Path(pasta) / nome for nome in fonte.urls}
+            for nome, url in fonte.urls.items():
+                _baixar(url, lista[nome], ate)
+            with con:
+                fonte.carregar(con, lista, fonte)
+            _avisos_das_exploradas(con, Path(pasta), ate, agora.date())
+        estado |= {"em": momento, "erro": ""}
+    except (FonteFalhou, sqlite3.Error, OSError, KeyError, ValueError, TypeError) as erro:
+        estado["erro"] = str(erro)[:200]
+    guardar(arquivo_exploradas(), json.dumps(estado, ensure_ascii=False))
+    return estado
+
+
+def _avisos_das_exploradas(con: sqlite3.Connection, pasta: Path, ate: float, hoje: date) -> None:
+    """Do CVE ao pacote: o registro do CVE na OSV traz os apelidos GHSA, e o aviso GHSA de cada ecossistema traz pacote e versões.
+    O que não couber no prazo, ou ainda não tiver aviso, é perguntado na próxima vez."""
+    desde = min(_data(ler_estado().get("atualizado_em")) or hoje, hoje) - JANELA_DO_AVISO
+    conhecidas = {r["cve"] for r in con.execute("SELECT DISTINCT v.cve FROM vuln v JOIN kev k ON k.cve = v.cve")}
+    novas = [r["cve"] for r in con.execute("SELECT cve FROM kev WHERE incluido >= ? ORDER BY incluido DESC", (desde.isoformat(),)) if r["cve"] not in conhecidas]
+
+    def perguntar(caminho: str) -> dict:
+        if time.monotonic() > ate:
+            return {}
+        alvo = pasta / re.sub(r"\W", "_", caminho)
+        try:
+            _baixar(f"{OSV}/{urllib.parse.quote(caminho)}", alvo, ate)
+            return _json(alvo)
+        except FonteFalhou:
+            return {}
+
+    def do_cve(cve: str) -> list[tuple[str, str, dict]]:
+        apelidos = [a for a in perguntar(f"GIT/{cve}.json").get("aliases") or [] if a.startswith("GHSA-")]
+        return [(cve, eco, aviso) for apelido in apelidos for eco in ECOSSISTEMAS_PADRAO if (aviso := perguntar(f"{eco}/{apelido}.json")) and not aviso.get("withdrawn")]
+
+    with ThreadPoolExecutor(max_workers=8) as fila:
+        achados = [x for do_mesmo in fila.map(do_cve, novas) for x in do_mesmo]
+    with con:
+        for cve, eco, aviso in achados:
+            vuln, linhas = _linhas_da_osv(aviso, eco)
+            con.execute("DELETE FROM afetado WHERE eco = ? AND id = ?", (eco, aviso["id"]))
+            con.execute("INSERT OR REPLACE INTO vuln VALUES (?,?,?,?,?,?,?,?,?,?)", (*vuln[:2], cve, *vuln[3:]))
+            con.executemany("INSERT INTO afetado VALUES (?,?,?,?,?)", linhas)
 
 
 # ---------------------------------------------------------------- comparar versões
@@ -769,14 +892,34 @@ def suporte_de(con: sqlite3.Connection, produto: str, versao: str, hoje: date | 
     return {"ciclo": r["ciclo"], "fim": r["fim"], "vencido": bool(r["vencido"]) or (fim is not None and fim < (hoje or date.today()))}
 
 
-RE_DO_SERVIDOR_IIS = re.compile(r"(?i)^Microsoft\b.*(?:\.NET Framework|\bASP\.NET\b(?! Core)|Internet Information|\bIIS\b)")
+def exploradas_por_pacote(con: sqlite3.Connection) -> dict[tuple[str, str], list[dict]]:
+    """{(ecossistema, pacote): falhas que a CISA registrou como exploradas}. São poucas: cruzar com tudo o que os repositórios
+    usam é uma consulta a dicionário."""
+    mapa: dict[tuple[str, str], list[dict]] = {}
+    for r in con.execute("SELECT k.cve, k.nome, k.incluido, k.resgate, a.eco, a.pacote, a.intervalos, a.versoes FROM kev k JOIN vuln v ON v.cve = k.cve JOIN afetado a ON a.id = v.id"):
+        mapa.setdefault((r["eco"], r["pacote"]), []).append(dict(r))
+    return mapa
 
 
-def exploradas_no_iis(con: sqlite3.Connection, hoje: date | None = None, dias: int = 365) -> list[dict]:
-    """Falhas do .NET Framework e do IIS que a CISA registrou como exploradas no último ano, a mais nova primeiro. A correção é
-    a atualização do servidor, e o código não mostra se ela foi instalada."""
+def marca_da_base() -> str:
+    """Muda quando a base passa a responder outra coisa: a atualização do mês, ou uma falha explorada que entrou no meio dele."""
+    if not arquivo_base().is_file():
+        return ""
+    with contextlib.closing(abrir()) as con:
+        partes = con.execute("SELECT (SELECT count(*) FROM kev), (SELECT max(incluido) FROM kev), (SELECT count(*) FROM vuln)").fetchone()
+    return "|".join(map(str, (*partes, ler_estado().get("atualizado_em"))))
+
+
+# A plataforma pelo nome com que a CISA a registra: o pacote não mostra, e um item pode ser das duas
+DA_PLATAFORMA = {"iis": re.compile(r"(?i)^Microsoft\b.*(?:\.NET Framework|\bASP\.NET\b(?! Core)|Internet Information|\bIIS\b)"),
+                 "dotnet": re.compile(r"(?i)^Microsoft\b.*(?:\bASP\.NET Core\b|(?<!ASP)\.NET Core\b|(?<!ASP)\.NET\b(?! (?:Core|Framework)\b))")}
+
+
+def exploradas_na_plataforma(con: sqlite3.Connection, qual: str, hoje: date | None = None, dias: int = 365) -> list[dict]:
+    """Falhas do .NET Framework e do IIS (`iis`) ou do .NET moderno (`dotnet`) que a CISA registrou como exploradas no último ano,
+    a mais nova primeiro. A correção é a atualização do servidor ou da imagem, e o código não mostra se ela foi instalada."""
     desde = f"{(hoje or date.today()) - timedelta(days=dias):%Y-%m-%d}"
-    return [dict(r) for r in con.execute("SELECT * FROM kev WHERE incluido >= ? ORDER BY incluido DESC, cve DESC", (desde,)) if RE_DO_SERVIDOR_IIS.search(r["nome"])]
+    return [dict(r) for r in con.execute("SELECT * FROM kev WHERE incluido >= ? ORDER BY incluido DESC, cve DESC", (desde,)) if DA_PLATAFORMA[qual].search(r["nome"])]
 
 
 def descrever_cwe(con: sqlite3.Connection, numero: int) -> dict | None:
@@ -798,6 +941,11 @@ def resumo_do_estado(hoje: date | None = None) -> list[str]:
               + (f" (última atualização completa: {ultima:%d/%m/%Y})" if ultima else "")]
     if adiada_hoje(estado, hoje):
         linhas.append(f"adiada hoje por {estado['adiado'].get('quem')}: o pedido volta amanhã")
+    exploradas = ler_json(arquivo_exploradas())
+    if exploradas:
+        em = _momento(exploradas.get("em"))
+        linhas.append("falhas exploradas (CISA), baixada sozinha: " + (f"conferida em {em:%d/%m/%Y às %H:%M}" if em else "nunca conferida")
+                      + (f" · a última tentativa falhou: {exploradas['erro']}" if exploradas.get("erro") else ""))
     for nome, info in sorted((estado.get("fontes") or {}).items()):
         linhas.append(f"- {nome}: {info.get('itens', 0)} itens de {info.get('em', '—')}"
                       + (f" · última tentativa falhou: {info.get('erro')}" if info.get("situacao") != "ok" else ""))

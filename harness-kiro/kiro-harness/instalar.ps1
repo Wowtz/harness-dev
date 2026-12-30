@@ -1303,7 +1303,7 @@ exit 0
   }
 
   Write-Etapa "instalação concluída"
-  Write-Host "segurança, uma vez por mês: python .harness/seguranca.py --atualizar   (varredura: /seguranca)"
+  Write-Host "segurança, uma vez por mês: python .harness/seguranca.py --atualizar   (varredura: /seguranca; falha já usada em ataque avisa sozinha)"
   Write-Host "ok. git status deve estar limpo:"
   Push-Location $Repo
   try { git status --short | Select-Object -First 5 } finally { Pop-Location }

@@ -44,7 +44,8 @@ estrutura_codigo.py) → consultas → segurança → estilo → testes direcion
 Segurança: o repositório é comparado com o último commit. Falha nova, ou trecho antigo que a mudança expôs, reprova
 (saída 6); falha alta ou crítica que já estava no arquivo tocado, também. Candidato novo pede uma linha em `## Segurança`
 do trabalho (`- <chave>: <conclusão e o que a prova>`) antes do fechamento (saída 8). `"seguranca": false` em
-validacao.json desliga. A lista de fragilidades e CVEs vence no dia 1 de cada mês: vencida, sai 5 com o comando.
+validacao.json desliga. A lista de fragilidades e CVEs vence no dia 1 de cada mês: vencida, sai 5 com o comando. Falha que
+entrou em ataque no meio do mês e já estava no repositório sai como nota, para contar ao humano: não reprova.
 
 Testes direcionados: antes da bateria completa, roda só os testes dos arquivos de teste da lista
 autorizada (.NET: o projeto de teste de cada um, filtrado pelas classes do arquivo; Jest: os
@@ -1611,10 +1612,15 @@ def etapa_seguranca(raiz: Path, config: dict, tocados: list[str], excecoes: dict
         return [], [], [f"segurança: não conferida ({exc}); rode `pip install -r .harness/requirements.txt` ou reinstale o harness"]
     normalizar = lambda c: c.replace("\\", "/")
     adiadas = {tipo.split(":", 1)[1]: {normalizar(c) for c in caminhos} for tipo, caminhos in (excecoes or {}).items() if tipo.startswith("regra-adiada:")}
+    try:  # antes de comparar: a lista de hoje vale para os dois lados da comparação
+        aviso = seguranca.aviso_do_dia(raiz)
+        exploradas = [f"não reprova, mas conte ao humano: {aviso}"] if aviso else []
+    except Exception as exc:
+        exploradas = [f"falhas exploradas: não conferidas ({exc.__class__.__name__}: {exc})"]
     try:
         c = seguranca.conferir_mudanca(raiz, {normalizar(t) for t in tocados})
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return [], [], [f"segurança: não conferida ({exc.__class__.__name__}: {exc})"]
+        return [], [], exploradas + [f"segurança: não conferida ({exc.__class__.__name__}: {exc})"]
 
     def item(a, antiga: bool) -> dict:
         regra = REGRAS[a.regra]
@@ -1624,7 +1630,7 @@ def etapa_seguranca(raiz: Path, config: dict, tocados: list[str], excecoes: dict
                 + (f" Exemplo: harness_exemplo {regra.exemplo}." if regra.exemplo else "")}
     adiada = lambda a: a.arquivo in adiadas.get(a.regra, set())
     postas_de_lado = sorted({f"{a.arquivo} ({a.regra})" for a in c.novos + c.herdados if adiada(a)})
-    notas = c.notas + ([f"segurança adiada por decisão humana: {', '.join(postas_de_lado)}"] if postas_de_lado else [])
+    notas = exploradas + c.notas + ([f"segurança adiada por decisão humana: {', '.join(postas_de_lado)}"] if postas_de_lado else [])
     if c.menores:
         notas.append(f"segurança, de menor gravidade: {'; '.join(f'{REGRAS[a.regra].titulo.lower()} em {a.arquivo}:{a.linha} ({a.trecho[:60]})' for a in c.menores[:6])}")
     return ([item(a, False) for a in c.novos if not adiada(a)] + [item(a, True) for a in c.herdados if not adiada(a)],

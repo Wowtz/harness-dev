@@ -31,6 +31,8 @@ A ordem, quando a invasão se confirma, para o humano levar a quem responde pelo
 ## 1. Base em dia
 `python .harness/seguranca.py --estado`. Nunca baixada ou vencida: pergunte uma vez — atualizar agora (`python .harness/seguranca.py --atualizar`, recomendado) ou seguir com a que há. Sem base, os pacotes não são conferidos, e o relatório diz isso.
 
+A lista da CISA do que já é usado em ataque não espera o mês: baixa sozinha antes da varredura. Só ela, na hora, contra todos os repositórios que a varredura já leu: `python .harness/seguranca.py --exploradas`. O fim da saída traz o que entrou nos últimos 7 dias e o código não mostra (firewall, VPN, servidor de arquivos): pergunte ao humano quem confere.
+
 ## 2. Varrer
 `python .harness/seguranca.py`, com `--pasta "<pasta>"` quando houver; em segundo plano, se a sua ferramenta permitir. Cada linha `CRÍTICA:` que sair, conte ao humano na hora, numa frase (repositório, tipo, `arquivo:linha`, porta de entrada), e **continue**: ele também recebe o aviso do sistema operacional. Repositório que parou com erro, ou arquivo não lido, é lacuna (seção 7 do relatório), nunca "limpo".
 

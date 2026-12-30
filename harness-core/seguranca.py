@@ -5,6 +5,7 @@
     python .harness/seguranca.py --pasta C:\\Repos      todos os repositórios raiz da pasta (worktree e segundo clone ficam de fora)
     python .harness/seguranca.py --atualizar           baixa OSV, CISA KEV, EPSS, CWE, OWASP, W3C, .NET, Node e fim de suporte
     python .harness/seguranca.py --estado              data da base e o que falta nela
+    python .harness/seguranca.py --exploradas          o que entrou na lista de falhas usadas em ataque e atinge estes repositórios
     python .harness/seguranca.py --adiar --quem "Ana"  deixa o pedido do mês para amanhã
     python .harness/seguranca.py --explicar CWE-1336   uma regra, um CWE ou um pacote (npm/lodash@4.17.15)
     python .harness/seguranca.py --pacote npm/zod      antes de instalar: existe? desde quando? alguém usa? tem falha conhecida?
@@ -14,8 +15,9 @@
     python .harness/seguranca.py --registrar falha-de-negocio --onde src/X.cs:42 --gravidade alta --motivo "…"
 
 A varredura só lê: nada é gravado no repositório lido e nada sai da máquina. O relatório fica na pasta pessoal do harness, com
-acesso só do dono. A rede só é usada por --atualizar, para baixar arquivo público, e na conferência de um pacote novo, que pergunta
-ao registro público (nuget.org, npm, PyPI) pelo nome dele; `HARNESS_SEM_REGISTRO=1` desliga essa pergunta.
+acesso só do dono. A rede é usada para baixar arquivo público (--atualizar, uma vez por mês, e a lista de falhas exploradas, que
+baixa sozinha a cada algumas horas de uso) e na conferência de um pacote novo, que pergunta ao registro público (nuget.org, npm,
+PyPI) pelo nome dele. `HARNESS_SEM_REGISTRO=1` desliga o que vai à rede sozinho: a lista e essa pergunta.
 """
 from __future__ import annotations
 
@@ -30,11 +32,12 @@ import tempfile
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import base_seguranca as base
+import exploradas
 import pacote_novo
 import relatorio_seguranca as relatorio
 import varredura
@@ -45,24 +48,7 @@ PASTA_DO_SCRIPT = Path(__file__).resolve().parent
 
 
 # ---------------------------------------------------------------- arquivos da máquina
-def _guardar(caminho: Path, texto: str) -> Path:
-    """Escreve inteiro ou não escreve, e só o dono lê: relatório de falha é mapa para o atacante."""
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    parcial = caminho.with_name(f"{caminho.name}.{os.getpid()}.parcial")
-    parcial.write_text(texto, encoding="utf-8")
-    if os.name == "posix":
-        os.chmod(caminho.parent, 0o700)
-        os.chmod(parcial, 0o600)
-    os.replace(parcial, caminho)
-    return caminho
-
-
-def _ler_json(caminho: Path) -> dict:
-    try:
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        return dados if isinstance(dados, dict) else {}
-    except (OSError, ValueError):
-        return {}
+_guardar, _ler_json = base.guardar, base.ler_json
 
 
 def _arquivo_de_decisoes() -> Path:
@@ -142,11 +128,15 @@ def _base_disponivel() -> tuple[bool, str, list[str]]:
     data = "/".join(reversed(str(estado.get("atualizado_em") or "")[:10].split("-")))
     faltam = [f"{nome} não foi baixada ({info.get('erro')})" for nome, info in sorted((estado.get("fontes") or {}).items()) if not info.get("itens")]
     vencida = " e está vencida" if base.vencida(estado) else ""
+    lista = _ler_json(base.arquivo_exploradas())
+    em_dia = base.ha_menos_de(lista.get("em"), timedelta(days=2), datetime.now())
     if vencida:
         faltam.append(f"está vencida desde o dia 1; rode `{base.COMANDO_ATUALIZAR}`")
     elif data and (dias := (date.today() - date.fromisoformat(str(estado["atualizado_em"])[:10])).days) > 7:
-        faltam.append(f"é de {dias} dias atrás: falha que começou a ser explorada depois disso não aparece; rode `{base.COMANDO_ATUALIZAR}` e varra de novo")
-    return True, f"Base de fragilidades de {data or 'data desconhecida'}{vencida}.", faltam
+        faltam.append(f"é de {dias} dias atrás: falha publicada depois disso {'só aparece se já estiver sendo explorada' if em_dia else 'não aparece'}; rode `{base.COMANDO_ATUALIZAR}` e varra de novo")
+    if lista.get("erro"):
+        faltam.append(f"a lista de falhas exploradas não baixou agora ({lista['erro']}): vale a que já havia")
+    return True, f"Base de fragilidades de {data or 'data desconhecida'}{vencida}." + (f" Falhas exploradas conferidas em {'/'.join(reversed(lista['em'][:10].split('-')))}." if em_dia else ""), faltam
 
 
 def _mostrar(r: Resultado, feitos: int, total: int, v: relatorio.Varredura) -> None:
@@ -175,6 +165,7 @@ def varrer(opcoes: argparse.Namespace) -> int:
     else:
         pasta = _raiz_deste()
         repos, fora = [varredura.repositorio(pasta)], []
+    base.atualizar_exploradas()
     com_base, frase, lacunas = _base_disponivel()
     prazo = 0 if opcoes.sem_historico else opcoes.historico_segundos
     v, lidos = relatorio.Varredura(str(pasta), datetime.now(), [], fora, frase, lacunas, decisoes=_ler_json(_arquivo_de_decisoes()), historico=bool(prazo)), _ler_json(_arquivo_de_lidos())
@@ -185,6 +176,7 @@ def varrer(opcoes: argparse.Namespace) -> int:
         _mostrar(r, feitos, len(repos), v)
     v.resultados.sort(key=lambda r: r.nome.lower())
     _comparar(v)
+    exploradas.relatar(v.resultados, v.quando)
     destino = Path(opcoes.saida).expanduser().resolve() if opcoes.saida else base.pasta_base() / "relatorios"
     nome = f"{v.quando:%Y-%m-%d-%H%M}-{re.sub(r'[^A-Za-z0-9._-]+', '-', pasta.name) or 'raiz'}"
     texto = relatorio.escrever(v)
@@ -230,7 +222,7 @@ def _achados_do_head(raiz: Path, com_base: bool) -> dict[str, list]:
         return {}
     repo = varredura.repositorio(raiz)
     regras = max(p.stat().st_mtime_ns for p in PASTA_DO_SCRIPT.glob("*.py"))  # regra nova num harness novo pede leitura nova do mesmo commit
-    marca = f"{repo.remoto or raiz}|{commit}|{com_base}|{base.ler_estado().get('atualizado_em')}|{PASTA_DO_SCRIPT}|{regras}"
+    marca = f"{repo.remoto or raiz}|{commit}|{com_base}|{base.marca_da_base()}|{PASTA_DO_SCRIPT}|{regras}"  # falha que a lista trouxe hoje já estava no commit
     guardado = base.pasta_base() / "commits" / f"{hashlib.sha256(marca.encode()).hexdigest()[:20]}.json"
     if (dados := _ler_json(guardado)).get("achados") is not None:
         return dados["achados"]
@@ -254,7 +246,8 @@ def conferir_mudanca(raiz: Path, tocados: set[str]) -> Conferencia:
     """Compara a árvore de trabalho com o último commit. O repositório inteiro é lido nas duas, porque a falha nasce da
     combinação: o trecho perigoso já existia e a porta nova é que o abriu."""
     com_base, frase, _ = _base_disponivel()
-    agora, c = _um(varredura.repositorio(raiz), com_base, 0), Conferencia()
+    # sem a senha do endereço do remoto: ela é da configuração desta máquina, não da mudança, e quem a acusa é a varredura
+    agora, c = _um(replace(varredura.repositorio(raiz), credencial=""), com_base, 0), Conferencia()
     if agora.erro:
         c.notas.append(f"segurança: uma parte da leitura não terminou ({agora.erro})")
     if nao_lidos := [x for x in dict.fromkeys(agora.falhou_ler) if x.split(" (")[0] in tocados]:
@@ -285,6 +278,11 @@ def conferir_mudanca(raiz: Path, tocados: set[str]) -> Conferencia:
 
 
 # ---------------------------------------------------------------- outras ações
+def aviso_do_dia(raiz: Path) -> str:
+    """Falha que entrou em ataque no meio do mês e atinge algum repositório desta máquina; vazio quando não há o que contar."""
+    return exploradas.aviso(raiz, notificar)
+
+
 def atualizar(opcoes: argparse.Namespace) -> int:
     resultado = base.atualizar(origem=Path(opcoes.origem).resolve() if opcoes.origem else None, avisar=lambda texto: print(texto, flush=True))
     if not resultado:
@@ -344,14 +342,10 @@ def decidir(opcoes: argparse.Namespace) -> int:
     return 1 if erros else 0
 
 
-def _identidade(repo: Repositorio) -> str:
-    return Resultado(repo.nome, str(repo.raiz), repo.remoto).identidade
-
-
 def guardar_conclusoes(raiz: Path, conclusoes: dict[str, dict]) -> int:
     """O que um trabalho fechado concluiu sobre os candidatos vale também na varredura: {chave: {regra, onde, motivo}}."""
     todas = _ler_json(_arquivo_de_decisoes())
-    do_repo = todas.setdefault(_identidade(varredura.repositorio(raiz)), {})
+    do_repo = todas.setdefault(varredura.repositorio(raiz).identidade, {})
     novas = {chave: x for chave, x in conclusoes.items() if do_repo.get(chave, {}).get("motivo") != x["motivo"]}
     for chave, x in novas.items():
         do_repo[chave] = {"tipo": "descartado", "quem": "", "ate": "", "em": f"{date.today():%Y-%m-%d}", **x}
@@ -380,7 +374,7 @@ def registrar(opcoes: argparse.Namespace) -> int:
         return 2
     texto, relativo = linhas[int(linha) - 1], arquivo.resolve().relative_to(raiz).as_posix()
     repo = varredura.repositorio(raiz)
-    identidade, chave = _identidade(repo), hashlib.sha256(f"lido|{opcoes.registrar}|{relativo}|{_marca_da_linha(texto)}".encode()).hexdigest()[:10]
+    identidade, chave = repo.identidade, hashlib.sha256(f"lido|{opcoes.registrar}|{relativo}|{_marca_da_linha(texto)}".encode()).hexdigest()[:10]
     lidos = _ler_json(_arquivo_de_lidos())
     lidos.setdefault(identidade, {})[chave] = {"regra": opcoes.registrar, "arquivo": relativo, "linha": _marca_da_linha(texto), "gravidade": opcoes.gravidade, "motivo": opcoes.motivo.strip(),
                                                "quem": (opcoes.quem or "").strip(), "em": f"{date.today():%Y-%m-%d}"}
@@ -492,6 +486,7 @@ def main(argumentos: list[str] | None = None) -> int:
     acao.add_argument("--pasta", help="varre todo repositório raiz desta pasta, em vez deste repositório")
     acao.add_argument("--atualizar", action="store_true", help="baixa as listas públicas de CVEs e fragilidades")
     acao.add_argument("--estado", action="store_true", help="data da base e o que falta nela")
+    acao.add_argument("--exploradas", action="store_true", help="confere agora a lista da CISA e diz o que dela atinge os repositórios desta máquina")
     acao.add_argument("--adiar", action="store_true", help="deixa o pedido de atualização para amanhã (exige --quem)")
     acao.add_argument("--explicar", metavar="ASSUNTO", help="tema, regra, CWE, pacote@versão ou folha da OWASP")
     acao.add_argument("--pacote", metavar="ECOSSISTEMA/NOME", nargs="+", help="confere no registro público e na base, antes de instalar: npm/zod, NuGet/CsvHelper@33.1.0")
@@ -503,6 +498,7 @@ def main(argumentos: list[str] | None = None) -> int:
     p.add_argument("--onde", metavar="ARQUIVO:LINHA", help="com --registrar: onde está a falha")
     p.add_argument("--gravidade", choices=GRAVIDADES, help="com --registrar ou --confirmar")
     p.add_argument("--origem", help="com --atualizar: lê os arquivos desta pasta em vez de baixar")
+    p.add_argument("--breve", action="store_true", help="com --exploradas: só fala se houver o que contar, e não baixa de novo o que acabou de baixar (abertura da sessão)")
     p.add_argument("--saida", help="pasta do relatório (padrão: a pasta pessoal do harness)")
     p.add_argument("--profundidade", type=int, default=4, help="níveis abaixo da pasta onde procurar repositório")
     p.add_argument("--paralelos", type=int, default=max(1, min(3, (os.cpu_count() or 2) - 1)))
@@ -513,6 +509,10 @@ def main(argumentos: list[str] | None = None) -> int:
         return atualizar(opcoes)
     if opcoes.estado:
         print("\n".join(base.resumo_do_estado()))
+        return 0
+    if opcoes.exploradas:
+        if texto := exploradas.aviso(_raiz_deste(), notificar, breve=opcoes.breve):
+            print(texto)
         return 0
     if opcoes.adiar:
         try:
